@@ -7,6 +7,7 @@ use crate::model::{
 };
 use crate::repo::auto_fetch::AutoFetchReason;
 use crate::repo::reader::{Backend, EventSink};
+use crate::terminal::{TerminalManager, TerminalOutput};
 use crate::updater::{self, UpdateInfo, UpdateProgress};
 use std::{
     path::Path,
@@ -15,6 +16,7 @@ use std::{
 };
 use tauri::{
     AppHandle, Emitter, Manager, State, WindowEvent,
+    ipc::Channel,
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
 };
@@ -78,9 +80,16 @@ async fn open_repo(backend: State<'_, Arc<Backend>>, path: String) -> Result<Ope
 }
 
 #[tauri::command]
-async fn close_repo(backend: State<'_, Arc<Backend>>, repo_id: String) -> Result<()> {
+async fn close_repo(
+    backend: State<'_, Arc<Backend>>,
+    terminals: State<'_, Arc<TerminalManager>>,
+    repo_id: String,
+) -> Result<()> {
     let backend = Arc::clone(&backend);
-    blocking(move || backend.close_repo(&repo_id)).await
+    let backend_repo_id = repo_id.clone();
+    blocking(move || backend.close_repo(&backend_repo_id)).await?;
+    let terminals = Arc::clone(&terminals);
+    blocking(move || terminals.close_repo(&repo_id)).await
 }
 
 #[tauri::command]
@@ -565,9 +574,187 @@ async fn launch_repo(
                     "Set up a launch command before launching this repository",
                 )
             })?;
-        crate::launch::launch_terminal(&path, command, app_config.launch_terminal.as_deref())
+        if let Some(terminal) = app_config.external_terminal.as_deref() {
+            crate::launch::launch_external_repo(&path, command, Some(terminal))
+        } else {
+            crate::launch::launch_terminal(&path, command, app_config.launch_terminal.as_deref())
+        }
     })
     .await
+}
+
+#[tauri::command]
+async fn terminal_open(
+    backend: State<'_, Arc<Backend>>,
+    terminals: State<'_, Arc<TerminalManager>>,
+    repo_id: String,
+    on_output: Channel<TerminalOutput>,
+) -> Result<String> {
+    let backend = Arc::clone(&backend);
+    let terminals = Arc::clone(&terminals);
+    blocking(move || {
+        let cwd = backend.repo_path(&repo_id)?;
+        terminals.open(repo_id, cwd, on_output)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn terminal_launch(
+    backend: State<'_, Arc<Backend>>,
+    config: State<'_, Arc<ConfigManager>>,
+    terminals: State<'_, Arc<TerminalManager>>,
+    repo_id: String,
+    on_output: Channel<TerminalOutput>,
+) -> Result<String> {
+    let backend = Arc::clone(&backend);
+    let config = Arc::clone(&config);
+    let terminals = Arc::clone(&terminals);
+    blocking(move || {
+        let cwd = backend.repo_path(&repo_id)?;
+        let app_config = config.get_config()?;
+        let key = cwd.to_string_lossy();
+        let command = app_config
+            .launch_commands
+            .get(key.as_ref())
+            .cloned()
+            .ok_or_else(|| {
+                BackendError::new(
+                    "launch_not_configured",
+                    "Set up a launch command before launching this repository",
+                )
+            })?;
+        terminals.launch(repo_id, cwd, command, on_output)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn terminal_restart_launch(
+    backend: State<'_, Arc<Backend>>,
+    config: State<'_, Arc<ConfigManager>>,
+    terminals: State<'_, Arc<TerminalManager>>,
+    repo_id: String,
+    terminal_id: String,
+    on_output: Channel<TerminalOutput>,
+) -> Result<String> {
+    let backend = Arc::clone(&backend);
+    let config = Arc::clone(&config);
+    let terminals = Arc::clone(&terminals);
+    blocking(move || {
+        let cwd = backend.repo_path(&repo_id)?;
+        let app_config = config.get_config()?;
+        let key = cwd.to_string_lossy();
+        let command = app_config
+            .launch_commands
+            .get(key.as_ref())
+            .cloned()
+            .ok_or_else(|| {
+                BackendError::new(
+                    "launch_not_configured",
+                    "Set up a launch command before launching this repository",
+                )
+            })?;
+        terminals.restart_launch(&terminal_id, repo_id, cwd, command, on_output)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn terminal_write(
+    terminals: State<'_, Arc<TerminalManager>>,
+    terminal_id: String,
+    data: Vec<u8>,
+) -> Result<()> {
+    let terminals = Arc::clone(&terminals);
+    blocking(move || terminals.write(&terminal_id, &data)).await
+}
+
+#[tauri::command]
+async fn terminal_resize(
+    terminals: State<'_, Arc<TerminalManager>>,
+    terminal_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<()> {
+    let terminals = Arc::clone(&terminals);
+    blocking(move || terminals.resize(&terminal_id, cols, rows)).await
+}
+
+#[tauri::command]
+async fn terminal_close(
+    terminals: State<'_, Arc<TerminalManager>>,
+    terminal_id: String,
+) -> Result<()> {
+    let terminals = Arc::clone(&terminals);
+    blocking(move || terminals.close(&terminal_id)).await
+}
+
+#[tauri::command]
+async fn open_external_terminal(
+    backend: State<'_, Arc<Backend>>,
+    config: State<'_, Arc<ConfigManager>>,
+    repo_id: String,
+) -> Result<String> {
+    let backend = Arc::clone(&backend);
+    let config = Arc::clone(&config);
+    blocking(move || {
+        let cwd = backend.repo_path(&repo_id)?;
+        let app_config = config.get_config()?;
+        if let Some(terminal) = app_config.external_terminal.as_deref() {
+            crate::launch::open_external_terminal(&cwd, Some(terminal))
+        } else {
+            crate::launch::open_external_terminal_fallback(
+                &cwd,
+                app_config.launch_terminal.as_deref(),
+            )
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+async fn get_external_terminals() -> Vec<String> {
+    crate::launch::detected_terminals(std::env::var_os("PATH").as_deref())
+}
+
+#[tauri::command]
+async fn set_launch_mode(
+    backend: State<'_, Arc<Backend>>,
+    config: State<'_, Arc<ConfigManager>>,
+    repo_id: String,
+    mode: String,
+) -> Result<()> {
+    let backend = Arc::clone(&backend);
+    let config = Arc::clone(&config);
+    blocking(move || {
+        let path = backend.repo_path(&repo_id)?;
+        config.set_launch_mode(path.to_string_lossy().into_owned(), mode)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_external_terminal(
+    config: State<'_, Arc<ConfigManager>>,
+    terminal: Option<String>,
+) -> Result<()> {
+    let config = Arc::clone(&config);
+    blocking(move || config.set_external_terminal(terminal)).await
+}
+
+#[tauri::command]
+async fn set_external_terminal_emoji(
+    config: State<'_, Arc<ConfigManager>>,
+    emoji: Option<String>,
+) -> Result<()> {
+    let config = Arc::clone(&config);
+    blocking(move || config.set_external_terminal_emoji(emoji)).await
+}
+
+#[tauri::command]
+fn open_url(url: String) -> Result<()> {
+    crate::terminal::open_url(&url)
 }
 
 #[tauri::command]
@@ -756,8 +943,11 @@ fn get_window_visibility(app: AppHandle) -> bool {
 }
 
 #[tauri::command]
-fn quit_app(app: AppHandle) {
+async fn quit_app(app: AppHandle, terminals: State<'_, Arc<TerminalManager>>) -> Result<()> {
+    let terminals = Arc::clone(&terminals);
+    blocking(move || terminals.close_all()).await?;
     app.exit(0);
+    Ok(())
 }
 
 fn emit_open_path(app: &AppHandle, path: String) {
@@ -1127,6 +1317,7 @@ pub fn run() {
                 TauriEventSink(app.handle().clone()),
             ))));
             app.manage(Arc::new(ConfigManager::default()));
+            app.manage(Arc::new(TerminalManager::default()));
             app.manage(PendingOpenPaths::default());
             app.manage(TrayState::default());
             let updates_enabled = app
@@ -1156,6 +1347,18 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             open_repo,
             close_repo,
+            terminal_open,
+            terminal_launch,
+            terminal_restart_launch,
+            terminal_write,
+            terminal_resize,
+            terminal_close,
+            open_url,
+            open_external_terminal,
+            get_external_terminals,
+            set_launch_mode,
+            set_external_terminal,
+            set_external_terminal_emoji,
             get_refs,
             get_worktree_status,
             stage_paths,
@@ -1215,6 +1418,17 @@ pub fn run() {
             get_window_visibility,
             quit_app
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Gitreal");
+        .build(tauri::generate_context!())
+        .expect("error while building Gitreal")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit)
+                && let Some(terminals) = app.try_state::<Arc<TerminalManager>>()
+                && let Err(error) = terminals.close_all()
+            {
+                eprintln!(
+                    "Gitreal could not close terminals at exit: {}",
+                    error.message
+                );
+            }
+        });
 }

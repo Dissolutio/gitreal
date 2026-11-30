@@ -6,6 +6,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     os::unix::fs::PermissionsExt,
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command},
     thread,
@@ -17,6 +18,21 @@ const NO_TERMINAL: &str = "No terminal found — set launch_terminal in config";
 pub struct LaunchSuggestion {
     pub command: String,
     pub reason: String,
+}
+
+fn resolve_configured_terminal(configured: &str, search_path: Option<&OsStr>) -> Result<Terminal> {
+    let executable = resolve_executable(configured, search_path).ok_or_else(|| {
+        BackendError::new(
+            "terminal_unavailable",
+            format!("Configured terminal `{configured}` is not executable or not on PATH"),
+        )
+    })?;
+    let name = Path::new(configured)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(configured)
+        .to_owned();
+    Ok(Terminal { name, executable })
 }
 
 #[derive(Default)]
@@ -184,6 +200,10 @@ pub fn terminal_argv(terminal: &str, shell: &str, command: &str, cwd: &Path) -> 
         .unwrap_or(terminal);
     let mut args = Vec::new();
     match terminal_name {
+        "ghostty" => {
+            args.push(format!("--working-directory={}", cwd.display()).into());
+            args.push("-e".into());
+        }
         "cosmic-term" => args.push("--".into()),
         "gnome-terminal" => {
             args.push(format!("--working-directory={}", cwd.display()).into());
@@ -212,6 +232,22 @@ pub fn terminal_argv(terminal: &str, shell: &str, command: &str, cwd: &Path) -> 
     args
 }
 
+pub fn terminal_here_argv(terminal: &str, cwd: &Path) -> Vec<OsString> {
+    let directory = cwd.as_os_str().to_os_string();
+    let terminal_name = Path::new(terminal)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(terminal);
+    match terminal_name {
+        "ghostty" => vec![format!("--working-directory={}", cwd.display()).into()],
+        "gnome-terminal" => vec![format!("--working-directory={}", cwd.display()).into()],
+        "konsole" => vec!["--workdir".into(), directory],
+        "kitty" => vec!["--directory".into(), directory],
+        "alacritty" => vec!["--working-directory".into(), directory],
+        _ => Vec::new(),
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Terminal {
     name: String,
@@ -236,6 +272,7 @@ fn resolve_executable(name: &str, search_path: Option<&OsStr>) -> Option<PathBuf
 fn select_terminal(configured: Option<&str>, search_path: Option<&OsStr>) -> Result<Terminal> {
     let defaults = [
         "cosmic-term",
+        "ghostty",
         "x-terminal-emulator",
         "gnome-terminal",
         "konsole",
@@ -265,6 +302,23 @@ fn select_terminal(configured: Option<&str>, search_path: Option<&OsStr>) -> Res
     Err(BackendError::new("no_terminal", NO_TERMINAL))
 }
 
+pub fn detected_terminals(search_path: Option<&OsStr>) -> Vec<String> {
+    [
+        "cosmic-term",
+        "ghostty",
+        "x-terminal-emulator",
+        "gnome-terminal",
+        "konsole",
+        "kitty",
+        "alacritty",
+        "xterm",
+    ]
+    .into_iter()
+    .filter(|candidate| resolve_executable(candidate, search_path).is_some())
+    .map(str::to_owned)
+    .collect()
+}
+
 pub fn launch_repo(
     cwd: &Path,
     command: &str,
@@ -283,6 +337,7 @@ pub fn launch_repo(
     let child = Command::new(terminal.executable)
         .args(args)
         .current_dir(cwd)
+        .process_group(0)
         .spawn()
         .map_err(|error| BackendError::new("launch_error", error))?;
     let pid = child.id();
@@ -290,20 +345,87 @@ pub fn launch_repo(
     Ok((terminal.name, pid))
 }
 
+pub fn open_external_terminal(cwd: &Path, configured_terminal: Option<&str>) -> Result<String> {
+    let path = env::var_os("PATH");
+    let terminal = match configured_terminal {
+        Some(configured) => resolve_configured_terminal(configured, path.as_deref())?,
+        None => select_terminal(None, path.as_deref())?,
+    };
+    spawn_terminal_here(cwd, terminal)
+}
+
+pub fn open_external_terminal_fallback(
+    cwd: &Path,
+    configured_terminal: Option<&str>,
+) -> Result<String> {
+    let path = env::var_os("PATH");
+    let terminal = select_terminal(configured_terminal, path.as_deref())?;
+    spawn_terminal_here(cwd, terminal)
+}
+
+fn spawn_terminal_here(cwd: &Path, terminal: Terminal) -> Result<String> {
+    let child = Command::new(terminal.executable)
+        .args(terminal_here_argv(&terminal.name, cwd))
+        .current_dir(cwd)
+        .process_group(0)
+        .spawn()
+        .map_err(|error| BackendError::new("launch_error", error))?;
+    let name = terminal.name;
+    reap_child(child);
+    Ok(name)
+}
+
+pub fn launch_external_repo(
+    cwd: &Path,
+    command: &str,
+    configured_terminal: Option<&str>,
+) -> Result<String> {
+    if command.trim().is_empty() || command.contains('\0') {
+        return Err(BackendError::new(
+            "launch_error",
+            "Enter a non-empty launch command",
+        ));
+    }
+    let path = env::var_os("PATH");
+    let shell = env::var("SHELL")
+        .ok()
+        .filter(|shell| !shell.trim().is_empty())
+        .unwrap_or_else(|| "/bin/bash".into());
+    let terminal = match configured_terminal {
+        Some(configured) => resolve_configured_terminal(configured, path.as_deref())?,
+        None => select_terminal(None, path.as_deref())?,
+    };
+    let args = terminal_argv(&terminal.name, &shell, command, cwd);
+    let child = Command::new(terminal.executable)
+        .args(args)
+        .current_dir(cwd)
+        .process_group(0)
+        .spawn()
+        .map_err(|error| BackendError::new("launch_error", error))?;
+    let name = terminal.name;
+    reap_child(child);
+    Ok(name)
+}
+
 fn reap_child(child: Child) {
     let child = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
     let reaper = std::sync::Arc::clone(&child);
-    if thread::Builder::new()
+    if let Err(error) = thread::Builder::new()
         .name("gitreal-terminal-reaper".into())
         .spawn(move || {
-            if let Some(mut child) = reaper.lock().ok().and_then(|mut child| child.take()) {
-                let _ = child.wait();
+            if let Some(mut child) = reaper.lock().ok().and_then(|mut child| child.take())
+                && let Err(error) = child.wait()
+            {
+                eprintln!("Gitreal could not reap external terminal: {error}");
             }
         })
-        .is_err()
-        && let Some(mut child) = child.lock().ok().and_then(|mut child| child.take())
     {
-        let _ = child.wait();
+        eprintln!("Gitreal could not start external terminal reaper: {error}");
+        if let Some(mut child) = child.lock().ok().and_then(|mut child| child.take())
+            && let Err(error) = child.wait()
+        {
+            eprintln!("Gitreal could not reap external terminal: {error}");
+        }
     }
 }
 
@@ -434,6 +556,16 @@ mod tests {
         let script = "echo \"hello world\"; exec '/bin/my'\\''shell'";
         let shell = "/bin/my'shell";
         let cases = [
+            (
+                "ghostty",
+                vec![
+                    "--working-directory=/repo with spaces",
+                    "-e",
+                    shell,
+                    "-lc",
+                    script,
+                ],
+            ),
             ("cosmic-term", vec!["--", shell, "-lc", script]),
             ("x-terminal-emulator", vec!["-e", shell, "-lc", script]),
             (
@@ -474,6 +606,14 @@ mod tests {
                 "{terminal}"
             );
         }
+        assert_eq!(
+            terminal_here_argv("ghostty", cwd),
+            vec![OsString::from("--working-directory=/repo with spaces")]
+        );
+        assert_eq!(
+            terminal_here_argv("/usr/bin/ghostty", cwd),
+            terminal_here_argv("ghostty", cwd)
+        );
     }
 
     #[cfg(target_os = "linux")]

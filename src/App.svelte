@@ -21,6 +21,7 @@
   import { createAutoFetchDebouncer, type AutoFetchReason } from "./lib/autoFetch";
   import { beginBackgroundFetch, finishFetch } from "./lib/autoFetchStatus";
   import { canCommit, groupWorktreeFiles, hasWorktreeChanges, selectFile, summaryTone, worktreeFileCount } from "./lib/worktree";
+  import { terminalButtonEmoji, terminalEmojis, terminalSettingChoice, terminalToggleShortcut } from "./lib/terminal";
 
   type MenuTarget = { kind: "ref"; ref: RefInfo } | { kind: "commit"; oid: string } | { kind: "stash"; stash: StashInfo } | { kind: "worktree"; file: FileChange; staged: boolean };
   type PromptState = { kind: "create" | "rename"; x: number; y: number; ref?: RefInfo; oid: string; name: string; checkout: boolean; message: string };
@@ -47,8 +48,21 @@
   let choosing = $state(false);
   let pushMenuOpen = $state(false);
   let launchMenuOpen = $state(false);
-  let launchPopover = $state<(LaunchPopover & { repoId: string }) | null>(null);
+  let launchPopover = $state<(LaunchPopover & { repoId: string; launchMode: "builtin" | "external" }) | null>(null);
   let launchBusy = $state(false);
+  let launchModes = $state<Record<string, "builtin" | "external">>({});
+  let externalTerminal = $state<string | null>(null);
+  let externalTerminalEmoji = $state<string | null>(null);
+  let externalTerminalChoices = $state<string[]>([]);
+  let externalTerminalSettingsOpen = $state(false);
+  let customTerminalOpen = $state(false);
+  let customTerminalValue = $state("");
+  let terminalPanelOpen = $state(false);
+  let terminalPanelHeight = $state(280);
+  let terminalLaunchRequest = $state<{ repoId: string; repoName: string; requestId: number } | null>(null);
+  let TerminalPanelComponent: typeof import("./TerminalPanel.svelte").default | null = $state(null);
+  let terminalPanelModulePromise: Promise<typeof import("./TerminalPanel.svelte")> | null = null;
+  let terminalRequestId = 0;
   let forceConfirmation = $state<{ repoId: string; branch: string; remote: string } | null>(null);
   let contextMenu = $state<{ x: number; y: number; target: MenuTarget } | null>(null);
   let inlinePrompt = $state<PromptState | null>(null);
@@ -443,6 +457,38 @@
   function applyConfig(config: AppConfig) {
     knownRepos = config.repos;
     launchCommands = config.launch_commands ?? {};
+    launchModes = config.launch_modes ?? {};
+    externalTerminal = config.external_terminal ?? null;
+    externalTerminalEmoji = config.external_terminal_emoji ?? null;
+  }
+
+  async function loadTerminalPanel() {
+    if (!TerminalPanelComponent) {
+      terminalPanelModulePromise ??= import("./TerminalPanel.svelte");
+      TerminalPanelComponent = (await terminalPanelModulePromise).default;
+    }
+    terminalPanelOpen = true;
+  }
+
+  async function toggleTerminalPanel() {
+    if (terminalPanelOpen) {
+      terminalPanelOpen = false;
+      return;
+    }
+    try {
+      await loadTerminalPanel();
+    } catch (failure) {
+      error = nativeError(failure);
+    }
+  }
+
+  async function openBuiltInLaunch(repo: Repository) {
+    await loadTerminalPanel();
+    terminalLaunchRequest = {
+      repoId: repo.repo_id,
+      repoName: repo.name,
+      requestId: ++terminalRequestId,
+    };
   }
 
   async function loadPage(repoId: string, offset: number, token: number) {
@@ -767,6 +813,11 @@
   }
 
   function handleShortcut(event: KeyboardEvent) {
+    if (terminalToggleShortcut(event)) {
+      event.preventDefault();
+      void toggleTerminalPanel();
+      return;
+    }
     if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && wipSelected) {
       event.preventDefault();
       void runCommit();
@@ -857,8 +908,12 @@
     launchBusy = true;
     launchPopover = null;
     try {
-      const terminal = await api.launchRepo(repo.repo_id);
-      showLaunchSuccess(repo, command, terminal);
+      if ((launchModes[repo.path] ?? "builtin") === "builtin") {
+        await openBuiltInLaunch(repo);
+      } else {
+        const terminal = await api.launchRepo(repo.repo_id);
+        showLaunchSuccess(repo, command, terminal);
+      }
     } catch (failure) {
       showOperationError(repo, "launch", command, failure);
     } finally {
@@ -880,20 +935,21 @@
     try {
       const suggestion = await api.launchSuggestion(repo.repo_id);
       if (repository?.repo_id !== repo.repo_id) return;
+      const launchMode = launchModes[repo.path] ?? "builtin";
       if (action === "reset") {
         await api.resetLaunchCommand(repo.repo_id);
         const commands = { ...launchCommands };
         delete commands[repo.path];
         launchCommands = commands;
         if (repository?.repo_id === repo.repo_id) {
-          launchPopover = { repoId: repo.repo_id, ...resetLaunch(suggestion) };
+          launchPopover = { repoId: repo.repo_id, launchMode, ...resetLaunch(suggestion) };
         }
       } else if (action === "edit") {
-        launchPopover = { repoId: repo.repo_id, ...editLaunch(savedCommand, suggestion) };
+        launchPopover = { repoId: repo.repo_id, launchMode, ...editLaunch(savedCommand, suggestion) };
       } else {
         const choice = launchClick(savedCommand, suggestion);
         if (choice.kind === "configure") {
-          launchPopover = { repoId: repo.repo_id, ...choice.popover };
+          launchPopover = { repoId: repo.repo_id, launchMode, ...choice.popover };
         }
       }
     } catch (failure) {
@@ -912,15 +968,87 @@
     launchBusy = true;
     try {
       await api.setLaunchCommand(repo.repo_id, command);
+      await api.setLaunchMode(repo.repo_id, popover.launchMode);
       launchCommands = { ...launchCommands, [repo.path]: command };
+      launchModes = { ...launchModes, [repo.path]: popover.launchMode };
       if (!tabs.some(tab => tab.repository?.repo_id === repo.repo_id)) return;
       launchPopover = null;
-      const terminal = await api.launchRepo(repo.repo_id);
-      showLaunchSuccess(repo, command, terminal);
+      if (popover.launchMode === "builtin") {
+        await openBuiltInLaunch(repo);
+      } else {
+        const terminal = await api.launchRepo(repo.repo_id);
+        showLaunchSuccess(repo, command, terminal);
+      }
     } catch (failure) {
       showOperationError(repo, "launch", command, failure);
     } finally {
       launchBusy = false;
+    }
+  }
+
+  async function openExternalTerminalSettings() {
+    externalTerminalSettingsOpen = !externalTerminalSettingsOpen;
+    if (!externalTerminalSettingsOpen || externalTerminalChoices.length) return;
+    try {
+      externalTerminalChoices = await api.externalTerminals();
+    } catch (failure) {
+      error = nativeError(failure);
+    }
+  }
+
+  async function selectExternalTerminal(value: string) {
+    const choice = terminalSettingChoice(value);
+    if (choice.kind === "custom") {
+      customTerminalOpen = true;
+      customTerminalValue = externalTerminal ?? "";
+      return;
+    }
+    const terminal = choice.terminal;
+    try {
+      await api.setExternalTerminal(terminal);
+      externalTerminal = terminal;
+      customTerminalOpen = false;
+      if (terminal?.split("/").at(-1) === "ghostty") {
+        await api.setExternalTerminalEmoji("👻");
+        externalTerminalEmoji = "👻";
+      }
+    } catch (failure) {
+      error = nativeError(failure);
+    }
+  }
+
+  async function saveCustomTerminal(event: SubmitEvent) {
+    event.preventDefault();
+    const terminal = customTerminalValue.trim();
+    if (!terminal) return;
+    try {
+      await api.setExternalTerminal(terminal);
+      externalTerminal = terminal;
+      customTerminalOpen = false;
+      if (terminal.split("/").at(-1) === "ghostty") {
+        await api.setExternalTerminalEmoji("👻");
+        externalTerminalEmoji = "👻";
+      }
+    } catch (failure) {
+      error = nativeError(failure);
+    }
+  }
+
+  async function selectExternalTerminalEmoji(emoji: string) {
+    try {
+      await api.setExternalTerminalEmoji(emoji);
+      externalTerminalEmoji = emoji;
+    } catch (failure) {
+      error = nativeError(failure);
+    }
+  }
+
+  async function openExternalTerminalHere() {
+    if (!repository) return;
+    try {
+      await api.openExternalTerminal(repository.repo_id);
+    } catch (failure) {
+      showOperationError(repository, "external-terminal", "Open in terminal", failure);
     }
   }
 
@@ -1525,6 +1653,12 @@
                 <strong>{launchPopover.mode === "edit" ? "Edit launch command" : "Launch command"}</strong>
                 <p>{launchPopover.reason}</p>
                 <input aria-label="Launch command" bind:value={launchPopover.command} required />
+                <label class="launch-mode">Launch in
+                  <select bind:value={launchPopover.launchMode}>
+                    <option value="builtin">Built-in terminal</option>
+                    <option value="external">External terminal</option>
+                  </select>
+                </label>
                 <div>
                   <button type="button" onclick={() => { launchPopover = null; }}>Cancel</button>
                   <button type="submit" disabled={!launchPopover.command.trim() || launchBusy}>Launch</button>
@@ -1532,6 +1666,64 @@
               </form>
             {/if}
           </div>
+          <button
+            class="terminal-toggle"
+            aria-expanded={terminalPanelOpen}
+            title="Toggle built-in terminal (Ctrl+`)"
+            onclick={() => { void toggleTerminalPanel(); }}
+          >⌨</button>
+          <div class="external-terminal-control">
+            <div class="launch-button-group">
+              <button
+                title="Open in terminal"
+                aria-label="Open in external terminal"
+                disabled={!repository}
+                oncontextmenu={(event) => {
+                  event.preventDefault();
+                  if (!externalTerminalSettingsOpen) void openExternalTerminalSettings();
+                }}
+                onclick={() => { void openExternalTerminalHere(); }}
+              >{terminalButtonEmoji(externalTerminal, externalTerminalEmoji)}</button>
+              <button class="push-menu-toggle" aria-label="External terminal settings" aria-expanded={externalTerminalSettingsOpen}
+                disabled={!repository} onclick={() => { void openExternalTerminalSettings(); }}>⌄</button>
+            </div>
+            {#if externalTerminalSettingsOpen}
+              <div class="terminal-settings" role="dialog" aria-label="External terminal settings">
+                <label>Terminal
+                  <select value={externalTerminal ?? ""} onchange={(event) => { void selectExternalTerminal(event.currentTarget.value); }}>
+                    <option value="">Automatic</option>
+                    {#each externalTerminalChoices as terminal}
+                      <option value={terminal}>{terminal}</option>
+                    {/each}
+                    {#if externalTerminal && !externalTerminalChoices.includes(externalTerminal)}
+                      <option value={externalTerminal}>{externalTerminal}</option>
+                    {/if}
+                    <option value="__custom__">Custom…</option>
+                  </select>
+                </label>
+                {#if customTerminalOpen}
+                  <form onsubmit={saveCustomTerminal}>
+                    <input aria-label="Custom terminal executable" bind:value={customTerminalValue} placeholder="Executable name or absolute path" />
+                    <button type="submit" disabled={!customTerminalValue.trim()}>Save</button>
+                  </form>
+                {/if}
+                <label>Emoji
+                  <select value={externalTerminalEmoji ?? terminalButtonEmoji(externalTerminal, null)}
+                    onchange={(event) => { void selectExternalTerminalEmoji(event.currentTarget.value); }}>
+                    {#each terminalEmojis as emoji}<option value={emoji}>{emoji}</option>{/each}
+                  </select>
+                </label>
+                <button onclick={() => { externalTerminalSettingsOpen = false; }}>Done</button>
+              </div>
+            {/if}
+          </div>
+          <button
+            class="vscode-toolbar-button"
+            title={repository ? "Open in VSCode" : "Open a repository to use VSCode"}
+            aria-label="Open in VSCode"
+            disabled={!repository}
+            onclick={() => { void openRepositoryInVSCode(); }}
+          >🧩</button>
           <button
             disabled={!repository || activeRepoMutationsDisabled}
             title={repository ? fetchWarnings[repository.repo_id] ?? "Fetch remotes" : "Fetch remotes"}
@@ -1638,6 +1830,16 @@
       {/if}
     </div>
     <footer class="history-footer"><span><span class="status-dot"></span>{repository ? "Live repository history" : "Ready when you are"}</span><span>{total ? `${(Math.floor(scrollTop / ROW_HEIGHT) + 1).toLocaleString()}–${Math.min(total, Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT)).toLocaleString()} of ${total.toLocaleString()}` : "No repository loaded"}</span></footer>
+    {#if TerminalPanelComponent}
+      <TerminalPanelComponent
+        activeRepository={repository}
+        repositories={tabs.flatMap(tab => tab.repository ? [tab.repository] : [])}
+        open={terminalPanelOpen}
+        height={terminalPanelHeight}
+        onHeight={(value) => { terminalPanelHeight = value; }}
+        launchRequest={terminalLaunchRequest}
+      />
+    {/if}
   </main>
 
   <aside class="details" aria-label="Commit details" aria-busy={detailLoading}>

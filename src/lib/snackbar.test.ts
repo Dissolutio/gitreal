@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSnackbarStore, type JobFinishedEvent, type JobStartedEvent, type SnackbarEntry } from "./snackbar";
 
 function events(jobId: string): { started: JobStartedEvent; finished: JobFinishedEvent } {
-  const started = { job_id: jobId, repo_id: "repo-1", kind: "fetch", label: `Fetch ${jobId}` };
+  const started = { job_id: jobId, repo_id: "repo-1", kind: "fetch", label: `Fetch ${jobId}`, background: false };
   return {
     started,
     finished: { ...started, ok: true, message: `Fetched ${jobId}`, stderr_tail: "" },
@@ -64,5 +64,13 @@ describe("snackbar state", () => {
       message: "Push rejected",
       stderr_tail: "details",
     });
+  });
+
+  it("does not create notifications for background job events", () => {
+    const store = createSnackbarStore();
+    const { started, finished } = events("background");
+    store.jobStarted({ ...started, background: true }, "repo");
+    store.jobFinished({ ...finished, background: true }, "repo");
+    expect(snapshot(store)).toEqual([]);
   });
 });

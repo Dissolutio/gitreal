@@ -27,9 +27,11 @@ pub struct JobSpec {
     pub step_labels: Vec<String>,
     pub preconditions: Vec<JobPrecondition>,
     pub action_on_failure: Option<JobAction>,
+    pub action_on_success: Option<JobAction>,
     pub envs: Vec<(OsString, OsString)>,
     pub success_message: String,
     pub timeout: Duration,
+    pub background: bool,
     program: OsString,
 }
 
@@ -41,6 +43,7 @@ pub enum JobPrecondition {
     NoOperation,
     OperationIs { kind: String },
     StashOid { index: usize, expected: String },
+    HeadNotPushed { upstream: String },
 }
 
 impl JobSpec {
@@ -61,9 +64,11 @@ impl JobSpec {
             step_labels: Vec::new(),
             preconditions: Vec::new(),
             action_on_failure: None,
+            action_on_success: None,
             envs: Vec::new(),
             success_message: success_message.into(),
             timeout: JOB_TIMEOUT,
+            background: false,
             program: OsString::from("git"),
         }
     }
@@ -81,17 +86,30 @@ pub struct JobQueue {
     sender: mpsc::Sender<QueueMessage>,
     cancelled: Arc<AtomicBool>,
     pending: Arc<std::sync::atomic::AtomicUsize>,
+    pending_fetches: Arc<std::sync::atomic::AtomicUsize>,
+    pending_history_operations: Arc<std::sync::atomic::AtomicUsize>,
     all_pending: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 struct PendingJob {
     pending: Arc<std::sync::atomic::AtomicUsize>,
+    pending_fetches: Arc<std::sync::atomic::AtomicUsize>,
+    pending_history_operations: Arc<std::sync::atomic::AtomicUsize>,
     all_pending: Arc<std::sync::atomic::AtomicUsize>,
+    is_fetch: bool,
+    is_history_operation: bool,
 }
 
 impl Drop for PendingJob {
     fn drop(&mut self) {
         self.pending.fetch_sub(1, Ordering::AcqRel);
+        if self.is_fetch {
+            self.pending_fetches.fetch_sub(1, Ordering::AcqRel);
+        }
+        if self.is_history_operation {
+            self.pending_history_operations
+                .fetch_sub(1, Ordering::AcqRel);
+        }
         self.all_pending.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -115,6 +133,10 @@ impl JobQueue {
         let worker_cancelled = Arc::clone(&cancelled);
         let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let worker_pending = Arc::clone(&pending);
+        let pending_fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_pending_fetches = Arc::clone(&pending_fetches);
+        let pending_history_operations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_pending_history_operations = Arc::clone(&pending_history_operations);
         let worker_all_pending = Arc::clone(&all_pending);
         let worker_repo_id = repo_id.clone();
         thread::Builder::new()
@@ -128,7 +150,11 @@ impl JobQueue {
                 {
                     let _pending_job = PendingJob {
                         pending: Arc::clone(&worker_pending),
+                        pending_fetches: Arc::clone(&worker_pending_fetches),
+                        pending_history_operations: Arc::clone(&worker_pending_history_operations),
                         all_pending: Arc::clone(&worker_all_pending),
+                        is_fetch: spec.kind == "fetch",
+                        is_history_operation: is_operation_in_progress(&spec.kind),
                     };
                     if worker_cancelled.load(Ordering::Acquire) {
                         event_sink.job_finished(JobFinished {
@@ -140,6 +166,7 @@ impl JobQueue {
                             message: "Job cancelled because the repository was closed".into(),
                             stderr_tail: String::new(),
                             action: None,
+                            background: spec.background,
                         });
                         continue;
                     }
@@ -149,16 +176,32 @@ impl JobQueue {
                         repo_id: worker_repo_id.clone(),
                         kind: spec.kind.clone(),
                         label: spec.label.clone(),
+                        background: spec.background,
                     });
                     let result = run_git(&spec);
                     after_job();
                     let (ok, message, stderr_tail, action) = match result {
                         Ok(output) if output.success => {
-                            let _captured_output = (&output.stdout, output.exit_code);
-                            (true, spec.success_message, output.stderr_tail, None)
+                            let message = if spec.kind == "commit" {
+                                let hash = output.stdout.trim();
+                                if hash.is_empty() {
+                                    "Committed changes".to_owned()
+                                } else {
+                                    format!("Committed {hash} {}", spec.success_message)
+                                }
+                            } else {
+                                spec.success_message
+                            };
+                            (
+                                true,
+                                message,
+                                output.stderr_tail,
+                                spec.action_on_success.clone(),
+                            )
                         }
                         Ok(output) => {
-                            let _captured_output = (&output.stdout, output.exit_code);
+                            let diagnostic = format!("{}\n{}", output.stdout, output.stderr);
+                            let stderr_tail = output_tail(&diagnostic);
                             let conflicts = if is_history_operation(&spec.kind) {
                                 conflicted_file_count(&spec)
                             } else {
@@ -189,7 +232,7 @@ impl JobQueue {
                                 (
                                     false,
                                     format!("{operation} stopped: {conflicts} {noun}"),
-                                    output.stderr_tail,
+                                    stderr_tail,
                                     Some(action),
                                 )
                             } else {
@@ -199,7 +242,7 @@ impl JobQueue {
                                     .cloned()
                                     .unwrap_or_else(|| spec.label.clone());
                                 let message =
-                                    friendly_failure(&spec, &output.stderr, output.timed_out);
+                                    friendly_failure(&spec, &diagnostic, output.timed_out);
                                 let message = if spec.step_labels.len() > 1 {
                                     format!("{step} failed: {message}")
                                 } else {
@@ -207,14 +250,13 @@ impl JobQueue {
                                 };
                                 let action = spec.action_on_failure.clone().filter(|action| {
                                     (action.kind == "stash_and_retry"
-                                        && is_local_changes_failure(&output.stderr))
+                                        && is_local_changes_failure(&diagnostic))
                                         || (action.kind == "force_delete"
-                                            && output
-                                                .stderr
+                                            && diagnostic
                                                 .to_ascii_lowercase()
                                                 .contains("not fully merged"))
                                 });
-                                (false, message, output.stderr_tail, action)
+                                (false, message, stderr_tail, action)
                             }
                         }
                         Err(error) => (false, error, String::new(), None),
@@ -230,6 +272,7 @@ impl JobQueue {
                         message,
                         stderr_tail,
                         action,
+                        background: spec.background,
                     });
                 }
             })
@@ -238,6 +281,8 @@ impl JobQueue {
             sender,
             cancelled,
             pending,
+            pending_fetches,
+            pending_history_operations,
             all_pending,
         }
     }
@@ -249,6 +294,15 @@ impl JobQueue {
     ) -> std::io::Result<JobId> {
         let id = format!("job-{}", NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed));
         self.pending.fetch_add(1, Ordering::AcqRel);
+        let is_fetch = spec.kind == "fetch";
+        if is_fetch {
+            self.pending_fetches.fetch_add(1, Ordering::AcqRel);
+        }
+        let is_history_operation = is_operation_in_progress(&spec.kind);
+        if is_history_operation {
+            self.pending_history_operations
+                .fetch_add(1, Ordering::AcqRel);
+        }
         self.all_pending.fetch_add(1, Ordering::AcqRel);
         self.sender
             .send(QueueMessage::Run {
@@ -258,6 +312,13 @@ impl JobQueue {
             })
             .map_err(|error| {
                 self.pending.fetch_sub(1, Ordering::AcqRel);
+                if is_fetch {
+                    self.pending_fetches.fetch_sub(1, Ordering::AcqRel);
+                }
+                if is_history_operation {
+                    self.pending_history_operations
+                        .fetch_sub(1, Ordering::AcqRel);
+                }
                 self.all_pending.fetch_sub(1, Ordering::AcqRel);
                 std::io::Error::other(error.to_string())
             })?;
@@ -266,6 +327,14 @@ impl JobQueue {
 
     pub fn is_busy(&self) -> bool {
         self.pending.load(Ordering::Acquire) > 0
+    }
+
+    pub fn has_pending_fetch(&self) -> bool {
+        self.pending_fetches.load(Ordering::Acquire) > 0
+    }
+
+    pub fn has_pending_history_operation(&self) -> bool {
+        self.pending_history_operations.load(Ordering::Acquire) > 0
     }
 
     pub fn cancel_queued(&self) {
@@ -300,6 +369,31 @@ fn run_git(spec: &JobSpec) -> Result<GitOutput, String> {
         if let Some(message) = metadata_failure {
             return Ok(precondition_failure(message, None));
         }
+        if let JobPrecondition::HeadNotPushed { upstream } = precondition {
+            let args = vec![
+                "merge-base".into(),
+                "--is-ancestor".into(),
+                "HEAD".into(),
+                upstream.clone(),
+            ];
+            let result = run_git_args(&spec.program, &spec.cwd, &args, spec.timeout, &spec.envs)?;
+            if result.success {
+                return Ok(precondition_failure(
+                    format!(
+                        "This commit is already on {}; amending will require a force push",
+                        upstream.strip_prefix("refs/remotes/").unwrap_or(upstream)
+                    ),
+                    result.exit_code,
+                ));
+            }
+            if result.exit_code != Some(1) {
+                return Ok(precondition_failure(
+                    "Could not verify whether this commit is already pushed".into(),
+                    result.exit_code,
+                ));
+            }
+            continue;
+        }
         let (args, expected) = match precondition {
             JobPrecondition::BranchOid { branch, expected } => (
                 vec!["rev-parse".into(), format!("refs/heads/{branch}")],
@@ -310,7 +404,12 @@ fn run_git(spec: &JobSpec) -> Result<GitOutput, String> {
                 Some(format!("refs/heads/{branch}")),
             ),
             JobPrecondition::WorkingTreeClean => (
-                vec!["status".into(), "--porcelain".into()],
+                vec![
+                    "-c".into(),
+                    "core.fsmonitor=false".into(),
+                    "status".into(),
+                    "--porcelain".into(),
+                ],
                 Some(String::new()),
             ),
             JobPrecondition::HeadOid { expected } => (
@@ -321,7 +420,9 @@ fn run_git(spec: &JobSpec) -> Result<GitOutput, String> {
                 vec!["rev-parse".into(), format!("stash@{{{index}}}")],
                 Some(expected.clone()),
             ),
-            JobPrecondition::NoOperation | JobPrecondition::OperationIs { .. } => continue,
+            JobPrecondition::NoOperation
+            | JobPrecondition::OperationIs { .. }
+            | JobPrecondition::HeadNotPushed { .. } => continue,
         };
         let result = run_git_args(&spec.program, &spec.cwd, &args, spec.timeout, &spec.envs)?;
         let actual = if matches!(precondition, JobPrecondition::WorkingTreeClean) {
@@ -342,7 +443,9 @@ fn run_git(spec: &JobSpec) -> Result<GitOutput, String> {
                     "HEAD changed since the operation was requested".into()
                 }
                 JobPrecondition::StashOid { .. } => "Stash changed since it was selected".into(),
-                JobPrecondition::NoOperation | JobPrecondition::OperationIs { .. } => {
+                JobPrecondition::NoOperation
+                | JobPrecondition::OperationIs { .. }
+                | JobPrecondition::HeadNotPushed { .. } => {
                     unreachable!()
                 }
             };
@@ -439,10 +542,35 @@ fn precondition_failure(message: String, exit_code: Option<i32>) -> GitOutput {
     }
 }
 
+fn output_tail(output: &str) -> String {
+    output
+        .lines()
+        .rev()
+        .take(20)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn is_history_operation(kind: &str) -> bool {
     matches!(
         kind,
         "merge" | "rebase" | "cherry-pick" | "revert" | "continue-operation" | "skip-operation"
+    )
+}
+
+fn is_operation_in_progress(kind: &str) -> bool {
+    matches!(
+        kind,
+        "merge"
+            | "rebase"
+            | "cherry-pick"
+            | "revert"
+            | "continue-operation"
+            | "abort-operation"
+            | "skip-operation"
     )
 }
 
@@ -664,7 +792,32 @@ fn friendly_failure(spec: &JobSpec, stderr: &str, timed_out: bool) -> String {
         return "Git operation timed out".into();
     }
     let text = stderr.to_ascii_lowercase();
-    if matches!(
+    if spec.kind == "commit"
+        && (text.contains("nothing to commit") || text.contains("nothing added to commit"))
+    {
+        "Nothing staged to commit".into()
+    } else if spec.kind == "commit"
+        && (text.contains("please tell me who you are")
+            || text.contains("unable to auto-detect email address")
+            || text.contains("user.name")
+            || text.contains("user.email"))
+    {
+        "Git author identity is not configured; set user.name and user.email".into()
+    } else if spec.kind == "commit"
+        && (text.contains("hook declined")
+            || text.contains("hook rejected")
+            || text.contains("pre-commit hook")
+            || text.contains("hook"))
+    {
+        "Commit hook rejected the commit; see details for hook output".into()
+    } else if spec.kind == "commit"
+        && (text.contains("gpg failed")
+            || text.contains("signing failed")
+            || text.contains("failed to sign")
+            || text.contains("ssh signing"))
+    {
+        "Commit signing failed; check your signing configuration".into()
+    } else if matches!(
         spec.kind.as_str(),
         "checkout" | "checkout-remote" | "checkout-commit"
     ) && is_local_changes_failure(stderr)
@@ -869,6 +1022,38 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(!queue.is_busy());
+    }
+
+    #[test]
+    fn queued_and_running_fetches_are_counted() {
+        let (sink, receiver) = sink();
+        let queue = JobQueue::new("one".into(), sink);
+        let mut spec = slow_spec("0.05");
+        spec.kind = "fetch".into();
+        queue.enqueue(spec, || {}).unwrap();
+        assert!(queue.has_pending_fetch());
+        receive_finished(&receiver);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while queue.has_pending_fetch() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!queue.has_pending_fetch());
+    }
+
+    #[test]
+    fn queued_and_running_history_operations_are_counted() {
+        let (sink, receiver) = sink();
+        let queue = JobQueue::new("one".into(), sink);
+        let mut spec = slow_spec("0.05");
+        spec.kind = "merge".into();
+        queue.enqueue(spec, || {}).unwrap();
+        assert!(queue.has_pending_history_operation());
+        receive_finished(&receiver);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while queue.has_pending_history_operation() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!queue.has_pending_history_operation());
     }
 
     #[test]

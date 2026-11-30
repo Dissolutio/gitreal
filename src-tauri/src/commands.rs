@@ -1,9 +1,11 @@
 use crate::cli::{self, CliAction};
 use crate::config::{AppConfig, ConfigManager};
 use crate::model::{
-    BackendError, CommitDetail, GraphPage, JobFinished, JobId, JobStarted, OpenRepo, RefsResponse,
-    RepoChanged, RepoError, Result,
+    BackendError, CommitDetail, FileDiff, FileDiffSource, GraphPage, JobFinished, JobId,
+    JobStarted, OpenRepo, RefsResponse, RepoChanged, RepoError, Result, WorktreeChanged,
+    WorktreeStatus,
 };
+use crate::repo::auto_fetch::AutoFetchReason;
 use crate::repo::reader::{Backend, EventSink};
 use crate::updater::{self, UpdateInfo, UpdateProgress};
 use std::{
@@ -55,6 +57,10 @@ impl EventSink for TauriEventSink {
     fn job_finished(&self, event: JobFinished) {
         let _ = self.0.emit("job-finished", event);
     }
+
+    fn worktree_changed(&self, event: WorktreeChanged) {
+        let _ = self.0.emit("worktree-changed", event);
+    }
 }
 
 async fn blocking<T: Send + 'static>(
@@ -84,6 +90,61 @@ async fn get_refs(backend: State<'_, Arc<Backend>>, repo_id: String) -> Result<R
 }
 
 #[tauri::command]
+async fn get_worktree_status(
+    backend: State<'_, Arc<Backend>>,
+    repo_id: String,
+) -> Result<WorktreeStatus> {
+    let backend = Arc::clone(&backend);
+    blocking(move || backend.get_worktree_status(&repo_id)).await
+}
+
+#[tauri::command]
+async fn stage_paths(
+    backend: State<'_, Arc<Backend>>,
+    repo_id: String,
+    paths: Vec<String>,
+) -> Result<JobId> {
+    let backend = Arc::clone(&backend);
+    blocking(move || backend.stage_paths(&repo_id, &paths)).await
+}
+
+#[tauri::command]
+async fn stage_all(backend: State<'_, Arc<Backend>>, repo_id: String) -> Result<JobId> {
+    let backend = Arc::clone(&backend);
+    blocking(move || backend.stage_all(&repo_id)).await
+}
+
+#[tauri::command]
+async fn unstage_paths(
+    backend: State<'_, Arc<Backend>>,
+    repo_id: String,
+    paths: Vec<String>,
+) -> Result<JobId> {
+    let backend = Arc::clone(&backend);
+    blocking(move || backend.unstage_paths(&repo_id, &paths)).await
+}
+
+#[tauri::command]
+async fn unstage_all(backend: State<'_, Arc<Backend>>, repo_id: String) -> Result<JobId> {
+    let backend = Arc::clone(&backend);
+    blocking(move || backend.unstage_all(&repo_id)).await
+}
+
+#[tauri::command]
+async fn commit_changes(
+    backend: State<'_, Arc<Backend>>,
+    repo_id: String,
+    summary: String,
+    description: String,
+    amend: bool,
+    allow_amend_pushed: bool,
+) -> Result<JobId> {
+    let backend = Arc::clone(&backend);
+    blocking(move || backend.commit(&repo_id, &summary, &description, amend, allow_amend_pushed))
+        .await
+}
+
+#[tauri::command]
 async fn get_graph_page(
     backend: State<'_, Arc<Backend>>,
     repo_id: String,
@@ -105,6 +166,20 @@ async fn get_commit_detail(
 }
 
 #[tauri::command]
+async fn get_file_diff(
+    backend: State<'_, Arc<Backend>>,
+    repo_id: String,
+    source: FileDiffSource,
+    path: String,
+    old_path: Option<String>,
+    force: bool,
+) -> Result<FileDiff> {
+    let backend = Arc::clone(&backend);
+    blocking(move || backend.get_file_diff(&repo_id, source, &path, old_path.as_deref(), force))
+        .await
+}
+
+#[tauri::command]
 async fn fetch(
     backend: State<'_, Arc<Backend>>,
     repo_id: String,
@@ -112,6 +187,33 @@ async fn fetch(
 ) -> Result<JobId> {
     let backend = Arc::clone(&backend);
     blocking(move || backend.fetch(&repo_id, remote.as_deref())).await
+}
+
+#[tauri::command]
+async fn request_auto_fetch(
+    app: AppHandle,
+    backend: State<'_, Arc<Backend>>,
+    config: State<'_, Arc<ConfigManager>>,
+    repo_id: String,
+    reason: AutoFetchReason,
+) -> Result<Option<JobId>> {
+    let backend = Arc::clone(&backend);
+    let config = Arc::clone(&config);
+    let visible = app
+        .get_webview_window("main")
+        .and_then(|window| window.is_visible().ok())
+        .unwrap_or(false);
+    blocking(move || {
+        let config = config.get_config()?;
+        backend.request_auto_fetch(
+            &repo_id,
+            reason,
+            config.auto_fetch,
+            config.auto_fetch_interval_minutes,
+            visible,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -399,6 +501,76 @@ async fn get_config(config: State<'_, Arc<ConfigManager>>) -> Result<AppConfig> 
 }
 
 #[tauri::command]
+async fn get_launch_suggestion(
+    backend: State<'_, Arc<Backend>>,
+    repo_id: String,
+) -> Result<Option<crate::launch::LaunchSuggestion>> {
+    let backend = Arc::clone(&backend);
+    blocking(move || {
+        let path = backend.repo_path(&repo_id)?;
+        crate::launch::detect_at(&path)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_launch_command(
+    backend: State<'_, Arc<Backend>>,
+    config: State<'_, Arc<ConfigManager>>,
+    repo_id: String,
+    command: String,
+) -> Result<()> {
+    let backend = Arc::clone(&backend);
+    let config = Arc::clone(&config);
+    blocking(move || {
+        let path = backend.repo_path(&repo_id)?;
+        config.set_launch_command(path.to_string_lossy().into_owned(), command)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn reset_launch_command(
+    backend: State<'_, Arc<Backend>>,
+    config: State<'_, Arc<ConfigManager>>,
+    repo_id: String,
+) -> Result<()> {
+    let backend = Arc::clone(&backend);
+    let config = Arc::clone(&config);
+    blocking(move || {
+        let path = backend.repo_path(&repo_id)?;
+        config.reset_launch_command(path.to_string_lossy().into_owned())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn launch_repo(
+    backend: State<'_, Arc<Backend>>,
+    config: State<'_, Arc<ConfigManager>>,
+    repo_id: String,
+) -> Result<String> {
+    let backend = Arc::clone(&backend);
+    let config = Arc::clone(&config);
+    blocking(move || {
+        let path = backend.repo_path(&repo_id)?;
+        let app_config = config.get_config()?;
+        let key = path.to_string_lossy();
+        let command = app_config
+            .launch_commands
+            .get(key.as_ref())
+            .ok_or_else(|| {
+                BackendError::new(
+                    "launch_not_configured",
+                    "Set up a launch command before launching this repository",
+                )
+            })?;
+        crate::launch::launch_terminal(&path, command, app_config.launch_terminal.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
 async fn check_for_update(app: AppHandle) -> Result<Option<UpdateInfo>> {
     updater::check_and_emit(&app).await
 }
@@ -546,6 +718,37 @@ async fn set_check_for_updates(
 }
 
 #[tauri::command]
+async fn set_auto_fetch(
+    app: AppHandle,
+    config: State<'_, Arc<ConfigManager>>,
+    enabled: bool,
+) -> Result<()> {
+    let manager = Arc::clone(&config);
+    blocking(move || manager.set_auto_fetch(enabled)).await?;
+    let updated = config.get_config()?;
+    refresh_tray_menu(
+        &app,
+        &updated
+            .tabs
+            .iter()
+            .map(|tab| tab.path.clone())
+            .collect::<Vec<_>>(),
+        updated.start_at_login,
+        updated.check_for_updates,
+    );
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_auto_fetch_interval_minutes(
+    config: State<'_, Arc<ConfigManager>>,
+    minutes: u32,
+) -> Result<()> {
+    let manager = Arc::clone(&config);
+    blocking(move || manager.set_auto_fetch_interval_minutes(minutes)).await
+}
+
+#[tauri::command]
 fn get_window_visibility(app: AppHandle) -> bool {
     app.get_webview_window("main")
         .and_then(|window| window.is_visible().ok())
@@ -631,6 +834,7 @@ fn populate_tray_menu(
     paths: &[String],
     start_at_login: bool,
     check_for_updates: bool,
+    auto_fetch: bool,
 ) -> tauri::Result<()> {
     while menu.remove_at(0)?.is_some() {}
     let heading = MenuItem::with_id(app, "open-tabs", "Open tabs", false, None::<&str>)?;
@@ -674,6 +878,15 @@ fn populate_tray_menu(
         None::<&str>,
     )?;
     menu.append(&update_checks)?;
+    let auto_fetch_item = CheckMenuItem::with_id(
+        app,
+        "auto-fetch",
+        "Auto-fetch",
+        true,
+        auto_fetch,
+        None::<&str>,
+    )?;
+    menu.append(&auto_fetch_item)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     menu.append(&quit)?;
     Ok(())
@@ -693,7 +906,16 @@ fn refresh_tray_menu(
         return;
     };
     if let Some((_, menu)) = guard.as_ref()
-        && let Err(error) = populate_tray_menu(app, menu, paths, start_at_login, check_for_updates)
+        && let Err(error) = populate_tray_menu(
+            app,
+            menu,
+            paths,
+            start_at_login,
+            check_for_updates,
+            app.try_state::<Arc<ConfigManager>>()
+                .and_then(|config| config.get_config().ok())
+                .is_none_or(|config| config.auto_fetch),
+        )
     {
         eprintln!("Gitreal could not update the tray menu: {error}");
     }
@@ -718,6 +940,7 @@ fn initialize_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             .collect::<Vec<_>>(),
         config.start_at_login,
         config.check_for_updates,
+        config.auto_fetch,
     )?;
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
@@ -786,6 +1009,31 @@ fn initialize_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                             }
                             Err(error) => {
                                 eprintln!("Gitreal could not read update-check setting: {error}")
+                            }
+                        }
+                    }
+                }
+                "auto-fetch" => {
+                    if let Some(config) = app.try_state::<Arc<ConfigManager>>() {
+                        match config.get_config() {
+                            Ok(current) => {
+                                if let Err(error) = config.set_auto_fetch(!current.auto_fetch) {
+                                    eprintln!("Gitreal could not update auto-fetch: {error}");
+                                } else if let Ok(updated) = config.get_config() {
+                                    refresh_tray_menu(
+                                        app,
+                                        &updated
+                                            .tabs
+                                            .iter()
+                                            .map(|tab| tab.path.clone())
+                                            .collect::<Vec<_>>(),
+                                        updated.start_at_login,
+                                        updated.check_for_updates,
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!("Gitreal could not read auto-fetch setting: {error}")
                             }
                         }
                     }
@@ -909,9 +1157,17 @@ pub fn run() {
             open_repo,
             close_repo,
             get_refs,
+            get_worktree_status,
+            stage_paths,
+            stage_all,
+            unstage_paths,
+            unstage_all,
+            commit_changes,
             get_graph_page,
             get_commit_detail,
+            get_file_diff,
             fetch,
+            request_auto_fetch,
             pull,
             push,
             force_push,
@@ -941,6 +1197,10 @@ pub fn run() {
             open_in_vscode,
             stash_and_checkout,
             get_config,
+            get_launch_suggestion,
+            set_launch_command,
+            reset_launch_command,
+            launch_repo,
             check_for_update,
             install_update_and_restart,
             open_release_page,
@@ -950,6 +1210,8 @@ pub fn run() {
             remove_known_repo,
             set_start_at_login,
             set_check_for_updates,
+            set_auto_fetch,
+            set_auto_fetch_interval_minutes,
             get_window_visibility,
             quit_app
         ])

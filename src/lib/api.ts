@@ -3,7 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { JobFinishedEvent, JobStartedEvent } from "./snackbar";
 import type { UpdateInfo, UpdateProgress } from "./update";
 
-export interface Repository { repo_id: string; path: string; name: string }
+export interface Repository { repo_id: string; path: string; name: string; worktree_status: WorktreeStatus }
 export interface KnownRepo { path: string; name: string; last_opened: number }
 export interface PersistedTab { path: string }
 export interface AppConfig {
@@ -11,6 +11,10 @@ export interface AppConfig {
   active_tab: string | null;
   start_at_login: boolean;
   check_for_updates: boolean;
+  auto_fetch: boolean;
+  auto_fetch_interval_minutes: number;
+  launch_commands?: Record<string, string>;
+  launch_terminal?: string | null;
   repos: KnownRepo[];
   tabs: PersistedTab[];
 }
@@ -47,7 +51,21 @@ export interface RefsResponse {
   conflicted_files: number;
   generation: number;
 }
+export interface FileChange {
+  path: string;
+  old_path: string | null;
+  kind: "added" | "modified" | "deleted" | "renamed" | "typechange" | "untracked" | "conflicted";
+}
+export interface WorktreeStatus {
+  staged: FileChange[];
+  unstaged: FileChange[];
+  untracked: FileChange[];
+  conflicted: FileChange[];
+  truncated: boolean;
+  generation: number;
+}
 export interface RepoChangedEvent { repo_id: string; generation: number }
+export interface WorktreeChangedEvent { repo_id: string; generation: number }
 export interface RepoErrorEvent { repo_id: string; message: string }
 export interface GraphEdge { from_lane: number; to_lane: number; parent_id: string }
 export interface GraphRow {
@@ -76,7 +94,29 @@ export interface CommitDetail {
   parents: string[];
   changed_paths: ChangedPath[];
 }
+export type FileDiffSource =
+  | { kind: "worktree_unstaged" }
+  | { kind: "worktree_staged" }
+  | { kind: "commit"; oid: string };
+export interface FileDiffLine {
+  kind: "context" | "added" | "removed";
+  old_no: number | null;
+  new_no: number | null;
+  text: string;
+}
+export interface FileDiff {
+  path: string;
+  old_path: string | null;
+  binary: boolean;
+  too_large: boolean;
+  old_no_newline: boolean;
+  new_no_newline: boolean;
+  lines: FileDiffLine[];
+  hunks: { start_index: number; end_index: number }[];
+  stats: { added: number; removed: number };
+}
 export interface NativeError { code: string; message: string }
+export interface LaunchSuggestion { command: string; reason: string }
 
 export function nativeError(error: unknown): NativeError {
   if (typeof error === "object" && error !== null && "code" in error && "message" in error) {
@@ -93,6 +133,9 @@ async function call<T>(command: string, args: Record<string, unknown>): Promise<
 export const desktop = isTauri();
 export function onRepoChanged(handler: (event: RepoChangedEvent) => void): Promise<UnlistenFn> {
   return desktop ? listen<RepoChangedEvent>("repo-changed", event => handler(event.payload)) : Promise.resolve(() => {});
+}
+export function onWorktreeChanged(handler: (event: WorktreeChangedEvent) => void): Promise<UnlistenFn> {
+  return desktop ? listen<WorktreeChangedEvent>("worktree-changed", event => handler(event.payload)) : Promise.resolve(() => {});
 }
 export function onRepoError(handler: (event: RepoErrorEvent) => void): Promise<UnlistenFn> {
   return desktop ? listen<RepoErrorEvent>("repo-error", event => handler(event.payload)) : Promise.resolve(() => {});
@@ -122,12 +165,34 @@ export const api = {
   open: (path: string) => call<Repository>("open_repo", { path }),
   close: (repoId: string) => call<null>("close_repo", { repoId }),
   refs: (repoId: string) => call<RefsResponse>("get_refs", { repoId }),
+  worktreeStatus: (repoId: string) => call<WorktreeStatus>("get_worktree_status", { repoId }),
+  stagePaths: (repoId: string, paths: string[]) =>
+    call<string>("stage_paths", { repoId, paths }),
+  stageAll: (repoId: string) => call<string>("stage_all", { repoId }),
+  unstagePaths: (repoId: string, paths: string[]) =>
+    call<string>("unstage_paths", { repoId, paths }),
+  unstageAll: (repoId: string) => call<string>("unstage_all", { repoId }),
+  commit: (repoId: string, summary: string, description: string, amend: boolean, allowAmendPushed: boolean) =>
+    call<string>("commit_changes", {
+      repoId,
+      summary,
+      description,
+      amend,
+      allowAmendPushed,
+    }),
   page: (repoId: string, offset: number, limit: number) =>
     call<GraphPage>("get_graph_page", { repoId, offset, limit }),
   detail: (repoId: string, commitId: string) =>
     call<CommitDetail>("get_commit_detail", { repoId, commitId }),
+  fileDiff: (repoId: string, source: FileDiffSource, path: string, oldPath?: string | null, force = false) =>
+    call<FileDiff>("get_file_diff", { repoId, source, path, oldPath, force }),
   fetch: (repoId: string, remote?: string) =>
     call<string>("fetch", { repoId, remote }),
+  requestAutoFetch: (repoId: string, reason: "tab_activated" | "window_focused") =>
+    call<string | null>("request_auto_fetch", { repoId, reason }),
+  setAutoFetch: (enabled: boolean) => call<null>("set_auto_fetch", { enabled }),
+  setAutoFetchIntervalMinutes: (minutes: number) =>
+    call<null>("set_auto_fetch_interval_minutes", { minutes }),
   pull: (repoId: string) => call<string>("pull", { repoId }),
   push: (repoId: string, branch: string) =>
     call<string>("push", { repoId, branch }),
@@ -182,6 +247,13 @@ export const api = {
   pushRemote: (repoId: string, branch: string) =>
     call<string>("get_push_remote", { repoId, branch }),
   config: () => call<AppConfig>("get_config", {}),
+  launchSuggestion: (repoId: string) =>
+    call<LaunchSuggestion | null>("get_launch_suggestion", { repoId }),
+  setLaunchCommand: (repoId: string, command: string) =>
+    call<void>("set_launch_command", { repoId, command }),
+  resetLaunchCommand: (repoId: string) =>
+    call<void>("reset_launch_command", { repoId }),
+  launchRepo: (repoId: string) => call<string>("launch_repo", { repoId }),
   installUpdate: () => call<void>("install_update_and_restart", {}),
   openReleasePage: () => call<void>("open_release_page", {}),
   frontendReady: () => call<void>("frontend_ready", {}),

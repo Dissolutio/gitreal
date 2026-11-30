@@ -1,14 +1,16 @@
 use crate::{
     model::{
-        BackendError, ChangedPath, CommitDetail, GraphPage, GraphRow, JobFinished, JobId,
-        JobStarted, OpenRepo, OperationInfo, RefInfo, RefsResponse, RepoChanged, RepoError, Result,
-        StashInfo,
+        BackendError, ChangedPath, CommitDetail, FileDiff, FileDiffSource, GraphPage, GraphRow,
+        JobFinished, JobId, JobStarted, OpenRepo, OperationInfo, RefInfo, RefsResponse,
+        RepoChanged, RepoError, Result, StashInfo, WorktreeChanged, WorktreeStatus,
     },
+    repo::auto_fetch::{AutoFetchConditions, AutoFetchReason, AutoFetchScheduler},
     repo::branch_ops,
     repo::graph::{LaneLayout, assign_lanes, page_edges},
     repo::jobs::{JobQueue, JobSpec},
     repo::remote_ops,
     repo::watcher::{MetadataWatcher, WatchChanges, WatchSignal},
+    repo::worktree::read_worktree_status,
 };
 use gix::bstr::ByteSlice;
 use std::{
@@ -20,6 +22,7 @@ use std::{
         Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
+    time::Instant,
 };
 
 const MAX_PAGE_SIZE: usize = 500;
@@ -32,6 +35,7 @@ struct RefFingerprint(Vec<RefFingerprintEntry>);
 
 struct Repository {
     path: PathBuf,
+    is_bare: bool,
     state: RwLock<RepositoryState>,
     refresh_lock: Mutex<()>,
     watcher: Mutex<Option<MetadataWatcher>>,
@@ -46,6 +50,7 @@ struct RepositoryState {
     ref_fingerprint: RefFingerprint,
     operation: Option<OperationInfo>,
     conflicted_files: usize,
+    worktree_status: WorktreeStatus,
     snapshot: Option<Arc<Snapshot>>,
     generation: u64,
 }
@@ -76,6 +81,7 @@ pub struct Backend {
     repositories: Mutex<HashMap<String, Arc<Repository>>>,
     job_queues: Mutex<HashMap<String, Arc<JobQueue>>>,
     update_installing: Mutex<bool>,
+    auto_fetch_scheduler: Arc<Mutex<AutoFetchScheduler>>,
     pending_jobs: Arc<std::sync::atomic::AtomicUsize>,
     next_id: AtomicU64,
     event_sink: Arc<dyn EventSink>,
@@ -86,6 +92,7 @@ pub trait EventSink: Send + Sync + 'static {
     fn repo_error(&self, event: RepoError);
     fn job_started(&self, event: JobStarted);
     fn job_finished(&self, event: JobFinished);
+    fn worktree_changed(&self, _: WorktreeChanged) {}
 }
 
 struct NullEventSink;
@@ -109,6 +116,7 @@ impl Backend {
             repositories: Mutex::new(HashMap::new()),
             job_queues: Mutex::new(HashMap::new()),
             update_installing: Mutex::new(false),
+            auto_fetch_scheduler: Arc::new(Mutex::new(AutoFetchScheduler::default())),
             pending_jobs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             next_id: AtomicU64::new(0),
             event_sink,
@@ -127,8 +135,11 @@ impl Backend {
         let stash_signature = read_stash_signature(&repo)?;
         let stashes = read_stashes(&repo)?;
         let (operation, conflicted_files) = read_operation(&repo, &refs)?;
+        let is_bare = repo.is_bare();
+        let worktree_status = read_worktree_status(&path, is_bare)?;
         let repository = Arc::new(Repository {
             path: path.clone(),
+            is_bare,
             state: RwLock::new(RepositoryState {
                 refs,
                 stashes,
@@ -137,6 +148,7 @@ impl Backend {
                 ref_fingerprint,
                 operation,
                 conflicted_files,
+                worktree_status,
                 snapshot: None,
                 generation: 0,
             }),
@@ -144,6 +156,12 @@ impl Backend {
             watcher: Mutex::new(None),
             closed: AtomicBool::new(false),
         });
+        let worktree_status = repository
+            .state
+            .read()
+            .map_err(|_| BackendError::new("internal_error", "Repository state unavailable"))?
+            .worktree_status
+            .clone();
         let repo_id = format!("repo-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let event_repo_id = repo_id.clone();
         let weak_repository = Arc::downgrade(&repository);
@@ -162,6 +180,16 @@ impl Backend {
                     }),
                     Ok(None) => {}
                     Err(error) => watcher_error = Some(error.message),
+                }
+                if changes.status {
+                    match repository.refresh_worktree_status() {
+                        Ok(Some(generation)) => event_sink.worktree_changed(WorktreeChanged {
+                            repo_id: event_repo_id.clone(),
+                            generation,
+                        }),
+                        Ok(None) => {}
+                        Err(error) => watcher_error = Some(error.message),
+                    }
                 }
                 if let Some(message) = watcher_error {
                     event_sink.repo_error(RepoError {
@@ -196,6 +224,7 @@ impl Backend {
                 .to_string_lossy()
                 .into(),
             path: path.to_string_lossy().into(),
+            worktree_status,
         })
     }
 
@@ -223,10 +252,77 @@ impl Backend {
         Ok(())
     }
 
+    pub fn repo_path(&self, repo_id: &str) -> Result<PathBuf> {
+        Ok(self.repository(repo_id)?.path.clone())
+    }
+
     pub fn fetch(&self, repo_id: &str, remote: Option<&str>) -> Result<JobId> {
+        let _scheduler = self
+            .auto_fetch_scheduler
+            .lock()
+            .map_err(|_| BackendError::new("internal_error", "Auto-fetch state unavailable"))?;
         let repository = self.repository(repo_id)?;
         let spec = remote_ops::fetch(repository.path.clone(), remote)?;
         self.enqueue_job(repo_id, repository, spec)
+    }
+
+    pub fn request_auto_fetch(
+        &self,
+        repo_id: &str,
+        _reason: AutoFetchReason,
+        enabled: bool,
+        interval_minutes: u32,
+        window_visible: bool,
+    ) -> Result<Option<JobId>> {
+        if !enabled || !window_visible {
+            return Ok(None);
+        }
+        let repository = self.repository(repo_id)?;
+        let scheduler = self
+            .auto_fetch_scheduler
+            .lock()
+            .map_err(|_| BackendError::new("internal_error", "Auto-fetch state unavailable"))?;
+        let (queue_has_fetch, queue_has_operation) = self
+            .job_queues
+            .lock()
+            .map_err(|_| BackendError::new("internal_error", "Git job queue unavailable"))?
+            .get(repo_id)
+            .map(|queue| {
+                (
+                    queue.has_pending_fetch(),
+                    queue.has_pending_history_operation(),
+                )
+            })
+            .unwrap_or_default();
+        let has_remote = gix::open(&repository.path)
+            .map_err(BackendError::git)?
+            .remote_names()
+            .iter()
+            .next()
+            .is_some();
+        let operation_in_progress = queue_has_operation
+            || matches!(
+                crate::repo::history_ops::detect_operation(&repository.path)?,
+                Some("merge" | "rebase" | "cherry-pick" | "revert")
+            );
+        let now = Instant::now();
+        if !scheduler.should_fetch(
+            repo_id,
+            AutoFetchConditions {
+                enabled,
+                has_remote,
+                fetch_pending: queue_has_fetch,
+                operation_in_progress,
+                window_visible,
+                interval_minutes,
+            },
+            now,
+        ) {
+            return Ok(None);
+        }
+        let mut spec = remote_ops::fetch(repository.path.clone(), None)?;
+        spec.background = true;
+        self.enqueue_job(repo_id, repository, spec).map(Some)
     }
 
     pub fn pull(&self, repo_id: &str) -> Result<JobId> {
@@ -366,6 +462,98 @@ impl Backend {
     pub fn stash_pop(&self, repo_id: &str) -> Result<JobId> {
         let repository = self.repository(repo_id)?;
         let spec = branch_ops::stash_pop(repository.path.clone());
+        self.enqueue_job(repo_id, repository, spec)
+    }
+
+    pub fn stage_paths(&self, repo_id: &str, paths: &[String]) -> Result<JobId> {
+        let repository = self.repository(repo_id)?;
+        let spec = crate::repo::commit_ops::stage_paths(repository.path.clone(), paths)?;
+        self.enqueue_job(repo_id, repository, spec)
+    }
+
+    pub fn stage_all(&self, repo_id: &str) -> Result<JobId> {
+        let repository = self.repository(repo_id)?;
+        let spec = crate::repo::commit_ops::stage_all(repository.path.clone());
+        self.enqueue_job(repo_id, repository, spec)
+    }
+
+    pub fn unstage_paths(&self, repo_id: &str, paths: &[String]) -> Result<JobId> {
+        let repository = self.repository(repo_id)?;
+        let has_head = !gix::open(&repository.path)
+            .map_err(BackendError::git)?
+            .head()
+            .map_err(BackendError::git)?
+            .is_unborn();
+        let spec =
+            crate::repo::commit_ops::unstage_paths(repository.path.clone(), paths, has_head)?;
+        self.enqueue_job(repo_id, repository, spec)
+    }
+
+    pub fn unstage_all(&self, repo_id: &str) -> Result<JobId> {
+        let repository = self.repository(repo_id)?;
+        let has_head = !gix::open(&repository.path)
+            .map_err(BackendError::git)?
+            .head()
+            .map_err(BackendError::git)?
+            .is_unborn();
+        let spec = crate::repo::commit_ops::unstage_all(repository.path.clone(), has_head);
+        self.enqueue_job(repo_id, repository, spec)
+    }
+
+    pub fn commit(
+        &self,
+        repo_id: &str,
+        summary: &str,
+        description: &str,
+        amend: bool,
+        allow_amend_pushed: bool,
+    ) -> Result<JobId> {
+        let repository = self.repository(repo_id)?;
+        let state = repository
+            .state
+            .read()
+            .map_err(|_| BackendError::new("internal_error", "Repository state unavailable"))?;
+        let current_branch = state
+            .refs
+            .iter()
+            .find(|reference| reference.is_head && reference.kind == "local");
+        let amend_pushed = if amend && !allow_amend_pushed {
+            state
+                .refs
+                .iter()
+                .find(|reference| reference.is_head && reference.kind == "local")
+                .and_then(|branch| branch.upstream.as_ref())
+                .and_then(|upstream| {
+                    state
+                        .refs
+                        .iter()
+                        .find(|reference| reference.name == *upstream)
+                        .map(|reference| reference.full_name.clone())
+                })
+        } else {
+            None
+        };
+        let branch_name = current_branch.map(|branch| branch.name.clone());
+        drop(state);
+        let mut spec = crate::repo::commit_ops::commit(
+            repository.path.clone(),
+            summary,
+            description,
+            amend,
+            amend_pushed,
+        )?;
+        if let Some(branch) = branch_name {
+            spec.success_message = format!("on {branch}");
+            spec.action_on_success = Some(crate::model::JobAction {
+                kind: "push".into(),
+                label: "Push".into(),
+                payload: serde_json::json!({ "branch": branch }),
+            });
+        } else {
+            spec.success_message = "changes".into();
+        }
+        spec.additional_steps
+            .push(vec!["rev-parse".into(), "--short".into(), "HEAD".into()]);
         self.enqueue_job(repo_id, repository, spec)
     }
 
@@ -518,6 +706,8 @@ impl Backend {
         let weak_repository = Arc::downgrade(&repository);
         let event_sink = Arc::clone(&self.event_sink);
         let event_repo_id = repo_id.to_owned();
+        let is_fetch = spec.kind == "fetch";
+        let auto_fetch_scheduler = Arc::clone(&self.auto_fetch_scheduler);
         queue
             .enqueue(spec, move || {
                 if let Some(repository) = weak_repository.upgrade() {
@@ -532,6 +722,20 @@ impl Backend {
                             message: error.message,
                         }),
                     }
+                    match repository.refresh_worktree_status() {
+                        Ok(Some(generation)) => event_sink.worktree_changed(WorktreeChanged {
+                            repo_id: event_repo_id.clone(),
+                            generation,
+                        }),
+                        Ok(None) => {}
+                        Err(error) => event_sink.repo_error(RepoError {
+                            repo_id: event_repo_id.clone(),
+                            message: error.message,
+                        }),
+                    }
+                }
+                if is_fetch && let Ok(mut scheduler) = auto_fetch_scheduler.lock() {
+                    scheduler.record_fetch_attempt(event_repo_id, Instant::now());
                 }
             })
             .map_err(|error| BackendError::new("internal_error", error))
@@ -586,6 +790,55 @@ impl Backend {
             conflicted_files: state.conflicted_files,
             generation: state.generation,
         })
+    }
+
+    pub fn get_worktree_status(&self, repo_id: &str) -> Result<WorktreeStatus> {
+        let repository = self.repository(repo_id)?;
+        if let Some(generation) = repository.refresh_worktree_status()? {
+            self.event_sink.worktree_changed(WorktreeChanged {
+                repo_id: repo_id.to_owned(),
+                generation,
+            });
+        }
+        repository
+            .state
+            .read()
+            .map(|state| state.worktree_status.clone())
+            .map_err(|_| BackendError::new("internal_error", "Repository state unavailable"))
+    }
+
+    pub fn get_file_diff(
+        &self,
+        repo_id: &str,
+        source: FileDiffSource,
+        path: &str,
+        old_path: Option<&str>,
+        force: bool,
+    ) -> Result<FileDiff> {
+        let repository = self.repository(repo_id)?;
+        if let FileDiffSource::Commit { oid } = &source {
+            if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(BackendError::new(
+                    "invalid_commit_id",
+                    "Expected a full hexadecimal object ID",
+                ));
+            }
+            let id = gix::ObjectId::from_hex(oid.as_bytes()).map_err(BackendError::git)?;
+            let is_stash = repository
+                .state
+                .read()
+                .map_err(|_| BackendError::new("internal_error", "Repository state unavailable"))?
+                .stashes
+                .iter()
+                .any(|stash| stash.oid == *oid);
+            if !is_stash && !repository.snapshot()?.0.ids.contains(&id) {
+                return Err(BackendError::new(
+                    "unknown_commit",
+                    "Commit is not in this repository snapshot",
+                ));
+            }
+        }
+        crate::repo::file_diff::read_file_diff(&repository.path, source, path, old_path, force)
     }
 
     pub fn get_graph_page(&self, repo_id: &str, offset: usize, limit: usize) -> Result<GraphPage> {
@@ -735,6 +988,32 @@ impl Backend {
 }
 
 impl Repository {
+    fn refresh_worktree_status(&self) -> Result<Option<u64>> {
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let _refresh = self
+            .refresh_lock
+            .lock()
+            .map_err(|_| BackendError::new("internal_error", "Repository refresh unavailable"))?;
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let mut status = read_worktree_status(&self.path, self.is_bare)?;
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| BackendError::new("internal_error", "Repository state unavailable"))?;
+        let previous = &state.worktree_status;
+        if previous.fingerprint == status.fingerprint && previous.truncated == status.truncated {
+            return Ok(None);
+        }
+        status.generation = previous.generation.saturating_add(1);
+        let generation = status.generation;
+        state.worktree_status = status;
+        Ok(Some(generation))
+    }
+
     fn snapshot(&self) -> Result<(Arc<Snapshot>, u64)> {
         loop {
             let (refs, generation, snapshot) = {
@@ -1473,6 +1752,42 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     }
 
+    #[test]
+    fn graph_paging_never_recomputes_worktree_status() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("repo");
+        fs::create_dir(&path).unwrap();
+        git(&path, &["init", "-b", "main"]);
+        let backend = Backend::default();
+        let opened = backend.open_repo(path.to_string_lossy().into()).unwrap();
+        crate::repo::worktree::reset_status_read_count();
+
+        backend.get_graph_page(&opened.repo_id, 0, 20).unwrap();
+        assert_eq!(crate::repo::worktree::status_read_count(), 0);
+
+        backend.close_repo(&opened.repo_id).unwrap();
+    }
+
+    #[test]
+    fn worktree_generation_advances_only_when_status_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("repo");
+        fs::create_dir(&path).unwrap();
+        git(&path, &["init", "-b", "main"]);
+        let backend = Backend::default();
+        let opened = backend.open_repo(path.to_string_lossy().into()).unwrap();
+        assert_eq!(opened.worktree_status.generation, 0);
+
+        fs::write(path.join("new file.txt"), "new").unwrap();
+        let changed = backend.get_worktree_status(&opened.repo_id).unwrap();
+        assert_eq!(changed.generation, 1);
+        assert_eq!(changed.untracked[0].path, "new file.txt");
+        let unchanged = backend.get_worktree_status(&opened.repo_id).unwrap();
+        assert_eq!(unchanged.generation, 1);
+
+        backend.close_repo(&opened.repo_id).unwrap();
+    }
+
     fn commit_tree(path: &Path, tree: &str, parent: &str, message: &str) -> String {
         git(path, &["commit-tree", tree, "-p", parent, "-m", message])
     }
@@ -1651,6 +1966,7 @@ mod tests {
 
         let repository = Arc::new(Repository {
             path: PathBuf::new(),
+            is_bare: false,
             state: RwLock::new(RepositoryState {
                 refs: Vec::new(),
                 stashes: Vec::new(),
@@ -1659,6 +1975,7 @@ mod tests {
                 ref_fingerprint: RefFingerprint(Vec::new()),
                 operation: None,
                 conflicted_files: 0,
+                worktree_status: WorktreeStatus::default(),
                 snapshot: Some(Arc::new(snapshot)),
                 generation: 0,
             }),
@@ -1841,12 +2158,14 @@ mod tests {
         let ref_fingerprint = read_ref_fingerprint(&repo).unwrap();
         let repository = Repository {
             path: path.to_path_buf(),
+            is_bare: repo.is_bare(),
             state: RwLock::new(RepositoryState {
                 refs: renamed_refs,
                 upstream_cache: cache.clone(),
                 ref_fingerprint,
                 operation: operation.0,
                 conflicted_files: operation.1,
+                worktree_status: WorktreeStatus::default(),
                 stashes: Vec::new(),
                 stash_signature: None,
                 snapshot: None,
@@ -2007,12 +2326,14 @@ mod tests {
         let operation = read_operation(&repo, &cold_refs).unwrap();
         let repository = Repository {
             path: path.to_path_buf(),
+            is_bare: repo.is_bare(),
             state: RwLock::new(RepositoryState {
                 refs: cold_refs.clone(),
                 upstream_cache: cache.clone(),
                 ref_fingerprint,
                 operation: operation.0,
                 conflicted_files: operation.1,
+                worktree_status: WorktreeStatus::default(),
                 stashes: Vec::new(),
                 stash_signature: None,
                 snapshot: None,

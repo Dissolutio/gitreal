@@ -3,6 +3,7 @@ export interface JobStartedEvent {
   repo_id: string;
   kind: string;
   label: string;
+  background: boolean;
 }
 
 export interface JobFinishedEvent extends JobStartedEvent {
@@ -70,6 +71,7 @@ export function createSnackbarStore() {
       return () => listeners.delete(listener);
     },
     jobStarted(event: JobStartedEvent, repoName: string) {
+      if (event.background) return;
       clearTimeout(timers.get(event.job_id));
       timers.delete(event.job_id);
       put({
@@ -82,6 +84,7 @@ export function createSnackbarStore() {
       }, true);
     },
     jobFinished(event: JobFinishedEvent, repoName: string) {
+      if (event.background) return;
       const previous = entries.find(entry => entry.job_id === event.job_id);
       clearTimeout(timers.get(event.job_id));
       timers.delete(event.job_id);

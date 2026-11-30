@@ -4,9 +4,11 @@
   import Tabs from "./Tabs.svelte";
   import GraphCanvas from "./GraphCanvas.svelte";
   import VirtualList from "./VirtualList.svelte";
+  import FileDiffView from "./FileDiffView.svelte";
   import Snackbar from "./Snackbar.svelte";
   import ContextMenu from "./ContextMenu.svelte";
-  import { api, desktop, nativeError, onJobFinished, onJobStarted, onOpenPath, onRepoChanged, onRepoError, onUpdateError, onUpdateFound, onUpdateProgress, onWindowVisibility, type CommitDetail, type GraphRow, type KnownRepo, type NativeError, type OperationInfo, type RefInfo, type Repository, type StashInfo } from "./lib/api";
+  import { api, desktop, nativeError, onJobFinished, onJobStarted, onOpenPath, onRepoChanged, onRepoError, onUpdateError, onUpdateFound, onUpdateProgress, onWindowVisibility, onWorktreeChanged, type AppConfig, type CommitDetail, type FileChange, type FileDiff, type FileDiffSource, type GraphRow, type KnownRepo, type NativeError, type OperationInfo, type RefInfo, type Repository, type StashInfo, type WorktreeStatus } from "./lib/api";
+  import { editLaunch, launchClick, resetLaunch, type LaunchPopover } from "./lib/launch";
   import { closeTab, createTab, cycleTabs, MAX_TABS, openTab, restoreTabs, type RepoTab } from "./lib/tabs";
   import { PageCache, PAGE_SIZE, ROW_HEIGHT, pageOffsets, visibleRange } from "./lib/virtual";
   import { formatAheadBehind, formatOperationBanner, operationBannerActions } from "./lib/status";
@@ -16,17 +18,27 @@
   import { validateBranchName } from "./lib/refnames";
   import { formatRelativeDate, indexStashes, placeVisibleStashes } from "./lib/stashes";
   import { updateStore, type UpdateSnackbarEntry } from "./lib/update";
+  import { createAutoFetchDebouncer, type AutoFetchReason } from "./lib/autoFetch";
+  import { beginBackgroundFetch, finishFetch } from "./lib/autoFetchStatus";
+  import { canCommit, groupWorktreeFiles, hasWorktreeChanges, selectFile, summaryTone, worktreeFileCount } from "./lib/worktree";
 
-  type MenuTarget = { kind: "ref"; ref: RefInfo } | { kind: "commit"; oid: string } | { kind: "stash"; stash: StashInfo };
+  type MenuTarget = { kind: "ref"; ref: RefInfo } | { kind: "commit"; oid: string } | { kind: "stash"; stash: StashInfo } | { kind: "worktree"; file: FileChange; staged: boolean };
   type PromptState = { kind: "create" | "rename"; x: number; y: number; ref?: RefInfo; oid: string; name: string; checkout: boolean; message: string };
+  const WIP_SELECTION = "__worktree__";
 
   let tabs = $state<RepoTab[]>([]);
   let activePath = $state<string | null>(null);
   let knownRepos = $state<KnownRepo[]>([]);
+  let launchCommands = $state<Record<string, string>>({});
   let activeTab = $derived(tabs.find(tab => tab.path === activePath) ?? null);
   let repository = $state<Repository | null>(null);
   let refs = $state<RefInfo[]>([]);
   let stashes = $state<StashInfo[]>([]);
+  let worktreeStatus = $state<WorktreeStatus | null>(null);
+  let draftSummary = $state("");
+  let draftDescription = $state("");
+  let amend = $state(false);
+  let selectedWorktreeFiles = $state<string[]>([]);
   let operation = $state<OperationInfo | null>(null);
   let conflictedFiles = $state(0);
   let filter = $state("");
@@ -34,6 +46,9 @@
   let opening = $state(false);
   let choosing = $state(false);
   let pushMenuOpen = $state(false);
+  let launchMenuOpen = $state(false);
+  let launchPopover = $state<(LaunchPopover & { repoId: string }) | null>(null);
+  let launchBusy = $state(false);
   let forceConfirmation = $state<{ repoId: string; branch: string; remote: string } | null>(null);
   let contextMenu = $state<{ x: number; y: number; target: MenuTarget } | null>(null);
   let inlinePrompt = $state<PromptState | null>(null);
@@ -42,11 +57,18 @@
   let stashIncludeUntracked = $state(false);
   let runningRepoIds = $state<string[]>([]);
   let requestingRepoIds = $state<string[]>([]);
+  let backgroundFetchingRepoIds = $state<string[]>([]);
+  let fetchWarnings = $state<Record<string, string>>({});
   let error = $state<NativeError | null>(null);
   let detailError = $state<NativeError | null>(null);
   let selected = $state<string | null>(null);
   let detail = $state<CommitDetail | null>(null);
   let detailLoading = $state(false);
+  let fileDiff = $state<FileDiff | null>(null);
+  let fileDiffSource = $state<FileDiffSource | null>(null);
+  let fileDiffLoading = $state(false);
+  let fileDiffError = $state<string | null>(null);
+  let fileDiffRequest = 0;
   let total = $state(0);
   let maxLane = $state(0);
   let initialLoaded = $state(false);
@@ -60,6 +82,7 @@
   let eventGeneration = 0;
   let epoch = 0;
   let selectionEpoch = 0;
+  let amendRequest = 0;
   let cache = new PageCache<GraphRow>();
   const caches = new Map<string, PageCache<GraphRow>>();
   const operationStates = new Map<string, { operation: OperationInfo | null; conflictedFiles: number }>();
@@ -70,14 +93,35 @@
   let initialized = false;
   let disposed = false;
   const runningJobs = new Map<string, string>();
+  const autoFetchDebouncer = createAutoFetchDebouncer(
+    (repoId, reason) => api.requestAutoFetch(repoId, reason),
+    repoId => !disposed
+      && windowVisible
+      && document.visibilityState === "visible"
+      && activeTab?.repository?.repo_id === repoId,
+  );
   const activeRepoRunning = $derived(!!repository && (
     runningRepoIds.includes(repository.repo_id) || requestingRepoIds.includes(repository.repo_id)
   ));
   const activeRepoMutationsDisabled = $derived(activeRepoRunning || operation !== null);
   const currentBranch = $derived(refs.find(ref => ref.kind === "local" && ref.is_head)?.name ?? null);
+  const wipSelected = $derived(selected === WIP_SELECTION);
+  const changedFileCount = $derived(worktreeFileCount(worktreeStatus));
+  const summaryCounterTone = $derived(summaryTone(draftSummary.length));
+  const commitEnabled = $derived(canCommit(worktreeStatus, draftSummary));
+  const worktreeGroups = $derived(groupWorktreeFiles(worktreeStatus));
+  const unstagedFiles = $derived(worktreeGroups.unstaged);
+  const stagedFiles = $derived(worktreeGroups.staged);
   const contextItems = $derived.by(() => {
     if (!contextMenu) return [];
     if (contextMenu.target.kind === "stash") return stashMenuItems(activeRepoRunning, operation !== null);
+    if (contextMenu.target.kind === "worktree") {
+      return [
+        { id: contextMenu.target.staged ? "unstage-file" : "stage-file", label: contextMenu.target.staged ? "Unstage" : "Stage", disabled: activeRepoMutationsDisabled },
+        { id: "copy-path", label: "Copy path" },
+        { id: "open-file-in-vscode", label: "Open in VSCode" },
+      ];
+    }
     if (contextMenu.target.kind === "commit") {
       return commitMenuItems({
         running: activeRepoRunning,
@@ -104,6 +148,7 @@
     ? operationBannerActions(operation, conflictedFiles, activeRepoRunning)
     : null);
   let persistTimer: ReturnType<typeof setTimeout> | undefined;
+  let worktreeRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   const range = $derived(visibleRange(scrollTop, viewportHeight, total));
   const visibleRows = $derived.by(() => {
     void revision;
@@ -134,6 +179,10 @@
     tab.selected = selected;
     tab.detail = detail;
     tab.stashes = stashes;
+    tab.worktreeStatus = worktreeStatus;
+    tab.draftSummary = draftSummary;
+    tab.draftDescription = draftDescription;
+    tab.amend = amend;
     tab.total = total;
     tab.initialLoaded = initialLoaded;
     tab.maxLane = maxLane;
@@ -148,10 +197,23 @@
     showContextMenu(event, { kind: "stash", stash });
   }
 
+  function scheduleAutoFetch(reason: AutoFetchReason) {
+    const activeRepository = activeTab?.repository;
+    if (!activeRepository || !windowVisible || document.visibilityState !== "visible") return;
+    autoFetchDebouncer.schedule(activeRepository.repo_id, reason);
+  }
+
   function activateView(tab: RepoTab | undefined) {
+    closeFileDiff();
+    amendRequest += 1;
     repository = tab?.repository ?? null;
     refs = tab?.refs ?? [];
     stashes = tab?.stashes ?? [];
+    worktreeStatus = tab?.worktreeStatus ?? tab?.repository?.worktree_status ?? null;
+    draftSummary = tab?.draftSummary ?? "";
+    draftDescription = tab?.draftDescription ?? "";
+    amend = tab?.amend ?? false;
+    selectedWorktreeFiles = [];
     const status = tab ? operationStates.get(tab.path) : undefined;
     operation = status?.operation ?? null;
     conflictedFiles = status?.conflictedFiles ?? 0;
@@ -180,6 +242,7 @@
     if (tab?.repository && tab.staleGeneration > eventGeneration) {
       void refreshRepository({ repo_id: tab.repository.repo_id, generation: tab.staleGeneration });
     }
+    if (tab?.path === activePath) scheduleAutoFetch("tab_activated");
   }
 
   function schedulePersist() {
@@ -198,6 +261,8 @@
     ++epoch;
     ++selectionEpoch;
     pushMenuOpen = false;
+    launchMenuOpen = false;
+    launchPopover = null;
     forceConfirmation = null;
     contextMenu = null;
     inlinePrompt = null;
@@ -207,6 +272,7 @@
     opening = openingTabs.has(tab.tabId);
     schedulePersist();
     if (!tab.repository && !tab.error) void openRepositoryTab(tab, false);
+    else scheduleWorktreeRefresh();
   }
 
   async function openRepositoryTab(tab: RepoTab, remember: boolean) {
@@ -241,6 +307,7 @@
       tab.error = null;
       if (activePath === oldPath) activePath = next.path;
       const loaded = await api.refs(next.repo_id);
+      tab.worktreeStatus = next.worktree_status;
       if (disposed || !tabs.some(item => item.tabId === tab.tabId)) {
         void api.close(next.repo_id).catch(() => {});
         opened = null;
@@ -256,10 +323,11 @@
         conflictedFiles: loaded.conflicted_files,
       });
       if (activePath === next.path) activateView(tab);
+      if (activePath === next.path) scheduleWorktreeRefresh();
       if (remember) {
         try {
           await api.addKnownRepo(next.path);
-          knownRepos = (await api.config()).repos;
+          applyConfig(await api.config());
         } catch (failure) { error = nativeError(failure); }
       }
       schedulePersist();
@@ -288,7 +356,7 @@
       if (remember) {
         try {
           await api.addKnownRepo(existing.path);
-          knownRepos = (await api.config()).repos;
+          applyConfig(await api.config());
         } catch (failure) { error = nativeError(failure); }
       }
       return;
@@ -348,7 +416,7 @@
   async function restoreConfig() {
     try {
       const config = await api.config();
-      knownRepos = config.repos;
+      applyConfig(config);
       const restored = restoreTabs(config.tabs, config.active_tab);
       const currentTabs = tabs;
       const currentActivePath = activePath;
@@ -370,6 +438,11 @@
       initialized = true;
       error = nativeError(failure);
     }
+  }
+
+  function applyConfig(config: AppConfig) {
+    knownRepos = config.repos;
+    launchCommands = config.launch_commands ?? {};
   }
 
   async function loadPage(repoId: string, offset: number, token: number) {
@@ -407,10 +480,11 @@
 
   async function selectCommit(commitId: string) {
     if (!repository) return;
+    closeFileDiff();
     const repoId = repository.repo_id;
     const token = ++selectionEpoch;
     const repoToken = epoch;
-    selected = commitId; detail = null; detailError = null; detailLoading = true;
+    selected = commitId; selectedWorktreeFiles = []; detail = null; detailError = null; detailLoading = true;
     saveActiveTab();
     try {
       const result = await api.detail(repoId, commitId);
@@ -420,6 +494,161 @@
     } finally {
       if (token === selectionEpoch && repoToken === epoch) detailLoading = false;
     }
+  }
+
+  async function refreshWorktree() {
+    if (!repository) return;
+    const repoId = repository.repo_id;
+    try {
+      const status = await api.worktreeStatus(repoId);
+      if (repository?.repo_id !== repoId) return;
+      worktreeStatus = status;
+      const tab = tabs.find(item => item.repository?.repo_id === repoId);
+      if (tab) tab.worktreeStatus = status;
+      if (!hasWorktreeChanges(status) && selected === WIP_SELECTION) {
+        selected = null;
+        selectedWorktreeFiles = [];
+      }
+      saveActiveTab();
+    } catch (failure) {
+      if (repository?.repo_id === repoId) error = nativeError(failure);
+    }
+  }
+
+  function scheduleWorktreeRefresh() {
+    clearTimeout(worktreeRefreshTimer);
+    worktreeRefreshTimer = setTimeout(() => { void refreshWorktree(); }, 150);
+  }
+
+  function selectWip() {
+    if (!repository) return;
+    closeFileDiff();
+    selected = WIP_SELECTION;
+    selectedWorktreeFiles = [];
+    detail = null;
+    detailError = null;
+    detailLoading = false;
+    saveActiveTab();
+    void refreshWorktree();
+  }
+
+  async function runStage(paths?: string[]) {
+    if (!worktreeStatus) return;
+    const selectedPaths = paths ?? [
+      ...worktreeStatus.unstaged.map(file => file.path),
+      ...worktreeStatus.untracked.map(file => file.path),
+      ...worktreeStatus.conflicted.map(file => file.path),
+    ];
+    if (!selectedPaths.length) return;
+    await enqueueCustom("stage", `Stage ${selectedPaths.length} file${selectedPaths.length === 1 ? "" : "s"}`, repoId =>
+      api.stagePaths(repoId, selectedPaths),
+    );
+  }
+
+  async function runStageAll() {
+    await enqueueCustom("stage", "Stage all changes", repoId => api.stageAll(repoId));
+  }
+
+  async function runUnstage(paths?: string[]) {
+    const selectedPaths = paths ?? worktreeStatus?.staged.map(file => file.path) ?? [];
+    if (!selectedPaths.length) return;
+    await enqueueCustom("unstage", `Unstage ${selectedPaths.length} file${selectedPaths.length === 1 ? "" : "s"}`, repoId =>
+      api.unstagePaths(repoId, selectedPaths),
+    );
+  }
+
+  async function runUnstageAll() {
+    await enqueueCustom("unstage", "Unstage all changes", repoId => api.unstageAll(repoId));
+  }
+
+  function chooseWorktreeFile(files: FileChange[], event: MouseEvent, file: FileChange) {
+    selectedWorktreeFiles = selectFile(
+      files,
+      selectedWorktreeFiles,
+      file.path,
+      event.shiftKey,
+      event.ctrlKey || event.metaKey,
+    );
+    saveActiveTab();
+  }
+
+  function closeFileDiff() {
+    fileDiffRequest++;
+    fileDiff = null;
+    fileDiffSource = null;
+    fileDiffLoading = false;
+    fileDiffError = null;
+  }
+
+  async function openFileDiff(
+    path: string,
+    source: FileDiffSource,
+    oldPath: string | null = null,
+    force = false,
+  ) {
+    if (!repository) return;
+    const repoId = repository.repo_id;
+    const request = ++fileDiffRequest;
+    fileDiff = null;
+    fileDiffSource = source;
+    fileDiffLoading = true;
+    fileDiffError = null;
+    try {
+      const result = await api.fileDiff(repoId, source, path, oldPath, force);
+      if (request === fileDiffRequest && repository?.repo_id === repoId) fileDiff = result;
+    } catch (failure) {
+      if (request === fileDiffRequest && repository?.repo_id === repoId) {
+        fileDiffError = nativeError(failure).message;
+      }
+    } finally {
+      if (request === fileDiffRequest && repository?.repo_id === repoId) fileDiffLoading = false;
+    }
+  }
+
+  async function toggleAmend(enabled: boolean) {
+    const request = ++amendRequest;
+    const repo = repository;
+    const tabId = activeTab?.tabId;
+    if (!repo) return;
+    amend = enabled;
+    if (!enabled) {
+      saveActiveTab();
+      return;
+    }
+    const headOid = refs.find(ref => ref.is_head && ref.target)?.target;
+    if (!headOid) {
+      amend = false;
+      return;
+    }
+    try {
+      const detail = await api.detail(repo.repo_id, headOid);
+      if (request !== amendRequest || !amend || repository?.repo_id !== repo.repo_id || activeTab?.tabId !== tabId) return;
+      const [summary, ...description] = detail.message.trimEnd().split("\n");
+      draftSummary = summary;
+      draftDescription = description.join("\n").replace(/^\n/, "");
+      saveActiveTab();
+    } catch (failure) {
+      if (request !== amendRequest || !amend || repository?.repo_id !== repo.repo_id || activeTab?.tabId !== tabId) return;
+      amend = false;
+      showOperationError(repo, "commit", "Amend previous commit", failure);
+    }
+  }
+
+  async function runCommit() {
+    if (!repository || !commitEnabled) return;
+    const branch = refs.find(ref => ref.kind === "local" && ref.is_head);
+    let allowAmendPushed = false;
+    if (amend && branch?.upstream && branch.ahead === 0) {
+      if (!window.confirm(
+        `This commit is already on ${safeRefLabel(branch.upstream)}; amending will require a force push. Continue?`,
+      )) return;
+      allowAmendPushed = true;
+    }
+    const summary = draftSummary;
+    const description = draftDescription;
+    await enqueueCustom("commit", "Commit staged changes", repoId =>
+      api.commit(repoId, summary, description, amend, allowAmendPushed),
+    );
   }
 
   async function refreshRepository(event: { repo_id: string; generation: number }) {
@@ -447,7 +676,7 @@
     error = null;
     detail = null;
     detailError = null;
-    detailLoading = !!selectedAtRefresh;
+    detailLoading = !!selectedAtRefresh && selectedAtRefresh !== WIP_SELECTION;
     try {
       const result = await api.refs(repoId);
       if (token !== epoch || repository?.repo_id !== repoId) return;
@@ -468,7 +697,7 @@
       }
       saveActiveTab();
       opening = false;
-      if (selectedAtRefresh && selectionToken === selectionEpoch) {
+      if (selectedAtRefresh && selectedAtRefresh !== WIP_SELECTION && selectionToken === selectionEpoch) {
         try {
           const nextDetail = await api.detail(repoId, selectedAtRefresh);
           if (token !== epoch || selectionToken !== selectionEpoch) return;
@@ -524,6 +753,8 @@
       detailLoading = false;
     }
     if (!wasVisible && visible) {
+      scheduleAutoFetch("window_focused");
+      scheduleWorktreeRefresh();
       if (activeTab?.repository && activeTab.staleGeneration > eventGeneration) {
         void refreshRepository({
           repo_id: activeTab.repository.repo_id,
@@ -536,6 +767,11 @@
   }
 
   function handleShortcut(event: KeyboardEvent) {
+    if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && wipSelected) {
+      event.preventDefault();
+      void runCommit();
+      return;
+    }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "q") {
       event.preventDefault();
       void api.quit().catch(failure => { error = nativeError(failure); });
@@ -547,6 +783,13 @@
   }
 
   function startJob(event: JobStartedEvent) {
+    if (event.background) {
+      backgroundFetchingRepoIds = beginBackgroundFetch(
+        { fetchingRepoIds: backgroundFetchingRepoIds, warnings: fetchWarnings },
+        event.repo_id,
+      ).fetchingRepoIds;
+      return;
+    }
     requestingRepoIds = requestingRepoIds.filter(repoId => repoId !== event.repo_id);
     runningJobs.set(event.job_id, event.repo_id);
     runningRepoIds = [...new Set(runningJobs.values())];
@@ -554,10 +797,32 @@
   }
 
   function finishJob(event: JobFinishedEvent) {
-    requestingRepoIds = requestingRepoIds.filter(repoId => repoId !== event.repo_id);
-    runningJobs.delete(event.job_id);
-    runningRepoIds = [...new Set(runningJobs.values())];
+    if (!event.background) {
+      requestingRepoIds = requestingRepoIds.filter(repoId => repoId !== event.repo_id);
+      runningJobs.delete(event.job_id);
+      runningRepoIds = [...new Set(runningJobs.values())];
+    }
     snackbarStore.jobFinished(event, repositoryNameFor(event.repo_id));
+    const fetchState = finishFetch(
+      { fetchingRepoIds: backgroundFetchingRepoIds, warnings: fetchWarnings },
+      event,
+    );
+    backgroundFetchingRepoIds = fetchState.fetchingRepoIds;
+    fetchWarnings = fetchState.warnings;
+    if (event.kind === "commit" && event.ok) {
+      const tab = tabs.find(item => item.repository?.repo_id === event.repo_id);
+      if (tab) {
+        tab.draftSummary = "";
+        tab.draftDescription = "";
+        tab.amend = false;
+        if (tab.path === activePath) {
+          draftSummary = "";
+          draftDescription = "";
+          amend = false;
+          saveActiveTab();
+        }
+      }
+    }
   }
 
   function showOperationError(repo: Repository, kind: string, label: string, failure: unknown) {
@@ -570,8 +835,93 @@
       ok: false,
       message: safeRefLabel(native.message),
       stderr_tail: "",
+      background: false,
     };
     snackbarStore.failed(event, repo.name);
+  }
+
+  function showLaunchSuccess(repo: Repository, command: string, terminal: string) {
+    snackbarStore.jobFinished({
+      job_id: `launch-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      repo_id: repo.repo_id,
+      kind: "launch",
+      label: command,
+      ok: true,
+      message: `Launched \`${command}\` in ${terminal}`,
+      stderr_tail: "",
+      background: false,
+    }, repo.name);
+  }
+
+  async function launchSavedCommand(repo: Repository, command: string) {
+    launchBusy = true;
+    launchPopover = null;
+    try {
+      const terminal = await api.launchRepo(repo.repo_id);
+      showLaunchSuccess(repo, command, terminal);
+    } catch (failure) {
+      showOperationError(repo, "launch", command, failure);
+    } finally {
+      launchBusy = false;
+    }
+  }
+
+  async function requestLaunch(action: "click" | "edit" | "reset" = "click") {
+    if (!repository || launchBusy) return;
+    const repo = repository;
+    launchMenuOpen = false;
+    const savedCommand = launchCommands[repo.path];
+    if (action === "click" && savedCommand) {
+      await launchSavedCommand(repo, savedCommand);
+      return;
+    }
+
+    launchBusy = true;
+    try {
+      const suggestion = await api.launchSuggestion(repo.repo_id);
+      if (repository?.repo_id !== repo.repo_id) return;
+      if (action === "reset") {
+        await api.resetLaunchCommand(repo.repo_id);
+        const commands = { ...launchCommands };
+        delete commands[repo.path];
+        launchCommands = commands;
+        if (repository?.repo_id === repo.repo_id) {
+          launchPopover = { repoId: repo.repo_id, ...resetLaunch(suggestion) };
+        }
+      } else if (action === "edit") {
+        launchPopover = { repoId: repo.repo_id, ...editLaunch(savedCommand, suggestion) };
+      } else {
+        const choice = launchClick(savedCommand, suggestion);
+        if (choice.kind === "configure") {
+          launchPopover = { repoId: repo.repo_id, ...choice.popover };
+        }
+      }
+    } catch (failure) {
+      showOperationError(repo, "launch", "Launch", failure);
+    } finally {
+      launchBusy = false;
+    }
+  }
+
+  async function saveLaunchCommand(event: SubmitEvent) {
+    event.preventDefault();
+    const popover = launchPopover;
+    const repo = tabs.find(tab => tab.repository?.repo_id === popover?.repoId)?.repository;
+    if (!popover || !repo || !popover.command.trim() || launchBusy) return;
+    const command = popover.command;
+    launchBusy = true;
+    try {
+      await api.setLaunchCommand(repo.repo_id, command);
+      launchCommands = { ...launchCommands, [repo.path]: command };
+      if (!tabs.some(tab => tab.repository?.repo_id === repo.repo_id)) return;
+      launchPopover = null;
+      const terminal = await api.launchRepo(repo.repo_id);
+      showLaunchSuccess(repo, command, terminal);
+    } catch (failure) {
+      showOperationError(repo, "launch", command, failure);
+    } finally {
+      launchBusy = false;
+    }
   }
 
   async function confirmForcePush() {
@@ -751,6 +1101,15 @@
     const target = contextMenu?.target;
     contextMenu = null;
     if (!target || !repository) return;
+    if (target.kind === "worktree") {
+      if (id === "stage-file") await runStage([target.file.path]);
+      else if (id === "unstage-file") await runUnstage([target.file.path]);
+      else if (id === "copy-path") await navigator.clipboard.writeText(target.file.path).catch(() => {});
+      else if (id === "open-file-in-vscode") await api.openInVSCode(repository.repo_id).catch(failure => {
+        showOperationError(repository!, "open-in-vscode", "Open in VSCode", failure);
+      });
+      return;
+    }
     if (target.kind === "stash") {
       const { stash } = target;
       if (id === "stash-apply") {
@@ -849,7 +1208,20 @@
   }
 
   async function followUpAction(action: JobAction, entry: SnackbarEntry) {
-    if (action.kind === "open_in_vscode") {
+    if (action.kind === "push") {
+      const branch = String(action.payload?.branch ?? "");
+      const target = tabs.find(tab => tab.repository?.repo_id === entry.repo_id)?.repository;
+      if (branch && target) {
+        requestingRepoIds = [...new Set([...requestingRepoIds, target.repo_id])];
+        try {
+          await api.push(target.repo_id, branch);
+        } catch (failure) {
+          showOperationError(target, "push", `Push ${safeRefLabel(branch)}`, failure);
+        } finally {
+          requestingRepoIds = requestingRepoIds.filter(repoId => repoId !== target.repo_id);
+        }
+      }
+    } else if (action.kind === "open_in_vscode") {
       try {
         await api.openInVSCode(entry.repo_id);
       } catch (failure) {
@@ -936,9 +1308,15 @@
     let unlistenError: (() => void) | undefined;
     let unlistenOpenPath: (() => void) | undefined;
     let unlistenVisibility: (() => void) | undefined;
+    let unlistenWorktree: (() => void) | undefined;
     windowVisible = document.visibilityState === "visible";
     const onDocumentVisibility = () => updateWindowVisibility(document.visibilityState === "visible");
+    const onWindowFocus = () => {
+      scheduleAutoFetch("window_focused");
+      scheduleWorktreeRefresh();
+    };
     document.addEventListener("visibilitychange", onDocumentVisibility);
+    window.addEventListener("focus", onWindowFocus);
     let unlistenJobStarted: (() => void) | undefined;
     let unlistenJobFinished: (() => void) | undefined;
     let unlistenUpdateFound: (() => void) | undefined;
@@ -947,6 +1325,14 @@
     void onRepoChanged(event => { void refreshRepository(event); }).then(unlisten => {
       if (disposed) unlisten();
       else unlistenChanged = unlisten;
+    }).catch(failure => { error = nativeError(failure); });
+    void onWorktreeChanged(event => {
+      const owner = tabs.find(tab => tab.repository?.repo_id === event.repo_id);
+      if (owner && owner.repository?.repo_id === repository?.repo_id && windowVisible) scheduleWorktreeRefresh();
+      else if (owner) owner.worktreeStatus = null;
+    }).then(unlisten => {
+      if (disposed) unlisten();
+      else unlistenWorktree = unlisten;
     }).catch(failure => { error = nativeError(failure); });
     void onJobStarted(startJob).then(unlisten => {
       if (disposed) unlisten();
@@ -999,7 +1385,11 @@
       unlistenError?.();
       unlistenOpenPath?.();
       unlistenVisibility?.();
+      unlistenWorktree?.();
       document.removeEventListener("visibilitychange", onDocumentVisibility);
+      window.removeEventListener("focus", onWindowFocus);
+      clearTimeout(worktreeRefreshTimer);
+      autoFetchDebouncer.cancel();
       unlistenJobStarted?.();
       unlistenJobFinished?.();
       unlistenUpdateFound?.();
@@ -1017,7 +1407,7 @@
 <svelte:window onkeydown={handleShortcut} />
 <svelte:head><title>{repository ? `${repository.name} · Gitreal` : "Gitreal — Repository explorer"}</title></svelte:head>
 
-<div class="workspace">
+<div class="workspace" class:diff-open={fileDiffSource !== null}>
   <header class="topbar">
     <div class="brand"><span class="brand-mark">⑂</span> gitreal<span class="brand-caption">REPOSITORY EXPLORER</span></div>
     {#if activeRepoRunning}<div class="job-indicator"><span class="snackbar-spinner"></span> Git operation running</div>{/if}
@@ -1026,6 +1416,7 @@
   <Tabs
     {tabs}
     {activePath}
+    {backgroundFetchingRepoIds}
     {knownRepos}
     onFocus={focusTab}
     onClose={closeRepositoryTab}
@@ -1116,7 +1507,43 @@
             {/if}
           </div>
           <button disabled={!repository || activeRepoMutationsDisabled} onclick={() => { void runStashPop(); }}>Pop</button>
-          <button disabled={!repository || activeRepoMutationsDisabled} onclick={() => runOperation("fetch")}>Fetch</button>
+          <div class="launch-control">
+            <div class="launch-button-group">
+              <button class="launch-button" title={repository ? launchCommands[repository.path] ?? "Set up launch command" : "Set up launch command"}
+                disabled={!repository || launchBusy} onclick={() => { void requestLaunch(); }}>🚀 Launch</button>
+              <button class="push-menu-toggle" aria-label="Launch options" aria-expanded={launchMenuOpen}
+                disabled={!repository || launchBusy} onclick={() => { launchMenuOpen = !launchMenuOpen; }}>⌄</button>
+            </div>
+            {#if launchMenuOpen}
+              <div class="push-menu-panel launch-menu-panel">
+                <button onclick={() => { void requestLaunch("edit"); }}>Edit launch command…</button>
+                <button onclick={() => { void requestLaunch("reset"); }}>Reset to detected</button>
+              </div>
+            {/if}
+            {#if launchPopover && repository?.repo_id === launchPopover.repoId}
+              <form class="launch-popover" aria-label="Set launch command" onsubmit={saveLaunchCommand}>
+                <strong>{launchPopover.mode === "edit" ? "Edit launch command" : "Launch command"}</strong>
+                <p>{launchPopover.reason}</p>
+                <input aria-label="Launch command" bind:value={launchPopover.command} required />
+                <div>
+                  <button type="button" onclick={() => { launchPopover = null; }}>Cancel</button>
+                  <button type="submit" disabled={!launchPopover.command.trim() || launchBusy}>Launch</button>
+                </div>
+              </form>
+            {/if}
+          </div>
+          <button
+            disabled={!repository || activeRepoMutationsDisabled}
+            title={repository ? fetchWarnings[repository.repo_id] ?? "Fetch remotes" : "Fetch remotes"}
+            onclick={() => runOperation("fetch")}
+          >
+            {#if repository && backgroundFetchingRepoIds.includes(repository.repo_id)}
+              <span class="tab-fetch-spinner" aria-label="Fetching"></span>
+            {:else if repository && fetchWarnings[repository.repo_id]}
+              <span class="fetch-warning" aria-label="Background fetch failed">!</span>
+            {/if}
+            Fetch
+          </button>
           <button disabled={!repository || !currentBranch || activeRepoMutationsDisabled} onclick={() => runOperation("pull")}>Pull</button>
           <button disabled={!repository || !currentBranch || activeRepoMutationsDisabled} onclick={() => runOperation("push")}>Push</button>
           <div class="push-menu">
@@ -1151,6 +1578,14 @@
       <div class="error-banner" role="alert"><div><strong>{error.code}</strong> {safeRefLabel(error.message)}</div><button onclick={retry}>Retry pages</button>{#if repository}<button onclick={reopenActiveTab}>Reopen</button>{/if}<button aria-label="Dismiss error" onclick={() => { error = null; }}>×</button></div>
     {/if}
     <div class="column-clip"><div class="column-head" style:--graph-width="{graphWidth}px" style:transform="translateX(-{scrollLeft}px)"><span>REFERENCES</span><span>GRAPH</span><span>COMMIT MESSAGE</span><span>AUTHOR</span><span>DATE</span></div></div>
+    {#if repository && hasWorktreeChanges(worktreeStatus)}
+      <button class="wip-row" class:selected={wipSelected} style:--graph-width="{graphWidth}px" onclick={selectWip}>
+        <span class="row-refs"><span class="wip-label">// WIP</span></span>
+        <span class="wip-graph" aria-hidden="true"><span class="wip-dots"></span>●</span>
+        <span class="commit-message">✎ &nbsp; {changedFileCount} changed file{changedFileCount === 1 ? "" : "s"}</span>
+        <span class="commit-author"></span><span class="commit-date"></span>
+      </button>
+    {/if}
     <div class="history-scroll" bind:this={viewport} onscroll={onScroll} aria-label="Commit history" aria-busy={opening || (!!repository && !initialLoaded)}>
       {#if !repository}
         <div class="empty-state">
@@ -1206,8 +1641,92 @@
   </main>
 
   <aside class="details" aria-label="Commit details" aria-busy={detailLoading}>
-    <div class="details-heading"><span>COMMIT DETAILS</span><span class="detail-symbol">⌘</span></div>
-    {#if detailLoading}
+    <div class="details-heading"><span>{wipSelected ? "WORKTREE CHANGES" : "COMMIT DETAILS"}</span><span class="detail-symbol">{wipSelected ? "✎" : "⌘"}</span></div>
+    {#if wipSelected}
+      <div class="worktree-panel" class:showing-file-diff={fileDiffSource !== null && fileDiffSource.kind !== "commit"}>
+        {#if fileDiffSource !== null && fileDiffSource.kind !== "commit"}
+          <FileDiffView diff={fileDiff} loading={fileDiffLoading} error={fileDiffError}
+            onClose={closeFileDiff}
+            onShowAnyway={() => {
+              if (fileDiff && fileDiffSource && fileDiffSource.kind !== "commit") {
+                void openFileDiff(fileDiff.path, fileDiffSource, fileDiff.old_path, true);
+              }
+            }} />
+        {:else}
+          <div class="worktree-files">
+        <section>
+          <div class="paths-heading"><span class="eyebrow">Unstaged Files ({unstagedFiles.length})</span><button disabled={!unstagedFiles.length || activeRepoMutationsDisabled} onclick={() => runStageAll()}>Stage All Changes</button></div>
+          {#if unstagedFiles.length}
+            <VirtualList items={unstagedFiles} maxHeight={220}>
+              {#snippet children(file)}
+                <div class="worktree-file" class:selected={selectedWorktreeFiles.includes(file.path)}
+                  role="button" tabindex="0"
+                  title={safeRefLabel(file.path)}
+                  onclick={(event) => { chooseWorktreeFile(unstagedFiles, event, file); void openFileDiff(file.path, { kind: "worktree_unstaged" }, file.old_path); }}
+                  ondblclick={(event) => { event.preventDefault(); void runStage([file.path]); }}
+                  onkeydown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      void openFileDiff(file.path, { kind: "worktree_unstaged" }, file.old_path);
+                    }
+                  }}
+                  oncontextmenu={(event) => showContextMenu(event, { kind: "worktree", file, staged: false })}>
+                  <span class="file-status" class:added={file.kind === "added" || file.kind === "untracked"} class:deleted={file.kind === "deleted"}>{file.kind.slice(0, 1).toUpperCase()}</span>
+                  <span class="truncate">{safeRefLabel(file.path)}</span><button class="file-action" disabled={activeRepoMutationsDisabled} onclick={(event) => { event.stopPropagation(); void runStage([file.path]); }}>Stage</button>
+                </div>
+              {/snippet}
+            </VirtualList>
+          {:else}<p class="root-label">No unstaged files</p>{/if}
+        </section>
+        <section>
+          <div class="paths-heading"><span class="eyebrow">Staged Files ({stagedFiles.length})</span><button disabled={!stagedFiles.length || activeRepoMutationsDisabled} onclick={() => runUnstageAll()}>Unstage All</button></div>
+          {#if stagedFiles.length}
+            <VirtualList items={stagedFiles} maxHeight={220}>
+              {#snippet children(file)}
+                <div class="worktree-file" class:selected={selectedWorktreeFiles.includes(file.path)}
+                  role="button" tabindex="0"
+                  title={safeRefLabel(file.path)}
+                  onclick={(event) => { chooseWorktreeFile(stagedFiles, event, file); void openFileDiff(file.path, { kind: "worktree_staged" }, file.old_path); }}
+                  ondblclick={(event) => { event.preventDefault(); void runUnstage([file.path]); }}
+                  onkeydown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      void openFileDiff(file.path, { kind: "worktree_staged" }, file.old_path);
+                    }
+                  }}
+                  oncontextmenu={(event) => showContextMenu(event, { kind: "worktree", file, staged: true })}>
+                  <span class="file-status" class:added={file.kind === "added"} class:deleted={file.kind === "deleted"}>{file.kind.slice(0, 1).toUpperCase()}</span>
+                  <span class="truncate">{safeRefLabel(file.path)}</span><button class="file-action" disabled={activeRepoMutationsDisabled} onclick={(event) => { event.stopPropagation(); void runUnstage([file.path]); }}>Unstage</button>
+                </div>
+              {/snippet}
+            </VirtualList>
+          {:else}<p class="root-label">No staged files</p>{/if}
+        </section>
+        {#if worktreeStatus?.truncated}<p class="worktree-truncated">Showing the first 5,000 changed entries.</p>{/if}
+          </div>
+        {/if}
+        <section class="commit-form">
+          <label class="eyebrow" for="commit-summary">Commit summary</label>
+          <input id="commit-summary" class:warning={summaryCounterTone === "warning"} class:error={summaryCounterTone === "error"}
+            bind:value={draftSummary} oninput={saveActiveTab} placeholder="Commit summary" disabled={activeRepoMutationsDisabled} />
+          <small class:warning={summaryCounterTone === "warning"} class:error={summaryCounterTone === "error"}>{draftSummary.length}/72</small>
+          <label class="eyebrow" for="commit-description">Description</label>
+          <textarea id="commit-description" bind:value={draftDescription} oninput={saveActiveTab} placeholder="Description (optional)" disabled={activeRepoMutationsDisabled}></textarea>
+          <label class="amend-option"><input type="checkbox" checked={amend} disabled={!refs.some(ref => ref.is_head && ref.target) || activeRepoMutationsDisabled} onchange={(event) => { void toggleAmend(event.currentTarget.checked); }} /> Amend previous commit</label>
+          <button class="commit-button" disabled={!commitEnabled || activeRepoMutationsDisabled} onclick={() => runCommit()}>Commit {stagedFiles.length} file{stagedFiles.length === 1 ? "" : "s"}</button>
+        </section>
+      </div>
+    {:else if fileDiffSource?.kind === "commit"}
+      <div class="commit-file-diff">
+        <FileDiffView diff={fileDiff} loading={fileDiffLoading} error={fileDiffError}
+          onClose={closeFileDiff}
+          onShowAnyway={() => {
+            if (fileDiff && fileDiffSource?.kind === "commit") {
+              void openFileDiff(fileDiff.path, fileDiffSource, fileDiff.old_path, true);
+            }
+          }} />
+      </div>
+    {:else if detailLoading}
       <div class="details-empty"><span class="details-icon">◷</span><h3>Loading commit…</h3></div>
     {:else if detailError}
       <div class="detail-error" role="alert"><strong>{detailError.code}</strong><p>{safeRefLabel(detailError.message)}</p><button onclick={() => { if (selected) void selectCommit(selected); }}>Try again</button></div>
@@ -1226,7 +1745,10 @@
         </div>
         <div class="paths-heading"><span class="eyebrow">CHANGED FILES</span><span class="count">{detail.changed_paths.length}</span></div>
         <VirtualList items={detail.changed_paths} maxHeight={360}>
-          {#snippet children(change)}<div class="changed-path" title={safeRefLabel(change.old_path ? `${change.old_path} → ${change.path}` : change.path)}><span class="file-status" class:added={change.status === "added"} class:deleted={change.status === "deleted"}>{change.status.slice(0, 1).toUpperCase()}</span><span class="truncate">{safeRefLabel(change.path)}</span></div>{/snippet}
+          {#snippet children(change)}<button class="changed-path" title={safeRefLabel(change.old_path ? `${change.old_path} → ${change.path}` : change.path)}
+            onclick={() => { void openFileDiff(change.path, { kind: "commit", oid: detail!.commit_id }, change.old_path); }}>
+            <span class="file-status" class:added={change.status === "added"} class:deleted={change.status === "deleted"}>{change.status.slice(0, 1).toUpperCase()}</span><span class="truncate">{safeRefLabel(change.path)}</span>
+          </button>{/snippet}
         </VirtualList>
         {#if !detail.changed_paths.length}<p class="root-label">No changed files</p>{/if}
       </div>

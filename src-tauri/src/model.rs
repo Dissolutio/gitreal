@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Serialize)]
@@ -36,6 +36,7 @@ pub struct OpenRepo {
     pub repo_id: String,
     pub path: String,
     pub name: String,
+    pub worktree_status: WorktreeStatus,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -88,6 +89,31 @@ pub struct RefsResponse {
     pub generation: u64,
 }
 
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct WorktreeStatus {
+    pub staged: Vec<FileChange>,
+    pub unstaged: Vec<FileChange>,
+    pub untracked: Vec<FileChange>,
+    pub conflicted: Vec<FileChange>,
+    pub truncated: bool,
+    pub generation: u64,
+    #[serde(skip)]
+    pub fingerprint: u64,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, Hash)]
+pub struct FileChange {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WorktreeChanged {
+    pub repo_id: String,
+    pub generation: u64,
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct StashInfo {
     pub index: usize,
@@ -124,6 +150,7 @@ pub struct JobStarted {
     pub repo_id: String,
     pub kind: String,
     pub label: String,
+    pub background: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -136,6 +163,7 @@ pub struct JobFinished {
     pub message: String,
     pub stderr_tail: String,
     pub action: Option<JobAction>,
+    pub background: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -143,6 +171,47 @@ pub struct ChangedPath {
     pub path: String,
     pub status: &'static str,
     pub old_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FileDiffSource {
+    WorktreeUnstaged,
+    WorktreeStaged,
+    Commit { oid: String },
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FileDiffLine {
+    pub kind: &'static str,
+    pub old_no: Option<usize>,
+    pub new_no: Option<usize>,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FileDiffHunk {
+    pub start_index: usize,
+    pub end_index: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct FileDiffStats {
+    pub added: usize,
+    pub removed: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FileDiff {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub binary: bool,
+    pub too_large: bool,
+    pub old_no_newline: bool,
+    pub new_no_newline: bool,
+    pub lines: Vec<FileDiffLine>,
+    pub hunks: Vec<FileDiffHunk>,
+    pub stats: FileDiffStats,
 }
 
 #[derive(Debug, Serialize)]

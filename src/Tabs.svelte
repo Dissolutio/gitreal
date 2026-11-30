@@ -5,6 +5,7 @@
   interface Props {
     tabs: RepoTab[];
     activePath: string | null;
+    backgroundFetchingRepoIds: string[];
     knownRepos: KnownRepo[];
     onFocus: (path: string) => void;
     onClose: (path: string) => void;
@@ -16,6 +17,7 @@
   let {
     tabs,
     activePath,
+    backgroundFetchingRepoIds,
     knownRepos,
     onFocus,
     onClose,
@@ -80,6 +82,9 @@
         >
           <span class="tab-repo-icon" aria-hidden="true">⑂</span>
           <span class="tab-name">{tab.name}</span>
+          {#if tab.repository && backgroundFetchingRepoIds.includes(tab.repository.repo_id)}
+            <span class="tab-fetch-spinner" aria-label="Fetching" title="Fetching latest changes"></span>
+          {/if}
         </button>
         {#if tab.error}
           <span class="tab-error" title={tab.error.message}>Unavailable</span>

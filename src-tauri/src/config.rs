@@ -1,7 +1,7 @@
 use crate::model::{BackendError, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -19,6 +19,23 @@ static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
 fn default_check_for_updates() -> bool {
     true
+}
+
+fn default_auto_fetch() -> bool {
+    true
+}
+
+fn default_auto_fetch_interval_minutes() -> u32 {
+    crate::repo::auto_fetch::DEFAULT_INTERVAL_MINUTES
+}
+
+fn deserialize_auto_fetch_interval<'de, D>(deserializer: D) -> std::result::Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(crate::repo::auto_fetch::clamp_interval_minutes(
+        u32::deserialize(deserializer)?,
+    ))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -42,6 +59,17 @@ pub struct AppConfig {
     pub start_at_login: bool,
     #[serde(default = "default_check_for_updates")]
     pub check_for_updates: bool,
+    #[serde(default = "default_auto_fetch")]
+    pub auto_fetch: bool,
+    #[serde(
+        default = "default_auto_fetch_interval_minutes",
+        deserialize_with = "deserialize_auto_fetch_interval"
+    )]
+    pub auto_fetch_interval_minutes: u32,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub launch_commands: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_terminal: Option<String>,
     pub repos: Vec<KnownRepo>,
     pub tabs: Vec<OpenTab>,
 }
@@ -53,6 +81,10 @@ impl Default for AppConfig {
             active_tab: None,
             start_at_login: false,
             check_for_updates: true,
+            auto_fetch: true,
+            auto_fetch_interval_minutes: default_auto_fetch_interval_minutes(),
+            launch_commands: HashMap::new(),
+            launch_terminal: None,
             repos: Vec::new(),
             tabs: Vec::new(),
         }
@@ -99,6 +131,30 @@ impl ConfigManager {
         save_config(&config_path, &config)
     }
 
+    pub fn set_launch_command(&self, repo_path: String, command: String) -> Result<()> {
+        if command.trim().is_empty() || command.contains('\0') {
+            return Err(BackendError::new(
+                "launch_error",
+                "Enter a non-empty launch command",
+            ));
+        }
+        let _guard = self.lock()?;
+        let path = config_path()?;
+        let mut config = load_config(&path)?;
+        config
+            .launch_commands
+            .insert(canonicalize_or_preserve(&repo_path)?, command);
+        save_config(&path, &config)
+    }
+
+    pub fn reset_launch_command(&self, repo_path: String) -> Result<()> {
+        let _guard = self.lock()?;
+        let path = config_path()?;
+        let mut config = load_config(&path)?;
+        remove_launch_command(&mut config, &repo_path)?;
+        save_config(&path, &config)
+    }
+
     pub fn set_start_at_login(&self, enabled: bool) -> Result<()> {
         let _guard = self.lock()?;
         let path = config_path()?;
@@ -119,6 +175,23 @@ impl ConfigManager {
         let path = config_path()?;
         let mut config = load_config(&path)?;
         config.check_for_updates = enabled;
+        save_config(&path, &config)
+    }
+
+    pub fn set_auto_fetch(&self, enabled: bool) -> Result<()> {
+        let _guard = self.lock()?;
+        let path = config_path()?;
+        let mut config = load_config(&path)?;
+        config.auto_fetch = enabled;
+        save_config(&path, &config)
+    }
+
+    pub fn set_auto_fetch_interval_minutes(&self, minutes: u32) -> Result<()> {
+        let _guard = self.lock()?;
+        let path = config_path()?;
+        let mut config = load_config(&path)?;
+        config.auto_fetch_interval_minutes =
+            crate::repo::auto_fetch::clamp_interval_minutes(minutes);
         save_config(&path, &config)
     }
 
@@ -368,6 +441,13 @@ fn normalize_loaded_tabs(config: &mut AppConfig) {
     }
 }
 
+fn remove_launch_command(config: &mut AppConfig, repo_path: &str) -> Result<()> {
+    config
+        .launch_commands
+        .remove(&canonicalize_or_preserve(repo_path)?);
+    Ok(())
+}
+
 fn unix_time() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -411,6 +491,10 @@ mod tests {
             active_tab: Some("/repo/one".into()),
             start_at_login: true,
             check_for_updates: true,
+            auto_fetch: false,
+            auto_fetch_interval_minutes: 17,
+            launch_commands: HashMap::from([("/repo/one".into(), "pnpm tauri dev".into())]),
+            launch_terminal: Some("cosmic-term".into()),
             repos: vec![KnownRepo {
                 path: "/repo/one".into(),
                 name: "one".into(),
@@ -445,6 +529,45 @@ mod tests {
         let config: AppConfig = toml::from_str("version = 1\nrepos = []\ntabs = []").unwrap();
         assert!(!config.start_at_login);
         assert!(config.check_for_updates);
+        assert!(config.auto_fetch);
+        assert_eq!(config.auto_fetch_interval_minutes, 5);
+        assert!(config.launch_commands.is_empty());
+        assert_eq!(config.launch_terminal, None);
+    }
+
+    #[test]
+    fn auto_fetch_interval_is_clamped_when_loaded() {
+        for (value, expected) in [(0, 1), (1, 1), (120, 120), (121, 120)] {
+            let config: AppConfig = toml::from_str(&format!(
+                "version = 1\nrepos = []\ntabs = []\nauto_fetch_interval_minutes = {value}"
+            ))
+            .unwrap();
+            assert_eq!(config.auto_fetch_interval_minutes, expected);
+        }
+    }
+
+    #[test]
+    fn resetting_launch_command_removes_only_that_repository_command() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let first = directory.path().join("first");
+        let second = directory.path().join("second");
+        let mut config = AppConfig::default();
+        config
+            .launch_commands
+            .insert(first.to_string_lossy().into_owned(), "npm run dev".into());
+        config
+            .launch_commands
+            .insert(second.to_string_lossy().into_owned(), "cargo run".into());
+        save_config(&path, &config).unwrap();
+        let mut loaded = load_config(&path).unwrap();
+        remove_launch_command(&mut loaded, &first.to_string_lossy()).unwrap();
+        save_config(&path, &loaded).unwrap();
+
+        assert_eq!(
+            load_config(&path).unwrap().launch_commands,
+            HashMap::from([(second.to_string_lossy().into_owned(), "cargo run".into())])
+        );
     }
 
     #[test]

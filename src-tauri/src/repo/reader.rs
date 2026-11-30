@@ -4,6 +4,7 @@ use crate::{
         JobFinished, JobId, JobStarted, OpenRepo, OperationInfo, RefInfo, RefsResponse,
         RepoChanged, RepoError, Result, StashInfo, WorktreeChanged, WorktreeStatus,
     },
+    repo::auto_fetch::{AutoFetchConditions, AutoFetchReason, AutoFetchScheduler},
     repo::branch_ops,
     repo::graph::{LaneLayout, assign_lanes, page_edges},
     repo::jobs::{JobQueue, JobSpec},
@@ -21,6 +22,7 @@ use std::{
         Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
+    time::Instant,
 };
 
 const MAX_PAGE_SIZE: usize = 500;
@@ -79,6 +81,7 @@ pub struct Backend {
     repositories: Mutex<HashMap<String, Arc<Repository>>>,
     job_queues: Mutex<HashMap<String, Arc<JobQueue>>>,
     update_installing: Mutex<bool>,
+    auto_fetch_scheduler: Arc<Mutex<AutoFetchScheduler>>,
     pending_jobs: Arc<std::sync::atomic::AtomicUsize>,
     next_id: AtomicU64,
     event_sink: Arc<dyn EventSink>,
@@ -113,6 +116,7 @@ impl Backend {
             repositories: Mutex::new(HashMap::new()),
             job_queues: Mutex::new(HashMap::new()),
             update_installing: Mutex::new(false),
+            auto_fetch_scheduler: Arc::new(Mutex::new(AutoFetchScheduler::default())),
             pending_jobs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             next_id: AtomicU64::new(0),
             event_sink,
@@ -253,9 +257,72 @@ impl Backend {
     }
 
     pub fn fetch(&self, repo_id: &str, remote: Option<&str>) -> Result<JobId> {
+        let _scheduler = self
+            .auto_fetch_scheduler
+            .lock()
+            .map_err(|_| BackendError::new("internal_error", "Auto-fetch state unavailable"))?;
         let repository = self.repository(repo_id)?;
         let spec = remote_ops::fetch(repository.path.clone(), remote)?;
         self.enqueue_job(repo_id, repository, spec)
+    }
+
+    pub fn request_auto_fetch(
+        &self,
+        repo_id: &str,
+        _reason: AutoFetchReason,
+        enabled: bool,
+        interval_minutes: u32,
+        window_visible: bool,
+    ) -> Result<Option<JobId>> {
+        if !enabled || !window_visible {
+            return Ok(None);
+        }
+        let repository = self.repository(repo_id)?;
+        let scheduler = self
+            .auto_fetch_scheduler
+            .lock()
+            .map_err(|_| BackendError::new("internal_error", "Auto-fetch state unavailable"))?;
+        let (queue_has_fetch, queue_has_operation) = self
+            .job_queues
+            .lock()
+            .map_err(|_| BackendError::new("internal_error", "Git job queue unavailable"))?
+            .get(repo_id)
+            .map(|queue| {
+                (
+                    queue.has_pending_fetch(),
+                    queue.has_pending_history_operation(),
+                )
+            })
+            .unwrap_or_default();
+        let has_remote = gix::open(&repository.path)
+            .map_err(BackendError::git)?
+            .remote_names()
+            .iter()
+            .next()
+            .is_some();
+        let operation_in_progress = queue_has_operation
+            || matches!(
+                crate::repo::history_ops::detect_operation(&repository.path)?,
+                Some("merge" | "rebase" | "cherry-pick" | "revert")
+            );
+        let now = Instant::now();
+        if !scheduler.should_fetch(
+            repo_id,
+            AutoFetchConditions {
+                enabled,
+                has_remote,
+                fetch_pending: queue_has_fetch,
+                operation_in_progress,
+                window_visible,
+                interval_minutes,
+            },
+            now,
+        ) {
+            return Ok(None);
+        }
+        let mut spec = remote_ops::fetch(repository.path.clone(), None)?;
+        spec.background = true;
+        self.enqueue_job(repo_id, repository, spec).map(Some)
     }
 
     pub fn pull(&self, repo_id: &str) -> Result<JobId> {
@@ -639,6 +706,8 @@ impl Backend {
         let weak_repository = Arc::downgrade(&repository);
         let event_sink = Arc::clone(&self.event_sink);
         let event_repo_id = repo_id.to_owned();
+        let is_fetch = spec.kind == "fetch";
+        let auto_fetch_scheduler = Arc::clone(&self.auto_fetch_scheduler);
         queue
             .enqueue(spec, move || {
                 if let Some(repository) = weak_repository.upgrade() {
@@ -664,6 +733,9 @@ impl Backend {
                             message: error.message,
                         }),
                     }
+                }
+                if is_fetch && let Ok(mut scheduler) = auto_fetch_scheduler.lock() {
+                    scheduler.record_fetch_attempt(event_repo_id, Instant::now());
                 }
             })
             .map_err(|error| BackendError::new("internal_error", error))

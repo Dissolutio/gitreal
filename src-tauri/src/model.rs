@@ -150,6 +150,7 @@ pub struct JobStarted {
     pub repo_id: String,
     pub kind: String,
     pub label: String,
+    pub background: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -162,6 +163,7 @@ pub struct JobFinished {
     pub message: String,
     pub stderr_tail: String,
     pub action: Option<JobAction>,
+    pub background: bool,
 }
 
 #[derive(Debug, Serialize)]

@@ -44,6 +44,8 @@
 .snackbar-state{width:18px;height:18px;display:grid;place-items:center;flex:none;border-radius:50%;background:#345e50;color:#9be2c8;font-size:12px}
 .snackbar.failed .snackbar-state{background:#603b44;color:#ffc0c8}
 .snackbar-spinner{display:inline-block;width:18px;height:18px;flex:none;border:2px solid #435467;border-top-color:var(--mint);border-radius:50%;animation:snackbar-spin .8s linear infinite}
+.tab-fetch-spinner{display:inline-block;width:10px;height:10px;flex:none;border:1.5px solid #435467;border-top-color:var(--mint);border-radius:50%;animation:snackbar-spin .8s linear infinite}
+.fetch-warning{display:inline-flex;width:12px;height:12px;align-items:center;justify-content:center;border-radius:50%;background:#7b493a;color:#ffd2bd;font-size:9px;font-weight:700}
 .snackbar-content{min-width:0;flex:1}
 .snackbar-content strong{display:block;font-size:11px;font-weight:600;line-height:1.5}
 .snackbar-content small{display:block;margin-top:4px;color:#8996aa;font-size:9px;overflow-wrap:anywhere}
@@ -52,7 +54,7 @@
 .snackbar-content pre{max-height:160px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin-top:8px;padding:8px;background:#141820;border-radius:4px;color:#c4cbd7;font:9px/1.5 "JetBrains Mono",monospace}
 .snackbar-dismiss{margin-left:auto;color:#9ba6b7;font-size:16px;text-decoration:none}
 @keyframes snackbar-spin{to{transform:rotate(360deg)}}
-@media(prefers-reduced-motion:reduce){.snackbar-spinner{animation:none}}
+@media(prefers-reduced-motion:reduce){.snackbar-spinner,.tab-fetch-spinner{animation:none}}
 .context-menu,.branch-prompt,.stash-popover{position:fixed;z-index:30;background:#202632;border:1px solid #3a4351;border-radius:6px;box-shadow:0 10px 32px #0009;color:#dce4ef}
 .context-menu{min-width:190px;padding:5px}
 .context-menu button{display:block;width:100%;padding:8px 10px;text-align:left;font-size:11px;border-radius:3px}

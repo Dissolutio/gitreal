@@ -31,6 +31,7 @@ pub struct JobSpec {
     pub envs: Vec<(OsString, OsString)>,
     pub success_message: String,
     pub timeout: Duration,
+    pub background: bool,
     program: OsString,
 }
 
@@ -67,6 +68,7 @@ impl JobSpec {
             envs: Vec::new(),
             success_message: success_message.into(),
             timeout: JOB_TIMEOUT,
+            background: false,
             program: OsString::from("git"),
         }
     }
@@ -84,17 +86,30 @@ pub struct JobQueue {
     sender: mpsc::Sender<QueueMessage>,
     cancelled: Arc<AtomicBool>,
     pending: Arc<std::sync::atomic::AtomicUsize>,
+    pending_fetches: Arc<std::sync::atomic::AtomicUsize>,
+    pending_history_operations: Arc<std::sync::atomic::AtomicUsize>,
     all_pending: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 struct PendingJob {
     pending: Arc<std::sync::atomic::AtomicUsize>,
+    pending_fetches: Arc<std::sync::atomic::AtomicUsize>,
+    pending_history_operations: Arc<std::sync::atomic::AtomicUsize>,
     all_pending: Arc<std::sync::atomic::AtomicUsize>,
+    is_fetch: bool,
+    is_history_operation: bool,
 }
 
 impl Drop for PendingJob {
     fn drop(&mut self) {
         self.pending.fetch_sub(1, Ordering::AcqRel);
+        if self.is_fetch {
+            self.pending_fetches.fetch_sub(1, Ordering::AcqRel);
+        }
+        if self.is_history_operation {
+            self.pending_history_operations
+                .fetch_sub(1, Ordering::AcqRel);
+        }
         self.all_pending.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -118,6 +133,10 @@ impl JobQueue {
         let worker_cancelled = Arc::clone(&cancelled);
         let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let worker_pending = Arc::clone(&pending);
+        let pending_fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_pending_fetches = Arc::clone(&pending_fetches);
+        let pending_history_operations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_pending_history_operations = Arc::clone(&pending_history_operations);
         let worker_all_pending = Arc::clone(&all_pending);
         let worker_repo_id = repo_id.clone();
         thread::Builder::new()
@@ -131,7 +150,11 @@ impl JobQueue {
                 {
                     let _pending_job = PendingJob {
                         pending: Arc::clone(&worker_pending),
+                        pending_fetches: Arc::clone(&worker_pending_fetches),
+                        pending_history_operations: Arc::clone(&worker_pending_history_operations),
                         all_pending: Arc::clone(&worker_all_pending),
+                        is_fetch: spec.kind == "fetch",
+                        is_history_operation: is_operation_in_progress(&spec.kind),
                     };
                     if worker_cancelled.load(Ordering::Acquire) {
                         event_sink.job_finished(JobFinished {
@@ -143,6 +166,7 @@ impl JobQueue {
                             message: "Job cancelled because the repository was closed".into(),
                             stderr_tail: String::new(),
                             action: None,
+                            background: spec.background,
                         });
                         continue;
                     }
@@ -152,6 +176,7 @@ impl JobQueue {
                         repo_id: worker_repo_id.clone(),
                         kind: spec.kind.clone(),
                         label: spec.label.clone(),
+                        background: spec.background,
                     });
                     let result = run_git(&spec);
                     after_job();
@@ -247,6 +272,7 @@ impl JobQueue {
                         message,
                         stderr_tail,
                         action,
+                        background: spec.background,
                     });
                 }
             })
@@ -255,6 +281,8 @@ impl JobQueue {
             sender,
             cancelled,
             pending,
+            pending_fetches,
+            pending_history_operations,
             all_pending,
         }
     }
@@ -266,6 +294,15 @@ impl JobQueue {
     ) -> std::io::Result<JobId> {
         let id = format!("job-{}", NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed));
         self.pending.fetch_add(1, Ordering::AcqRel);
+        let is_fetch = spec.kind == "fetch";
+        if is_fetch {
+            self.pending_fetches.fetch_add(1, Ordering::AcqRel);
+        }
+        let is_history_operation = is_operation_in_progress(&spec.kind);
+        if is_history_operation {
+            self.pending_history_operations
+                .fetch_add(1, Ordering::AcqRel);
+        }
         self.all_pending.fetch_add(1, Ordering::AcqRel);
         self.sender
             .send(QueueMessage::Run {
@@ -275,6 +312,13 @@ impl JobQueue {
             })
             .map_err(|error| {
                 self.pending.fetch_sub(1, Ordering::AcqRel);
+                if is_fetch {
+                    self.pending_fetches.fetch_sub(1, Ordering::AcqRel);
+                }
+                if is_history_operation {
+                    self.pending_history_operations
+                        .fetch_sub(1, Ordering::AcqRel);
+                }
                 self.all_pending.fetch_sub(1, Ordering::AcqRel);
                 std::io::Error::other(error.to_string())
             })?;
@@ -283,6 +327,14 @@ impl JobQueue {
 
     pub fn is_busy(&self) -> bool {
         self.pending.load(Ordering::Acquire) > 0
+    }
+
+    pub fn has_pending_fetch(&self) -> bool {
+        self.pending_fetches.load(Ordering::Acquire) > 0
+    }
+
+    pub fn has_pending_history_operation(&self) -> bool {
+        self.pending_history_operations.load(Ordering::Acquire) > 0
     }
 
     pub fn cancel_queued(&self) {
@@ -506,6 +558,19 @@ fn is_history_operation(kind: &str) -> bool {
     matches!(
         kind,
         "merge" | "rebase" | "cherry-pick" | "revert" | "continue-operation" | "skip-operation"
+    )
+}
+
+fn is_operation_in_progress(kind: &str) -> bool {
+    matches!(
+        kind,
+        "merge"
+            | "rebase"
+            | "cherry-pick"
+            | "revert"
+            | "continue-operation"
+            | "abort-operation"
+            | "skip-operation"
     )
 }
 
@@ -957,6 +1022,38 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(!queue.is_busy());
+    }
+
+    #[test]
+    fn queued_and_running_fetches_are_counted() {
+        let (sink, receiver) = sink();
+        let queue = JobQueue::new("one".into(), sink);
+        let mut spec = slow_spec("0.05");
+        spec.kind = "fetch".into();
+        queue.enqueue(spec, || {}).unwrap();
+        assert!(queue.has_pending_fetch());
+        receive_finished(&receiver);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while queue.has_pending_fetch() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!queue.has_pending_fetch());
+    }
+
+    #[test]
+    fn queued_and_running_history_operations_are_counted() {
+        let (sink, receiver) = sink();
+        let queue = JobQueue::new("one".into(), sink);
+        let mut spec = slow_spec("0.05");
+        spec.kind = "merge".into();
+        queue.enqueue(spec, || {}).unwrap();
+        assert!(queue.has_pending_history_operation());
+        receive_finished(&receiver);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while queue.has_pending_history_operation() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!queue.has_pending_history_operation());
     }
 
     #[test]

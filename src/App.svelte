@@ -18,6 +18,8 @@
   import { validateBranchName } from "./lib/refnames";
   import { formatRelativeDate, indexStashes, placeVisibleStashes } from "./lib/stashes";
   import { updateStore, type UpdateSnackbarEntry } from "./lib/update";
+  import { createAutoFetchDebouncer, type AutoFetchReason } from "./lib/autoFetch";
+  import { beginBackgroundFetch, finishFetch } from "./lib/autoFetchStatus";
   import { canCommit, groupWorktreeFiles, hasWorktreeChanges, selectFile, summaryTone, worktreeFileCount } from "./lib/worktree";
 
   type MenuTarget = { kind: "ref"; ref: RefInfo } | { kind: "commit"; oid: string } | { kind: "stash"; stash: StashInfo } | { kind: "worktree"; file: FileChange; staged: boolean };
@@ -55,6 +57,8 @@
   let stashIncludeUntracked = $state(false);
   let runningRepoIds = $state<string[]>([]);
   let requestingRepoIds = $state<string[]>([]);
+  let backgroundFetchingRepoIds = $state<string[]>([]);
+  let fetchWarnings = $state<Record<string, string>>({});
   let error = $state<NativeError | null>(null);
   let detailError = $state<NativeError | null>(null);
   let selected = $state<string | null>(null);
@@ -89,6 +93,13 @@
   let initialized = false;
   let disposed = false;
   const runningJobs = new Map<string, string>();
+  const autoFetchDebouncer = createAutoFetchDebouncer(
+    (repoId, reason) => api.requestAutoFetch(repoId, reason),
+    repoId => !disposed
+      && windowVisible
+      && document.visibilityState === "visible"
+      && activeTab?.repository?.repo_id === repoId,
+  );
   const activeRepoRunning = $derived(!!repository && (
     runningRepoIds.includes(repository.repo_id) || requestingRepoIds.includes(repository.repo_id)
   ));
@@ -186,6 +197,12 @@
     showContextMenu(event, { kind: "stash", stash });
   }
 
+  function scheduleAutoFetch(reason: AutoFetchReason) {
+    const activeRepository = activeTab?.repository;
+    if (!activeRepository || !windowVisible || document.visibilityState !== "visible") return;
+    autoFetchDebouncer.schedule(activeRepository.repo_id, reason);
+  }
+
   function activateView(tab: RepoTab | undefined) {
     closeFileDiff();
     amendRequest += 1;
@@ -225,6 +242,7 @@
     if (tab?.repository && tab.staleGeneration > eventGeneration) {
       void refreshRepository({ repo_id: tab.repository.repo_id, generation: tab.staleGeneration });
     }
+    if (tab?.path === activePath) scheduleAutoFetch("tab_activated");
   }
 
   function schedulePersist() {
@@ -735,6 +753,7 @@
       detailLoading = false;
     }
     if (!wasVisible && visible) {
+      scheduleAutoFetch("window_focused");
       scheduleWorktreeRefresh();
       if (activeTab?.repository && activeTab.staleGeneration > eventGeneration) {
         void refreshRepository({
@@ -764,6 +783,13 @@
   }
 
   function startJob(event: JobStartedEvent) {
+    if (event.background) {
+      backgroundFetchingRepoIds = beginBackgroundFetch(
+        { fetchingRepoIds: backgroundFetchingRepoIds, warnings: fetchWarnings },
+        event.repo_id,
+      ).fetchingRepoIds;
+      return;
+    }
     requestingRepoIds = requestingRepoIds.filter(repoId => repoId !== event.repo_id);
     runningJobs.set(event.job_id, event.repo_id);
     runningRepoIds = [...new Set(runningJobs.values())];
@@ -771,10 +797,18 @@
   }
 
   function finishJob(event: JobFinishedEvent) {
-    requestingRepoIds = requestingRepoIds.filter(repoId => repoId !== event.repo_id);
-    runningJobs.delete(event.job_id);
-    runningRepoIds = [...new Set(runningJobs.values())];
+    if (!event.background) {
+      requestingRepoIds = requestingRepoIds.filter(repoId => repoId !== event.repo_id);
+      runningJobs.delete(event.job_id);
+      runningRepoIds = [...new Set(runningJobs.values())];
+    }
     snackbarStore.jobFinished(event, repositoryNameFor(event.repo_id));
+    const fetchState = finishFetch(
+      { fetchingRepoIds: backgroundFetchingRepoIds, warnings: fetchWarnings },
+      event,
+    );
+    backgroundFetchingRepoIds = fetchState.fetchingRepoIds;
+    fetchWarnings = fetchState.warnings;
     if (event.kind === "commit" && event.ok) {
       const tab = tabs.find(item => item.repository?.repo_id === event.repo_id);
       if (tab) {
@@ -801,6 +835,7 @@
       ok: false,
       message: safeRefLabel(native.message),
       stderr_tail: "",
+      background: false,
     };
     snackbarStore.failed(event, repo.name);
   }
@@ -814,6 +849,7 @@
       ok: true,
       message: `Launched \`${command}\` in ${terminal}`,
       stderr_tail: "",
+      background: false,
     }, repo.name);
   }
 
@@ -1275,7 +1311,10 @@
     let unlistenWorktree: (() => void) | undefined;
     windowVisible = document.visibilityState === "visible";
     const onDocumentVisibility = () => updateWindowVisibility(document.visibilityState === "visible");
-    const onWindowFocus = () => scheduleWorktreeRefresh();
+    const onWindowFocus = () => {
+      scheduleAutoFetch("window_focused");
+      scheduleWorktreeRefresh();
+    };
     document.addEventListener("visibilitychange", onDocumentVisibility);
     window.addEventListener("focus", onWindowFocus);
     let unlistenJobStarted: (() => void) | undefined;
@@ -1350,6 +1389,7 @@
       document.removeEventListener("visibilitychange", onDocumentVisibility);
       window.removeEventListener("focus", onWindowFocus);
       clearTimeout(worktreeRefreshTimer);
+      autoFetchDebouncer.cancel();
       unlistenJobStarted?.();
       unlistenJobFinished?.();
       unlistenUpdateFound?.();
@@ -1376,6 +1416,7 @@
   <Tabs
     {tabs}
     {activePath}
+    {backgroundFetchingRepoIds}
     {knownRepos}
     onFocus={focusTab}
     onClose={closeRepositoryTab}
@@ -1491,7 +1532,18 @@
               </form>
             {/if}
           </div>
-          <button disabled={!repository || activeRepoMutationsDisabled} onclick={() => runOperation("fetch")}>Fetch</button>
+          <button
+            disabled={!repository || activeRepoMutationsDisabled}
+            title={repository ? fetchWarnings[repository.repo_id] ?? "Fetch remotes" : "Fetch remotes"}
+            onclick={() => runOperation("fetch")}
+          >
+            {#if repository && backgroundFetchingRepoIds.includes(repository.repo_id)}
+              <span class="tab-fetch-spinner" aria-label="Fetching"></span>
+            {:else if repository && fetchWarnings[repository.repo_id]}
+              <span class="fetch-warning" aria-label="Background fetch failed">!</span>
+            {/if}
+            Fetch
+          </button>
           <button disabled={!repository || !currentBranch || activeRepoMutationsDisabled} onclick={() => runOperation("pull")}>Pull</button>
           <button disabled={!repository || !currentBranch || activeRepoMutationsDisabled} onclick={() => runOperation("push")}>Push</button>
           <div class="push-menu">

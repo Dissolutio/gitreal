@@ -11,6 +11,8 @@ export interface AppConfig {
   active_tab: string | null;
   start_at_login: boolean;
   check_for_updates: boolean;
+  auto_fetch: boolean;
+  auto_fetch_interval_minutes: number;
   launch_commands?: Record<string, string>;
   launch_terminal?: string | null;
   repos: KnownRepo[];
@@ -186,6 +188,11 @@ export const api = {
     call<FileDiff>("get_file_diff", { repoId, source, path, oldPath, force }),
   fetch: (repoId: string, remote?: string) =>
     call<string>("fetch", { repoId, remote }),
+  requestAutoFetch: (repoId: string, reason: "tab_activated" | "window_focused") =>
+    call<string | null>("request_auto_fetch", { repoId, reason }),
+  setAutoFetch: (enabled: boolean) => call<null>("set_auto_fetch", { enabled }),
+  setAutoFetchIntervalMinutes: (minutes: number) =>
+    call<null>("set_auto_fetch_interval_minutes", { minutes }),
   pull: (repoId: string) => call<string>("pull", { repoId }),
   push: (repoId: string, branch: string) =>
     call<string>("push", { repoId, branch }),

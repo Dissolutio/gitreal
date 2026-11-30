@@ -18,6 +18,11 @@ operation; it never updates optimistically. A metadata-only watcher keeps
 references and history current after external Git activity; it never watches
 the working tree. It watches Git metadata in the resolved worktree and common
 directories, debounces events for 150 ms, and ignores lock and transient files.
+Auto-fetch runs when a repository tab is activated or the window regains focus,
+at most once per repository every five minutes by default (configurable from
+1–120 minutes with the `auto_fetch_interval_minutes` app config setting). It
+only fetches remote-tracking refs and never pulls or changes local branches or
+the working tree; disable it with the tray's **Auto-fetch** checkbox.
 
 The **Launch** button can suggest a development command from root-level project
 metadata. Suggestions are never run or saved until confirmed; each approved

@@ -1,5 +1,6 @@
 use gitreal_lib::{
     model::{JobFinished, JobStarted, RepoChanged, RepoError},
+    repo::auto_fetch::AutoFetchReason,
     repo::reader::{Backend, EventSink},
 };
 use std::{
@@ -185,6 +186,57 @@ fn fetch_updates_remote_tracking_branches() {
             .iter()
             .any(|reference| reference.full_name == "refs/remotes/origin/feature")
     );
+}
+
+#[test]
+fn auto_fetch_updates_remote_tracking_refs_and_throttles_repeat_requests() {
+    let fixture = Fixture::new();
+    let (backend, repo_id, events) = fixture.backend();
+    let external = fixture.external();
+    commit(&external, "remote advance", "remote.txt");
+    git(&external, &["push", "origin", "main"]);
+
+    let id = backend
+        .request_auto_fetch(&repo_id, AutoFetchReason::TabActivated, true, 5, true)
+        .unwrap()
+        .expect("first request should enqueue a fetch");
+    let result = finished(&events, &id);
+    assert!(result.ok);
+    assert!(result.background);
+    assert_eq!(
+        backend
+            .get_refs(&repo_id)
+            .unwrap()
+            .refs
+            .iter()
+            .find(|reference| reference.full_name == "refs/remotes/origin/main")
+            .and_then(|reference| reference.target.as_deref()),
+        Some(git(&external, &["rev-parse", "HEAD"]).as_str())
+    );
+
+    assert!(
+        backend
+            .request_auto_fetch(&repo_id, AutoFetchReason::WindowFocused, true, 5, true,)
+            .unwrap()
+            .is_none()
+    );
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn manual_fetch_updates_the_auto_fetch_interval() {
+    let fixture = Fixture::new();
+    let (backend, repo_id, events) = fixture.backend();
+
+    let manual_fetch = backend.fetch(&repo_id, None).unwrap();
+    assert!(finished(&events, &manual_fetch).ok);
+    assert!(
+        backend
+            .request_auto_fetch(&repo_id, AutoFetchReason::TabActivated, true, 5, true)
+            .unwrap()
+            .is_none()
+    );
+    assert!(events.try_recv().is_err());
 }
 
 #[test]

@@ -1,3 +1,4 @@
+pub mod auto_fetch;
 pub mod branch_ops;
 pub mod commit_ops;
 pub mod file_diff;

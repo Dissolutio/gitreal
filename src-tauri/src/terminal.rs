@@ -35,6 +35,37 @@ pub struct TerminalOutput {
 
 type OutputCallback = Arc<dyn Fn(TerminalOutput) + Send + Sync>;
 
+#[derive(Default)]
+struct TerminalOpenOptions {
+    launch: bool,
+    #[cfg(test)]
+    deterministic_shell: bool,
+}
+
+impl TerminalOpenOptions {
+    fn launch() -> Self {
+        #[cfg(test)]
+        {
+            Self {
+                launch: true,
+                deterministic_shell: false,
+            }
+        }
+        #[cfg(not(test))]
+        {
+            Self { launch: true }
+        }
+    }
+
+    #[cfg(test)]
+    fn deterministic_shell() -> Self {
+        Self {
+            launch: false,
+            deterministic_shell: true,
+        }
+    }
+}
+
 struct TerminalSession {
     id: String,
     repo_id: String,
@@ -61,8 +92,8 @@ impl TerminalManager {
         self.open_with_callback(
             repo_id,
             cwd,
-            false,
             None,
+            TerminalOpenOptions::default(),
             Arc::new(move |output| {
                 if let Err(error) = on_output.send(output) {
                     eprintln!("Gitreal could not send terminal output: {error}");
@@ -88,8 +119,8 @@ impl TerminalManager {
             &mut sessions,
             repo_id,
             cwd,
-            true,
             Some(command),
+            TerminalOpenOptions::launch(),
             Arc::new(move |output| {
                 if let Err(error) = on_output.send(output) {
                     eprintln!("Gitreal could not send terminal output: {error}");
@@ -125,19 +156,26 @@ impl TerminalManager {
         });
         let mut sessions = self.lock_sessions()?;
         sessions.remove(terminal_id);
-        self.open_with_callback_locked(&mut sessions, repo_id, cwd, true, Some(command), callback)
+        self.open_with_callback_locked(
+            &mut sessions,
+            repo_id,
+            cwd,
+            Some(command),
+            TerminalOpenOptions::launch(),
+            callback,
+        )
     }
 
     fn open_with_callback(
         &self,
         repo_id: String,
         cwd: PathBuf,
-        launch: bool,
         command: Option<String>,
+        options: TerminalOpenOptions,
         on_output: OutputCallback,
     ) -> Result<String> {
         let mut sessions = self.lock_sessions()?;
-        self.open_with_callback_locked(&mut sessions, repo_id, cwd, launch, command, on_output)
+        self.open_with_callback_locked(&mut sessions, repo_id, cwd, command, options, on_output)
     }
 
     fn open_with_callback_locked(
@@ -145,16 +183,35 @@ impl TerminalManager {
         sessions: &mut HashMap<String, Arc<TerminalSession>>,
         repo_id: String,
         cwd: PathBuf,
-        launch: bool,
         command: Option<String>,
+        options: TerminalOpenOptions,
         on_output: OutputCallback,
     ) -> Result<String> {
-        let shell = std::env::var("SHELL")
-            .ok()
-            .filter(|shell| !shell.trim().is_empty())
-            .unwrap_or_else(|| "/bin/bash".into());
-        let mut builder = CommandBuilder::new(shell);
-        builder.args(["-l"]);
+        #[cfg(test)]
+        let deterministic_shell = options.deterministic_shell;
+        #[cfg(not(test))]
+        let deterministic_shell = false;
+        #[cfg(not(test))]
+        let _ = options;
+        let (shell, shell_args) = if deterministic_shell {
+            if PathBuf::from("/bin/bash").is_file() {
+                ("/bin/bash".to_owned(), &["--noprofile", "--norc"][..])
+            } else {
+                ("/bin/sh".to_owned(), &[][..])
+            }
+        } else {
+            let shell = std::env::var("SHELL")
+                .ok()
+                .filter(|shell| !shell.trim().is_empty())
+                .unwrap_or_else(|| "/bin/bash".into());
+            (shell, &["-l"][..])
+        };
+        let mut builder = CommandBuilder::new(shell.clone());
+        builder.args(shell_args);
+        if deterministic_shell {
+            builder.env("SHELL", shell);
+            builder.env("ENV", "");
+        }
         builder.cwd(cwd);
         builder.env("TERM", "xterm-256color");
         builder.env("COLORTERM", "truecolor");
@@ -195,7 +252,7 @@ impl TerminalManager {
             master: Mutex::new(pair.master),
             child: Mutex::new(child),
             running: AtomicBool::new(true),
-            launch,
+            launch: options.launch,
         });
         sessions.insert(id.clone(), Arc::clone(&session));
         let (output_sender, output_receiver) = mpsc::sync_channel(64);
@@ -762,26 +819,29 @@ mod tests {
             .open_with_callback(
                 "repo-1".into(),
                 directory.path().to_path_buf(),
-                false,
                 None,
+                TerminalOpenOptions::deterministic_shell(),
                 output,
             )
             .unwrap();
         let session = manager.session(&id).unwrap();
         let process_group = session.process_group.unwrap();
-        manager.write(&id, b"echo hello\n").unwrap();
-        manager.resize(&id, 100, 30).unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(3);
+        manager.write(&id, b"echo \"ready-$((40+2))\"\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
         let mut received = Vec::new();
-        while !String::from_utf8_lossy(&received).contains("hello") && Instant::now() < deadline {
+        while !String::from_utf8_lossy(&received).contains("ready-42") && Instant::now() < deadline
+        {
             if let Ok(event) = receiver.recv_timeout(Duration::from_millis(100)) {
                 received.extend(event.data);
             }
         }
-        assert!(String::from_utf8_lossy(&received).contains("hello"));
+        assert!(
+            String::from_utf8_lossy(&received).contains("ready-42"),
+            "shell did not execute the readiness command"
+        );
+        manager.resize(&id, 100, 30).unwrap();
         manager.write(&id, b"sleep 100\n").unwrap();
-        let child_deadline = Instant::now() + Duration::from_secs(2);
+        let child_deadline = Instant::now() + Duration::from_secs(10);
         while session_process_ids(process_group).len() < 2 && Instant::now() < child_deadline {
             thread::sleep(Duration::from_millis(10));
         }

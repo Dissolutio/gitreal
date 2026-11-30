@@ -4,6 +4,7 @@ pub mod config;
 pub mod launch;
 pub mod model;
 pub mod repo;
+pub mod terminal;
 pub mod updater;
 
 pub use commands::run;

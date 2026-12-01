@@ -1,8 +1,12 @@
+export type InstallKind = "app_image" | "deb" | "unmanaged";
+export type UpdateStatus = "available" | "downloading" | "waiting_for_password" | "error";
+
 export interface UpdateInfo {
   version: string;
   notes: string | null;
   date: string | null;
   can_install: boolean;
+  install_kind: InstallKind;
 }
 
 export interface UpdateProgress {
@@ -11,11 +15,21 @@ export interface UpdateProgress {
 }
 
 export interface UpdateSnackbarEntry extends UpdateInfo {
-  status: "available" | "downloading" | "error";
+  status: UpdateStatus;
   downloaded: number;
   total: number | null;
   error: string | null;
 }
+
+export function updateActionLabel(update: UpdateSnackbarEntry) {
+  if (!update.can_install) return "View release";
+  return update.install_kind === "deb"
+    ? "Update & restart (needs password)"
+    : "Update & restart";
+}
+
+const DEB_INSTALL_ERROR =
+  "The update could not be installed. The password prompt may have been canceled or polkit is unavailable. You can view the release and install it manually.";
 
 export function createUpdateStore() {
   let entry: UpdateSnackbarEntry | null = null;
@@ -61,14 +75,28 @@ export function createUpdateStore() {
       };
       publish();
     },
+    waitingForPassword() {
+      if (!entry || entry.install_kind !== "deb") return;
+      entry = { ...entry, status: "waiting_for_password", error: null };
+      publish();
+    },
     failed(message: string) {
+      const debInstallFailed = entry?.install_kind === "deb"
+        && (entry.status === "waiting_for_password"
+          || (entry.status === "error" && !entry.can_install));
       entry = entry
-        ? { ...entry, status: "error", error: message }
+        ? {
+            ...entry,
+            can_install: debInstallFailed ? false : entry.can_install,
+            status: "error",
+            error: debInstallFailed ? DEB_INSTALL_ERROR : message,
+          }
         : {
             version: "",
             notes: null,
             date: null,
             can_install: false,
+            install_kind: "unmanaged",
             status: "error",
             downloaded: 0,
             total: null,

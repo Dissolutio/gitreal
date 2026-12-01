@@ -82,6 +82,10 @@ jobs:
             echo "::error::Expected exactly one .deb under $bundle_dir; found ${#debs[@]}."
             exit 1
           fi
+          if [ ! -f "${debs[0]}.sig" ]; then
+            echo "::error::Missing updater signature for ${debs[0]}."
+            exit 1
+          fi
 
           extract_dir="$(mktemp -d)"
           trap 'rm -rf "$extract_dir"' EXIT
@@ -126,5 +130,6 @@ jobs:
             src-tauri/target/release/bundle/**/*.AppImage
             src-tauri/target/release/bundle/**/*.AppImage.sig
             src-tauri/target/release/bundle/**/*.deb
+            src-tauri/target/release/bundle/**/*.deb.sig
           if-no-files-found: error
           retention-days: 3

@@ -1,11 +1,6 @@
 use crate::model::{BackendError, Result};
 use serde::Serialize;
-use std::{
-    ffi::OsStr,
-    fs,
-    path::Path,
-    time::Duration,
-};
+use std::{ffi::OsStr, fs, path::Path, time::Duration};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_updater::{Update, Updater, UpdaterExt};
 
@@ -60,7 +55,8 @@ pub fn detect_install_kind(
     }
 
     if executable == Some(Path::new(DEB_EXECUTABLE))
-        && package_files.is_some_and(|files| files.lines().any(|file| file.trim() == DEB_EXECUTABLE))
+        && package_files
+            .is_some_and(|files| files.lines().any(|file| file.trim() == DEB_EXECUTABLE))
     {
         return InstallKind::Deb;
     }
@@ -136,10 +132,9 @@ pub fn ensure_no_running_jobs(running: bool) -> Result<()> {
 
 fn updater_for_install_kind(app: &AppHandle, install_kind: InstallKind) -> Result<Updater> {
     let mut builder = app.updater_builder();
-    if let Some(target) = updater_target_for_install_kind(
-        install_kind,
-        tauri_plugin_updater::target().as_deref(),
-    ) {
+    if let Some(target) =
+        updater_target_for_install_kind(install_kind, tauri_plugin_updater::target().as_deref())
+    {
         builder = builder.target(target);
     }
     builder.build().map_err(updater_error)
@@ -263,11 +258,7 @@ mod tests {
             InstallKind::Unmanaged
         );
         assert_eq!(
-            detect_install_kind(
-                None,
-                Some(Path::new("/opt/gitreal")),
-                Some(package_files)
-            ),
+            detect_install_kind(None, Some(Path::new("/opt/gitreal")), Some(package_files)),
             InstallKind::Unmanaged
         );
     }

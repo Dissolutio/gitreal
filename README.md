@@ -26,10 +26,16 @@ the working tree; disable it with the tray's **Auto-fetch** checkbox.
 
 The **Launch** button can suggest a development command from root-level project
 metadata. Suggestions are never run or saved until confirmed; each approved
-command is stored in Gitreal's config by repository path and runs in a terminal
-with the repository as its working directory. Terminal preference is the
-`launch_terminal` config setting, then `cosmic-term`, `x-terminal-emulator`,
-`gnome-terminal`, `konsole`, `kitty`, `alacritty`, and `xterm`.
+command and its built-in/external terminal preference are stored in Gitreal's
+config by repository path. The built-in terminal is lazy-loaded and starts a
+login shell in the repository only when a terminal tab is opened; **Ctrl+`**
+toggles its resizable bottom panel. The separate terminal button opens the
+configured external terminal in the active repository. External terminal
+preference is `external_terminal`, then the legacy `launch_terminal` setting,
+then `cosmic-term`, `ghostty`, `x-terminal-emulator`, `gnome-terminal`,
+`konsole`, `kitty`, `alacritty`, and `xterm`. Ghostty is started with its
+repository working-directory option. Terminal output links open only HTTP(S)
+URLs without embedded credentials.
 
 | Root metadata | Suggested command |
 | --- | --- |

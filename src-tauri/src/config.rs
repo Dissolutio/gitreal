@@ -68,8 +68,14 @@ pub struct AppConfig {
     pub auto_fetch_interval_minutes: u32,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub launch_commands: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub launch_modes: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_terminal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_terminal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_terminal_emoji: Option<String>,
     pub repos: Vec<KnownRepo>,
     pub tabs: Vec<OpenTab>,
 }
@@ -84,7 +90,10 @@ impl Default for AppConfig {
             auto_fetch: true,
             auto_fetch_interval_minutes: default_auto_fetch_interval_minutes(),
             launch_commands: HashMap::new(),
+            launch_modes: HashMap::new(),
             launch_terminal: None,
+            external_terminal: None,
+            external_terminal_emoji: None,
             repos: Vec::new(),
             tabs: Vec::new(),
         }
@@ -155,6 +164,58 @@ impl ConfigManager {
         save_config(&path, &config)
     }
 
+    pub fn set_launch_mode(&self, repo_path: String, mode: String) -> Result<()> {
+        if !matches!(mode.as_str(), "builtin" | "external") {
+            return Err(BackendError::new(
+                "invalid_launch_mode",
+                "Invalid launch mode",
+            ));
+        }
+        let _guard = self.lock()?;
+        let path = config_path()?;
+        let mut config = load_config(&path)?;
+        config
+            .launch_modes
+            .insert(canonicalize_or_preserve(&repo_path)?, mode);
+        save_config(&path, &config)
+    }
+
+    pub fn set_external_terminal(&self, terminal: Option<String>) -> Result<()> {
+        if terminal
+            .as_deref()
+            .is_some_and(|value| !valid_executable_setting(value))
+        {
+            return Err(BackendError::new(
+                "invalid_terminal",
+                "Enter a terminal executable name or absolute path",
+            ));
+        }
+        let _guard = self.lock()?;
+        let path = config_path()?;
+        let mut config = load_config(&path)?;
+        config.external_terminal = terminal;
+        save_config(&path, &config)
+    }
+
+    pub fn set_external_terminal_emoji(&self, emoji: Option<String>) -> Result<()> {
+        if emoji.as_deref().is_some_and(|value| {
+            !matches!(
+                value,
+                "💻" | "👻" | "🐱" | "🦊" | "⚡" | "🐚" | "🖥️" | "🚀" | "🧪" | "🛠️"
+            )
+        }) {
+            return Err(BackendError::new(
+                "invalid_terminal_emoji",
+                "Choose one of the supported terminal button emojis",
+            ));
+        }
+        let _guard = self.lock()?;
+        let path = config_path()?;
+        let mut config = load_config(&path)?;
+        config.external_terminal_emoji = emoji;
+        save_config(&path, &config)
+    }
+
     pub fn set_start_at_login(&self, enabled: bool) -> Result<()> {
         let _guard = self.lock()?;
         let path = config_path()?;
@@ -200,6 +261,20 @@ impl ConfigManager {
             .lock()
             .map_err(|_| BackendError::new("internal_error", "Configuration state unavailable"))
     }
+}
+
+fn valid_executable_setting(value: &str) -> bool {
+    if value.trim().is_empty() || value.contains('\0') {
+        return false;
+    }
+    let path = Path::new(value);
+    path.is_absolute()
+        || (!value.contains('/')
+            && path.components().count() == 1
+            && matches!(
+                path.components().next(),
+                Some(std::path::Component::Normal(_))
+            ))
 }
 
 fn config_path() -> Result<PathBuf> {
@@ -494,7 +569,10 @@ mod tests {
             auto_fetch: false,
             auto_fetch_interval_minutes: 17,
             launch_commands: HashMap::from([("/repo/one".into(), "pnpm tauri dev".into())]),
+            launch_modes: HashMap::from([("/repo/one".into(), "external".into())]),
             launch_terminal: Some("cosmic-term".into()),
+            external_terminal: Some("ghostty".into()),
+            external_terminal_emoji: Some("👻".into()),
             repos: vec![KnownRepo {
                 path: "/repo/one".into(),
                 name: "one".into(),
@@ -532,7 +610,32 @@ mod tests {
         assert!(config.auto_fetch);
         assert_eq!(config.auto_fetch_interval_minutes, 5);
         assert!(config.launch_commands.is_empty());
+        assert!(config.launch_modes.is_empty());
         assert_eq!(config.launch_terminal, None);
+        assert_eq!(config.external_terminal, None);
+        assert_eq!(config.external_terminal_emoji, None);
+    }
+
+    #[test]
+    fn terminal_settings_validate_and_persist() {
+        assert!(valid_executable_setting("ghostty"));
+        assert!(valid_executable_setting("/usr/bin/ghostty"));
+        assert!(!valid_executable_setting("../ghostty"));
+        assert!(!valid_executable_setting("bin/ghostty"));
+        assert!(!valid_executable_setting(" "));
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let mut config = AppConfig {
+            external_terminal: Some("ghostty".into()),
+            external_terminal_emoji: Some("👻".into()),
+            ..AppConfig::default()
+        };
+        config
+            .launch_modes
+            .insert("/repo/one".into(), "builtin".into());
+        save_config(&path, &config).unwrap();
+        assert_eq!(load_config(&path).unwrap(), config);
     }
 
     #[test]

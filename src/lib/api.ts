@@ -1,4 +1,4 @@
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { invoke, isTauri, type Channel } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { JobFinishedEvent, JobStartedEvent } from "./snackbar";
 import type { UpdateInfo, UpdateProgress } from "./update";
@@ -14,7 +14,10 @@ export interface AppConfig {
   auto_fetch: boolean;
   auto_fetch_interval_minutes: number;
   launch_commands?: Record<string, string>;
+  launch_modes?: Record<string, "builtin" | "external">;
   launch_terminal?: string | null;
+  external_terminal?: string | null;
+  external_terminal_emoji?: string | null;
   repos: KnownRepo[];
   tabs: PersistedTab[];
 }
@@ -117,6 +120,7 @@ export interface FileDiff {
 }
 export interface NativeError { code: string; message: string }
 export interface LaunchSuggestion { command: string; reason: string }
+export interface TerminalOutput { data: number[]; exit_status: number | null; error: string | null }
 
 export function nativeError(error: unknown): NativeError {
   if (typeof error === "object" && error !== null && "code" in error && "message" in error) {
@@ -254,6 +258,26 @@ export const api = {
   resetLaunchCommand: (repoId: string) =>
     call<void>("reset_launch_command", { repoId }),
   launchRepo: (repoId: string) => call<string>("launch_repo", { repoId }),
+  terminalOpen: (repoId: string, onOutput: Channel<TerminalOutput>) =>
+    call<string>("terminal_open", { repoId, onOutput }),
+  terminalLaunch: (repoId: string, onOutput: Channel<TerminalOutput>) =>
+    call<string>("terminal_launch", { repoId, onOutput }),
+  terminalRestartLaunch: (repoId: string, terminalId: string, onOutput: Channel<TerminalOutput>) =>
+    call<string>("terminal_restart_launch", { repoId, terminalId, onOutput }),
+  terminalWrite: (terminalId: string, data: number[]) =>
+    call<void>("terminal_write", { terminalId, data }),
+  terminalResize: (terminalId: string, cols: number, rows: number) =>
+    call<void>("terminal_resize", { terminalId, cols, rows }),
+  terminalClose: (terminalId: string) => call<void>("terminal_close", { terminalId }),
+  openUrl: (url: string) => call<void>("open_url", { url }),
+  openExternalTerminal: (repoId: string) => call<string>("open_external_terminal", { repoId }),
+  externalTerminals: () => call<string[]>("get_external_terminals", {}),
+  setLaunchMode: (repoId: string, mode: "builtin" | "external") =>
+    call<void>("set_launch_mode", { repoId, mode }),
+  setExternalTerminal: (terminal: string | null) =>
+    call<void>("set_external_terminal", { terminal }),
+  setExternalTerminalEmoji: (emoji: string | null) =>
+    call<void>("set_external_terminal_emoji", { emoji }),
   installUpdate: () => call<void>("install_update_and_restart", {}),
   openReleasePage: () => call<void>("open_release_page", {}),
   frontendReady: () => call<void>("frontend_ready", {}),

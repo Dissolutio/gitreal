@@ -162,6 +162,9 @@ export function onUpdateFound(handler: (event: UpdateInfo) => void): Promise<Unl
 export function onUpdateProgress(handler: (event: UpdateProgress) => void): Promise<UnlistenFn> {
   return desktop ? listen<UpdateProgress>("update-progress", event => handler(event.payload)) : Promise.resolve(() => {});
 }
+export function onUpdateWaitingForPassword(handler: () => void): Promise<UnlistenFn> {
+  return desktop ? listen<void>("update-waiting-for-password", () => handler()) : Promise.resolve(() => {});
+}
 export function onUpdateError(handler: (event: { message: string }) => void): Promise<UnlistenFn> {
   return desktop ? listen<{ message: string }>("update-error", event => handler(event.payload)) : Promise.resolve(() => {});
 }

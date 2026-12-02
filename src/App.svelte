@@ -7,7 +7,7 @@
   import FileDiffView from "./FileDiffView.svelte";
   import Snackbar from "./Snackbar.svelte";
   import ContextMenu from "./ContextMenu.svelte";
-  import { api, desktop, nativeError, onJobFinished, onJobStarted, onOpenPath, onRepoChanged, onRepoError, onUpdateError, onUpdateFound, onUpdateProgress, onWindowVisibility, onWorktreeChanged, type AppConfig, type CommitDetail, type FileChange, type FileDiff, type FileDiffSource, type GraphRow, type KnownRepo, type NativeError, type OperationInfo, type RefInfo, type Repository, type StashInfo, type WorktreeStatus } from "./lib/api";
+  import { api, desktop, nativeError, onJobFinished, onJobStarted, onOpenPath, onRepoChanged, onRepoError, onUpdateError, onUpdateFound, onUpdateProgress, onUpdateWaitingForPassword, onWindowVisibility, onWorktreeChanged, type AppConfig, type CommitDetail, type FileChange, type FileDiff, type FileDiffSource, type GraphRow, type KnownRepo, type NativeError, type OperationInfo, type RefInfo, type Repository, type StashInfo, type WorktreeStatus } from "./lib/api";
   import { editLaunch, launchClick, resetLaunch, type LaunchPopover } from "./lib/launch";
   import { closeTab, createTab, cycleTabs, MAX_TABS, openTab, restoreTabs, type RepoTab } from "./lib/tabs";
   import { PageCache, PAGE_SIZE, ROW_HEIGHT, pageOffsets, visibleRange } from "./lib/virtual";
@@ -1449,6 +1449,7 @@
     let unlistenJobFinished: (() => void) | undefined;
     let unlistenUpdateFound: (() => void) | undefined;
     let unlistenUpdateProgress: (() => void) | undefined;
+    let unlistenUpdateWaitingForPassword: (() => void) | undefined;
     let unlistenUpdateError: (() => void) | undefined;
     void onRepoChanged(event => { void refreshRepository(event); }).then(unlisten => {
       if (disposed) unlisten();
@@ -1477,6 +1478,10 @@
     void onUpdateProgress(progress => { updateStore.progress(progress); }).then(unlisten => {
       if (disposed) unlisten();
       else unlistenUpdateProgress = unlisten;
+    }).catch(failure => { error = nativeError(failure); });
+    void onUpdateWaitingForPassword(() => { updateStore.waitingForPassword(); }).then(unlisten => {
+      if (disposed) unlisten();
+      else unlistenUpdateWaitingForPassword = unlisten;
     }).catch(failure => { error = nativeError(failure); });
     void onUpdateError(event => { updateStore.failed(event.message); }).then(unlisten => {
       if (disposed) unlisten();
@@ -1522,6 +1527,7 @@
       unlistenJobFinished?.();
       unlistenUpdateFound?.();
       unlistenUpdateProgress?.();
+      unlistenUpdateWaitingForPassword?.();
       unlistenUpdateError?.();
       observer.disconnect();
       ++epoch; ++selectionEpoch;

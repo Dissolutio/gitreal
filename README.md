@@ -117,7 +117,8 @@ the running AppImage path from `$APPIMAGE`, so keep the file in its chosen
 location. Gitreal checks for updates about 30 seconds after startup and every
 six hours; use **Check for updates** in the tray menu to check manually. Update
 checks can be disabled from the tray menu. AppImages offer **Update & restart**;
-`.deb` installs cannot update themselves and instead open the release page.
+`.deb` installs also offer **Update & restart**, using a system password prompt
+to install the package. AppImage updates do not need a password.
 
 To enable signed updates for the owner, generate a signing key once:
 

@@ -69,8 +69,33 @@ jobs:
         with:
           tagName: v${{ env.VERSION }}
           releaseName: Gitreal v${{ env.VERSION }}
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
           generateReleaseNotes: true
           uploadUpdaterJson: true
           args: --bundles appimage,deb
+      - name: Verify Debian updater assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          metadata_dir="$RUNNER_TEMP/updater-metadata"
+          mkdir -p "$metadata_dir"
+          gh release download "$tag" --pattern latest.json --dir "$metadata_dir"
+          node --input-type=module - "$metadata_dir/latest.json" <<'NODE'
+          import { readFileSync } from 'node:fs';
+
+          const manifest = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+          if (!manifest.platforms?.['linux-x86_64-deb']) {
+            throw new Error('latest.json is missing the linux-x86_64-deb updater entry');
+          }
+          NODE
+          if ! gh release view "$tag" --json assets --jq '.assets[].name' | grep -Eq '\.deb\.sig$'; then
+            echo "::error::Release is missing the signed .deb updater artifact."
+            exit 1
+          fi
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "v${VERSION}" --draft=false

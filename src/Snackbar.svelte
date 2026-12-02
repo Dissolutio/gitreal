@@ -1,7 +1,7 @@
 <script lang="ts">
   import { snackbarStore, type JobAction, type SnackbarEntry } from "./lib/snackbar";
   import { safeRefLabel } from "./lib/display";
-  import { updateStore, type UpdateSnackbarEntry } from "./lib/update";
+  import { updateActionLabel, updateStore, type UpdateSnackbarEntry } from "./lib/update";
 
   let {
     onAction,
@@ -42,7 +42,9 @@
       {#if update.status === "downloading"}<span class="snackbar-spinner" aria-hidden="true"></span>{:else}<span class="snackbar-state" aria-hidden="true">{update.status === "error" ? "!" : "↻"}</span>{/if}
       <div class="snackbar-content">
         <strong>{update.version ? `Gitreal ${update.version} is available` : "Update check failed"}</strong>
-        {#if update.status === "downloading"}
+        {#if update.status === "waiting_for_password"}
+          <small>Waiting for your password…</small>
+        {:else if update.status === "downloading"}
           <small>
             Downloading update
             {formatBytes(update.downloaded)}
@@ -56,8 +58,8 @@
         {/if}
         {#if update.version}
           <div class="snackbar-actions">
-            <button disabled={update.status === "downloading"} onclick={() => onUpdateAction?.(update)}>
-              {update.can_install ? "Update & restart" : "View release"}
+            <button disabled={update.status === "downloading" || update.status === "waiting_for_password"} onclick={() => onUpdateAction?.(update)}>
+              {updateActionLabel(update)}
             </button>
           </div>
         {/if}

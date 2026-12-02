@@ -767,22 +767,25 @@ async fn install_update_and_restart(
     app: AppHandle,
     backend: State<'_, Arc<Backend>>,
 ) -> Result<()> {
-    if !updater::can_install_from_env(std::env::var_os("APPIMAGE").as_deref()) {
+    let install_kind = updater::current_install_kind();
+    if !updater::can_install(install_kind) {
         return Err(crate::model::BackendError::new(
             "unsupported_installer",
-            "In-app installation is available only when Gitreal is running from an AppImage.",
+            "In-app installation is available only for AppImage and Debian package installs.",
         ));
     }
     let backend = Arc::clone(&backend);
     backend.begin_update_install()?;
     let result = async {
-        let update = updater::check_update(&app).await?.ok_or_else(|| {
-            crate::model::BackendError::new("updater_error", "No update is available.")
-        })?;
+        let update = updater::check_update_for_install_kind(&app, install_kind)
+            .await?
+            .ok_or_else(|| {
+                crate::model::BackendError::new("updater_error", "No update is available.")
+            })?;
         let progress_app = app.clone();
         let mut downloaded = 0_u64;
-        update
-            .download_and_install(
+        let bytes = update
+            .download(
                 move |chunk, total| {
                     downloaded += chunk as u64;
                     let _ =
@@ -791,6 +794,13 @@ async fn install_update_and_restart(
                 || {},
             )
             .await
+            .map_err(updater::updater_error)?;
+        if install_kind == updater::InstallKind::Deb {
+            let _ = app.emit("update-waiting-for-password", ());
+        }
+        tauri::async_runtime::spawn_blocking(move || update.install(bytes))
+            .await
+            .map_err(updater::updater_error)?
             .map_err(updater::updater_error)?;
         Ok(())
     }

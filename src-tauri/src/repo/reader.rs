@@ -635,9 +635,13 @@ impl Backend {
         self.enqueue_job(repo_id, repository, spec)
     }
 
-    pub fn open_in_vscode(&self, repo_id: &str) -> Result<()> {
+    pub fn open_in_vscode(
+        &self,
+        repo_id: &str,
+        on_exit: crate::launch::LaunchExitHandler,
+    ) -> Result<crate::launch::LaunchStart> {
         let repository = self.repository(repo_id)?;
-        crate::repo::history_ops::open_in_vscode(&repository.path)
+        crate::repo::history_ops::open_in_vscode(&repository.path, on_exit)
     }
 
     pub fn stash_and_checkout(

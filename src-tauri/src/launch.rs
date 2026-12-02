@@ -9,10 +9,40 @@ use std::{
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
+    time::{Duration, Instant},
 };
 
 const NO_TERMINAL: &str = "No terminal found — set launch_terminal in config";
+const EXTERNAL_LAUNCH_REPORT_WINDOW: Duration = Duration::from_secs(15);
+static NEXT_LAUNCH_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct LaunchStart {
+    pub launch_id: String,
+    pub app_name: String,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ExternalLaunchExited {
+    pub launch_id: String,
+    pub success: bool,
+    pub code: Option<i32>,
+}
+
+pub type LaunchExitHandler = Arc<dyn Fn(ExternalLaunchExited) + Send + Sync + 'static>;
+
+fn next_launch_id() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT_LAUNCH_ID.fetch_add(1, Ordering::Relaxed)
+    )
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct LaunchSuggestion {
@@ -345,41 +375,49 @@ pub fn launch_repo(
     Ok((terminal.name, pid))
 }
 
-pub fn open_external_terminal(cwd: &Path, configured_terminal: Option<&str>) -> Result<String> {
+pub fn open_external_terminal(
+    cwd: &Path,
+    configured_terminal: Option<&str>,
+    on_exit: LaunchExitHandler,
+) -> Result<LaunchStart> {
     let path = env::var_os("PATH");
     let terminal = match configured_terminal {
         Some(configured) => resolve_configured_terminal(configured, path.as_deref())?,
         None => select_terminal(None, path.as_deref())?,
     };
-    spawn_terminal_here(cwd, terminal)
+    spawn_terminal_here(cwd, terminal, on_exit)
 }
 
 pub fn open_external_terminal_fallback(
     cwd: &Path,
     configured_terminal: Option<&str>,
-) -> Result<String> {
+    on_exit: LaunchExitHandler,
+) -> Result<LaunchStart> {
     let path = env::var_os("PATH");
     let terminal = select_terminal(configured_terminal, path.as_deref())?;
-    spawn_terminal_here(cwd, terminal)
+    spawn_terminal_here(cwd, terminal, on_exit)
 }
 
-fn spawn_terminal_here(cwd: &Path, terminal: Terminal) -> Result<String> {
+fn spawn_terminal_here(
+    cwd: &Path,
+    terminal: Terminal,
+    on_exit: LaunchExitHandler,
+) -> Result<LaunchStart> {
     let child = Command::new(terminal.executable)
         .args(terminal_here_argv(&terminal.name, cwd))
         .current_dir(cwd)
         .process_group(0)
         .spawn()
         .map_err(|error| BackendError::new("launch_error", error))?;
-    let name = terminal.name;
-    reap_child(child);
-    Ok(name)
+    Ok(reap_external_child(child, terminal.name, on_exit))
 }
 
 pub fn launch_external_repo(
     cwd: &Path,
     command: &str,
     configured_terminal: Option<&str>,
-) -> Result<String> {
+    on_exit: LaunchExitHandler,
+) -> Result<LaunchStart> {
     if command.trim().is_empty() || command.contains('\0') {
         return Err(BackendError::new(
             "launch_error",
@@ -395,6 +433,37 @@ pub fn launch_external_repo(
         Some(configured) => resolve_configured_terminal(configured, path.as_deref())?,
         None => select_terminal(None, path.as_deref())?,
     };
+    spawn_external_repo(cwd, command, shell, terminal, on_exit)
+}
+
+pub fn launch_external_repo_fallback(
+    cwd: &Path,
+    command: &str,
+    configured_terminal: Option<&str>,
+    on_exit: LaunchExitHandler,
+) -> Result<LaunchStart> {
+    if command.trim().is_empty() || command.contains('\0') {
+        return Err(BackendError::new(
+            "launch_error",
+            "Enter a non-empty launch command",
+        ));
+    }
+    let path = env::var_os("PATH");
+    let shell = env::var("SHELL")
+        .ok()
+        .filter(|shell| !shell.trim().is_empty())
+        .unwrap_or_else(|| "/bin/bash".into());
+    let terminal = select_terminal(configured_terminal, path.as_deref())?;
+    spawn_external_repo(cwd, command, shell, terminal, on_exit)
+}
+
+fn spawn_external_repo(
+    cwd: &Path,
+    command: &str,
+    shell: String,
+    terminal: Terminal,
+    on_exit: LaunchExitHandler,
+) -> Result<LaunchStart> {
     let args = terminal_argv(&terminal.name, &shell, command, cwd);
     let child = Command::new(terminal.executable)
         .args(args)
@@ -402,9 +471,84 @@ pub fn launch_external_repo(
         .process_group(0)
         .spawn()
         .map_err(|error| BackendError::new("launch_error", error))?;
-    let name = terminal.name;
-    reap_child(child);
-    Ok(name)
+    Ok(reap_external_child(child, terminal.name, on_exit))
+}
+
+pub(crate) fn reap_external_child(
+    child: Child,
+    app_name: String,
+    on_exit: LaunchExitHandler,
+) -> LaunchStart {
+    let launch_id = next_launch_id();
+    reap_external_child_with_window(
+        child,
+        launch_id.clone(),
+        on_exit,
+        EXTERNAL_LAUNCH_REPORT_WINDOW,
+    );
+    LaunchStart {
+        launch_id,
+        app_name,
+    }
+}
+
+fn reap_external_child_with_window(
+    child: Child,
+    launch_id: String,
+    on_exit: LaunchExitHandler,
+    report_window: Duration,
+) {
+    let started = Instant::now();
+    let child = Arc::new(Mutex::new(Some(child)));
+    let reaper = Arc::clone(&child);
+    let reaper_handler = Arc::clone(&on_exit);
+    let reaper_launch_id = launch_id.clone();
+    if let Err(error) = thread::Builder::new()
+        .name("gitreal-external-launch-reaper".into())
+        .spawn(move || {
+            if let Some(child) = reaper.lock().ok().and_then(|mut child| child.take()) {
+                wait_external_child(
+                    child,
+                    &reaper_launch_id,
+                    started,
+                    report_window,
+                    &reaper_handler,
+                );
+            }
+        })
+    {
+        eprintln!("Gitreal could not start external launch reaper: {error}");
+        if let Some(child) = child.lock().ok().and_then(|mut child| child.take()) {
+            wait_external_child(child, &launch_id, started, report_window, &on_exit);
+        }
+    }
+}
+
+fn wait_external_child(
+    mut child: Child,
+    launch_id: &str,
+    started: Instant,
+    report_window: Duration,
+    on_exit: &LaunchExitHandler,
+) {
+    match child.wait() {
+        Ok(status) if started.elapsed() <= report_window => on_exit(ExternalLaunchExited {
+            launch_id: launch_id.to_owned(),
+            success: status.success(),
+            code: status.code(),
+        }),
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("Gitreal could not reap external launch: {error}");
+            if started.elapsed() <= report_window {
+                on_exit(ExternalLaunchExited {
+                    launch_id: launch_id.to_owned(),
+                    success: false,
+                    code: None,
+                });
+            }
+        }
+    }
 }
 
 fn reap_child(child: Child) {
@@ -720,5 +864,100 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!process.exists(), "terminal child was not reaped");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn external_launch_exit_events_report_status_and_reap_children() {
+        for (command_name, script, success, code) in [
+            ("fakeok", "#!/bin/sh\nexit 0\n", true, Some(0)),
+            ("fakeerr", "#!/bin/sh\nexit 3\n", false, Some(3)),
+        ] {
+            let directory = tempdir().unwrap();
+            let launcher = directory.path().join(command_name);
+            fs::write(&launcher, script).unwrap();
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+            let child = Command::new(&launcher).spawn().unwrap();
+            let launch_id = next_launch_id();
+            let expected_id = launch_id.clone();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            reap_external_child_with_window(
+                child,
+                launch_id,
+                Arc::new(move |event| sender.send(event).unwrap()),
+                Duration::from_secs(2),
+            );
+
+            let event = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(event.launch_id, expected_id);
+            assert_eq!(event.success, success);
+            assert_eq!(event.code, code);
+            assert_no_child_processes_named(command_name);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn external_launch_exit_after_report_window_is_suppressed_and_reaped() {
+        let directory = tempdir().unwrap();
+        let launcher = directory.path().join("fakeslow");
+        fs::write(&launcher, "#!/bin/sh\nsleep 0.1\nexit 0\n").unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        let child = Command::new(&launcher).spawn().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        reap_external_child_with_window(
+            child,
+            next_launch_id(),
+            Arc::new(move |event| sender.send(event).unwrap()),
+            Duration::from_millis(10),
+        );
+
+        assert!(receiver.recv_timeout(Duration::from_millis(300)).is_err());
+        assert_no_child_processes_named("fakeslow");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_no_child_processes_named(name: &str) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let children = own_child_processes_named(name);
+            if children.is_empty() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!("unreaped test children named {name}: {children:?}");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn own_child_processes_named(name: &str) -> Vec<(u32, String)> {
+        let mut children = Vec::new();
+        for task in fs::read_dir("/proc/self/task").unwrap().flatten() {
+            let children_file = task.path().join("children");
+            let Ok(contents) = fs::read_to_string(children_file) else {
+                continue;
+            };
+            for pid in contents
+                .split_ascii_whitespace()
+                .filter_map(|pid| pid.parse::<u32>().ok())
+            {
+                let process = PathBuf::from(format!("/proc/{pid}"));
+                let Ok(command_name) = fs::read_to_string(process.join("comm")) else {
+                    continue;
+                };
+                if command_name.trim() != name {
+                    continue;
+                }
+                let state = fs::read_to_string(process.join("stat"))
+                    .ok()
+                    .and_then(|stat| stat.rsplit_once(") ").map(|(_, rest)| rest.chars().next()))
+                    .flatten()
+                    .unwrap_or('?');
+                children.push((pid, state.to_string()));
+            }
+        }
+        children
     }
 }

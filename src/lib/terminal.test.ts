@@ -1,10 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
   addTerminalTab,
+  beginClose,
+  confirmClose,
   focusTerminalTab,
   removeTerminalTab,
+  revertClose,
   terminalButtonEmoji,
   terminalEmojis,
+  terminalOutputCanUpdateTab,
+  terminalIsClosing,
   terminalSettingChoice,
   terminalToggleShortcut,
   terminalUrlAllowed,
@@ -31,6 +36,65 @@ describe("terminal panel helpers", () => {
     expect(focused.tabs).toHaveLength(1);
     expect(focusTerminalTab(focused.tabs, "launch-one")).toBe("launch-one");
     expect(removeTerminalTab(focused.tabs, "launch-one")).toEqual([]);
+  });
+
+  it("optimistically removes the closing tab and selects its neighbor", () => {
+    const tabs = [
+      { ...launchTab, key: "left", terminalId: "terminal-left" },
+      { ...launchTab, key: "closing", terminalId: "terminal-closing" },
+      { ...launchTab, key: "right", terminalId: "terminal-right" },
+    ];
+    const result = beginClose(tabs, "terminal-closing", "closing");
+    expect(result.tabs.map(tab => tab.key)).toEqual(["left", "right"]);
+    expect(result.activeKey).toBe("right");
+    expect(result.closing.get("terminal-closing")).toMatchObject({
+      index: 1,
+      tab: { key: "closing" },
+    });
+  });
+
+  it("restores a failed close at its original index and activates it", () => {
+    const tabs = [
+      { ...launchTab, key: "left", terminalId: "terminal-left" },
+      { ...launchTab, key: "closing", terminalId: "terminal-closing" },
+      { ...launchTab, key: "right", terminalId: "terminal-right" },
+    ];
+    const pending = beginClose(tabs, "terminal-closing", "closing");
+    const restored = revertClose(pending.tabs, pending.closing, "terminal-closing");
+    expect(restored.tabs.map(tab => tab.key)).toEqual(["left", "closing", "right"]);
+    expect(restored.activeKey).toBe("closing");
+    expect(restored.closing.has("terminal-closing")).toBe(false);
+  });
+
+  it("restores at the end when the original index no longer exists", () => {
+    const pending = beginClose([
+      { ...launchTab, key: "left", terminalId: "terminal-left" },
+      launchTab,
+    ], "terminal-1", "launch-one");
+    const restored = revertClose([], pending.closing, "terminal-1");
+    expect(restored.tabs).toEqual([launchTab]);
+    expect(restored.activeKey).toBe("launch-one");
+  });
+
+  it("confirms a close by clearing its entry and ignores duplicate closes", () => {
+    const pending = beginClose([launchTab], "terminal-1", "launch-one");
+    const duplicate = beginClose(
+      pending.tabs,
+      "terminal-1",
+      pending.activeKey,
+      pending.closing,
+    );
+    expect(duplicate.tabs).toBe(pending.tabs);
+    expect(duplicate.closing).toBe(pending.closing);
+    expect(terminalIsClosing(duplicate.closing, "terminal-1")).toBe(true);
+    expect(confirmClose(duplicate.closing, "terminal-1").has("terminal-1")).toBe(false);
+  });
+
+  it("safely ignores tab state updates for output arriving while a tab is closing", () => {
+    const pending = beginClose([launchTab], "terminal-1", "launch-one");
+    expect(() => terminalOutputCanUpdateTab(pending.closing, "launch-one")).not.toThrow();
+    expect(terminalOutputCanUpdateTab(pending.closing, "launch-one")).toBe(false);
+    expect(terminalOutputCanUpdateTab(pending.closing, "other-tab")).toBe(true);
   });
 
   it("toggles the panel for Ctrl+backtick except in commit fields", () => {

@@ -866,6 +866,26 @@ mod tests {
         assert!(!process.exists(), "terminal child was not reaped");
     }
 
+    /// Spawns a script the test just wrote. Tests run in parallel, and another
+    /// thread's fork can briefly inherit the script's write descriptor, making
+    /// exec fail with ETXTBSY ("Text file busy"); retry for a moment.
+    #[cfg(target_os = "linux")]
+    fn spawn_fresh_script(path: &Path) -> Child {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match Command::new(path).spawn() {
+                Ok(child) => return child,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("could not spawn {}: {error}", path.display()),
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn external_launch_exit_events_report_status_and_reap_children() {
@@ -877,7 +897,7 @@ mod tests {
             let launcher = directory.path().join(command_name);
             fs::write(&launcher, script).unwrap();
             fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
-            let child = Command::new(&launcher).spawn().unwrap();
+            let child = spawn_fresh_script(&launcher);
             let launch_id = next_launch_id();
             let expected_id = launch_id.clone();
             let (sender, receiver) = std::sync::mpsc::channel();
@@ -903,7 +923,7 @@ mod tests {
         let launcher = directory.path().join("fakeslow");
         fs::write(&launcher, "#!/bin/sh\nsleep 0.1\nexit 0\n").unwrap();
         fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
-        let child = Command::new(&launcher).spawn().unwrap();
+        let child = spawn_fresh_script(&launcher);
         let (sender, receiver) = std::sync::mpsc::channel();
         reap_external_child_with_window(
             child,

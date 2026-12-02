@@ -6,11 +6,17 @@
   import { WebLinksAddon } from "@xterm/addon-web-links";
   import "@xterm/xterm/css/xterm.css";
   import { api, type Repository, type TerminalOutput } from "./lib/api";
+  import { snackbarStore } from "./lib/snackbar";
   import {
     addTerminalTab,
+    beginClose,
+    confirmClose,
     focusTerminalTab,
-    removeTerminalTab,
+    revertClose,
+    terminalIsClosing,
+    terminalOutputCanUpdateTab,
     terminalUrlAllowed,
+    type ClosingTerminalTab,
     type TerminalTabState,
   } from "./lib/terminal";
 
@@ -24,6 +30,7 @@
     terminal: import("@xterm/xterm").Terminal;
     fit: import("@xterm/addon-fit").FitAddon;
     terminalId: string | null;
+    channel: Channel<TerminalOutput> | null;
     generation: number;
     queuedInput: number[];
   }
@@ -53,6 +60,7 @@
   let handledLaunchRequest = 0;
   let shellCount = 0;
   const views = new Map<string, TerminalView>();
+  let closing: ReadonlyMap<string, ClosingTerminalTab> = new Map();
 
   const activeTab = $derived(tabs.find(tab => tab.key === activeKey) ?? null);
 
@@ -60,14 +68,38 @@
     tabs = tabs.map(tab => tab.key === key ? { ...tab, ...update } : tab);
   }
 
+  function isClosingTab(key: string): boolean {
+    return !terminalOutputCanUpdateTab(closing, key);
+  }
+
+  function showTerminalFailure(key: string, failure: unknown) {
+    if (isClosingTab(key)) return;
+    message = typeof failure === "object" && failure !== null && "message" in failure
+      ? String(failure.message)
+      : String(failure);
+  }
+
+  function disposeView(key: string) {
+    const view = views.get(key);
+    if (!view) return;
+    view.generation += 1;
+    if (view.channel) {
+      view.channel.onmessage = () => {};
+      view.channel = null;
+    }
+    view.terminal.dispose();
+    views.delete(key);
+  }
+
   function createOutputChannel(key: string, view: TerminalView) {
     const generation = ++view.generation;
     const channel = new Channel<TerminalOutput>();
+    view.channel = channel;
     channel.onmessage = event => {
       if (view.generation !== generation) return;
       if (event.data.length) view.terminal.write(Uint8Array.from(event.data));
-      if (event.error) message = event.error;
-      if (event.exit_status !== null) {
+      if (event.error && !isClosingTab(key)) message = event.error;
+      if (event.exit_status !== null && !isClosingTab(key)) {
         setTab(key, { running: false, exitStatus: event.exit_status });
       }
     };
@@ -124,6 +156,7 @@
       terminal,
       fit,
       terminalId: null,
+      channel: null,
       generation: 0,
       queuedInput: [],
     };
@@ -132,9 +165,7 @@
       const bytes = Array.from(new TextEncoder().encode(data));
       if (view.terminalId) {
         void api.terminalWrite(view.terminalId, bytes).catch(failure => {
-          message = typeof failure === "object" && failure !== null && "message" in failure
-            ? String(failure.message)
-            : String(failure);
+          showTerminalFailure(key, failure);
         });
       } else {
         view.queuedInput.push(...bytes);
@@ -152,7 +183,7 @@
         return false;
       }
       if (event.key.toLowerCase() === "v") {
-        void navigator.clipboard.readText().then(text => sendPaste(view, text)).catch(failure => {
+        void navigator.clipboard.readText().then(text => sendPaste(key, view, text)).catch(failure => {
           message = `Paste failed: ${String(failure)}`;
         });
         return false;
@@ -162,9 +193,7 @@
     terminal.onResize(({ cols, rows }) => {
       if (view.terminalId) {
         void api.terminalResize(view.terminalId, cols, rows).catch(failure => {
-          message = typeof failure === "object" && failure !== null && "message" in failure
-            ? String(failure.message)
-            : String(failure);
+          showTerminalFailure(key, failure);
         });
       }
     });
@@ -173,13 +202,11 @@
     return view;
   }
 
-  function sendPaste(view: TerminalView, text: string) {
+  function sendPaste(key: string, view: TerminalView, text: string) {
     const bytes = Array.from(new TextEncoder().encode(text));
     if (view.terminalId) {
       void api.terminalWrite(view.terminalId, bytes).catch(failure => {
-        message = typeof failure === "object" && failure !== null && "message" in failure
-          ? String(failure.message)
-          : String(failure);
+        showTerminalFailure(key, failure);
       });
     } else {
       view.queuedInput.push(...bytes);
@@ -191,6 +218,25 @@
     const channel = createOutputChannel(key, view);
     const terminalId = await operation(channel);
     view.terminalId = terminalId;
+    if (closing.has(key)) {
+      const entry = closing.get(key);
+      if (entry) {
+        const nextClosing = new Map(confirmClose(closing, key));
+        nextClosing.set(terminalId, {
+          ...entry,
+          id: terminalId,
+          tab: { ...entry.tab, terminalId },
+        });
+        closing = nextClosing;
+        try {
+          await api.terminalClose(terminalId);
+          confirmClosedTab(terminalId, key);
+        } catch (failure) {
+          restoreClosedTab(terminalId, failure);
+        }
+      }
+      return;
+    }
     setTab(key, { terminalId, running: true, exitStatus: null });
     await api.terminalResize(terminalId, view.terminal.cols, view.terminal.rows);
     if (view.queuedInput.length) {
@@ -221,6 +267,11 @@
         ? api.terminalLaunch(repo.repo_id, channel)
         : api.terminalOpen(repo.repo_id, channel),
     )).catch(failure => {
+      if (closing.has(key)) {
+        closing = confirmClose(closing, key);
+        disposeView(key);
+        return;
+      }
       message = typeof failure === "object" && failure !== null && "message" in failure
         ? String(failure.message)
         : String(failure);
@@ -282,25 +333,66 @@
     }
   }
 
-  async function closeTab(key: string) {
+  function closeTab(key: string) {
     const tab = tabs.find(item => item.key === key);
     if (!tab) return;
-    const oldIndex = tabs.findIndex(item => item.key === key);
-    if (tab.terminalId) {
-      try {
-        await api.terminalClose(tab.terminalId);
-      } catch (failure) {
-        message = typeof failure === "object" && failure !== null && "message" in failure
-          ? String(failure.message)
-          : String(failure);
-        return;
-      }
-    }
-    views.get(key)?.terminal.dispose();
-    views.delete(key);
-    tabs = removeTerminalTab(tabs, key);
-    if (activeKey === key) activeKey = tabs[Math.min(oldIndex, tabs.length - 1)]?.key ?? null;
+    const closeId = tab.terminalId ?? tab.key;
+    if (terminalIsClosing(closing, closeId)) return;
+    const result = beginClose(tabs, closeId, activeKey, closing);
+    if (!result.closing.has(closeId)) return;
+    tabs = result.tabs;
+    closing = result.closing;
+    activeKey = result.activeKey;
     if (contextKey === key) contextKey = null;
+    if (tab.terminalId) {
+      void api.terminalClose(tab.terminalId).then(
+        () => confirmClosedTab(closeId, key),
+        failure => restoreClosedTab(closeId, failure),
+      );
+    }
+  }
+
+  function confirmClosedTab(closeId: string, key: string) {
+    if (!closing.has(closeId)) return;
+    closing = confirmClose(closing, closeId);
+    disposeView(key);
+  }
+
+  function restoreClosedTab(closeId: string, failure: unknown) {
+    const entry = closing.get(closeId);
+    if (!entry || !repositories.some(repo => repo.repo_id === entry.tab.repoId)) return;
+    const result = revertClose(tabs, closing, closeId);
+    tabs = result.tabs;
+    closing = result.closing;
+    activeKey = result.activeKey;
+    contextKey = null;
+    const failureMessage = typeof failure === "object" && failure !== null && "message" in failure
+      ? String(failure.message)
+      : String(failure);
+    snackbarStore.failed({
+      job_id: `terminal-close-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      repo_id: entry.tab.repoId,
+      kind: "terminal-close",
+      label: `Close terminal ${entry.tab.title}`,
+      ok: false,
+      message: `Couldn't close terminal ${entry.tab.title}: ${failureMessage}`,
+      stderr_tail: "",
+      background: false,
+    }, entry.tab.repoName);
+    void tick().then(() => {
+      const view = views.get(entry.tab.key);
+      const container = panelElement.querySelector<HTMLElement>(
+        `[data-terminal-key="${entry.tab.key}"]`,
+      );
+      if (!view || !container) return;
+      if (view.terminal.element && view.terminal.element.parentElement !== container) {
+        container.append(view.terminal.element);
+      }
+      if (open && activeKey === entry.tab.key) {
+        view.fit.fit();
+        view.terminal.focus();
+      }
+    });
   }
 
   function requestFit() {
@@ -339,12 +431,17 @@
     const repoIds = new Set(repositories.map(repo => repo.repo_id));
     const closed = tabs.filter(tab => !repoIds.has(tab.repoId));
     for (const tab of closed) {
-      views.get(tab.key)?.terminal.dispose();
-      views.delete(tab.key);
+      disposeView(tab.key);
     }
     if (closed.length) {
       tabs = tabs.filter(tab => repoIds.has(tab.repoId));
       if (!tabs.some(tab => tab.key === activeKey)) activeKey = tabs[0]?.key ?? null;
+    }
+    for (const [id, entry] of closing) {
+      if (!repoIds.has(entry.tab.repoId)) {
+        closing = confirmClose(closing, id);
+        disposeView(entry.tab.key);
+      }
     }
   });
 
@@ -365,12 +462,17 @@
   <header class="terminal-toolbar">
     <div class="terminal-tabs" role="tablist" aria-label="Terminal tabs">
       {#each tabs as tab (tab.key)}
-        <div class="terminal-tab" class:active={tab.key === activeKey} role="group" aria-label={tab.title} oncontextmenu={(event) => {
-          if (tab.kind === "launch") {
+        <div class="terminal-tab" class:active={tab.key === activeKey} role="group" aria-label={tab.title}
+          onauxclick={(event) => {
+            if (event.button === 1) {
+              event.preventDefault();
+              closeTab(tab.key);
+            }
+          }}
+          oncontextmenu={(event) => {
             event.preventDefault();
             contextKey = tab.key;
-          }
-        }}>
+          }}>
           <button role="tab" aria-selected={tab.key === activeKey} title={tab.title} onclick={() => {
             activeKey = focusTerminalTab(tabs, tab.key);
             contextKey = null;
@@ -379,7 +481,8 @@
           <button class="close-tab" aria-label={`Close ${tab.title}`} onclick={() => { void closeTab(tab.key); }}>×</button>
           {#if contextKey === tab.key}
             <div class="tab-context" role="menu">
-              <button role="menuitem" onclick={() => { contextKey = null; void restart(tab); }}>Restart</button>
+              {#if tab.kind === "launch"}<button role="menuitem" onclick={() => { contextKey = null; void restart(tab); }}>Restart</button>{/if}
+              <button role="menuitem" onclick={() => { contextKey = null; closeTab(tab.key); }}>Close tab</button>
             </div>
           {/if}
         </div>

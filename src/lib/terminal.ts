@@ -9,6 +9,12 @@ export interface TerminalTabState {
   exitStatus: number | null;
 }
 
+export interface ClosingTerminalTab {
+  id: string;
+  index: number;
+  tab: TerminalTabState;
+}
+
 export const terminalEmojis = ["💻", "👻", "🐱", "🦊", "⚡", "🐚", "🖥️", "🚀", "🧪", "🛠️"] as const;
 
 export function terminalSettingChoice(value: string): { kind: "custom" } | { kind: "terminal"; terminal: string | null } {
@@ -29,6 +35,71 @@ export function addTerminalTab(
 
 export function removeTerminalTab(tabs: TerminalTabState[], key: string): TerminalTabState[] {
   return tabs.filter(tab => tab.key !== key);
+}
+
+export function beginClose(
+  tabs: TerminalTabState[],
+  id: string,
+  activeKey: string | null = null,
+  closing: ReadonlyMap<string, ClosingTerminalTab> = new Map(),
+): {
+  tabs: TerminalTabState[];
+  closing: ReadonlyMap<string, ClosingTerminalTab>;
+  activeKey: string | null;
+} {
+  if (closing.has(id)) return { tabs, closing, activeKey };
+  const index = tabs.findIndex(tab => tab.key === id || tab.terminalId === id);
+  if (index < 0) return { tabs, closing, activeKey };
+
+  const [tab] = tabs.slice(index, index + 1);
+  const remaining = [...tabs.slice(0, index), ...tabs.slice(index + 1)];
+  const nextActiveKey = activeKey === tab.key
+    ? remaining[Math.min(index, remaining.length - 1)]?.key ?? null
+    : activeKey;
+  const nextClosing = new Map(closing);
+  nextClosing.set(id, { id, index, tab });
+  return { tabs: remaining, closing: nextClosing, activeKey: nextActiveKey };
+}
+
+export function confirmClose(
+  closing: ReadonlyMap<string, ClosingTerminalTab>,
+  id: string,
+): ReadonlyMap<string, ClosingTerminalTab> {
+  if (!closing.has(id)) return closing;
+  const nextClosing = new Map(closing);
+  nextClosing.delete(id);
+  return nextClosing;
+}
+
+export function revertClose(
+  tabs: TerminalTabState[],
+  closing: ReadonlyMap<string, ClosingTerminalTab>,
+  id: string,
+): {
+  tabs: TerminalTabState[];
+  closing: ReadonlyMap<string, ClosingTerminalTab>;
+  activeKey: string | null;
+} {
+  const entry = closing.get(id);
+  if (!entry) return { tabs, closing, activeKey: null };
+  const restored = [...tabs];
+  restored.splice(Math.min(entry.index, restored.length), 0, entry.tab);
+  return {
+    tabs: restored,
+    closing: confirmClose(closing, id),
+    activeKey: entry.tab.key,
+  };
+}
+
+export function terminalIsClosing(closing: ReadonlyMap<string, ClosingTerminalTab>, id: string): boolean {
+  return closing.has(id);
+}
+
+export function terminalOutputCanUpdateTab(
+  closing: ReadonlyMap<string, ClosingTerminalTab>,
+  tabKey: string,
+): boolean {
+  return ![...closing.values()].some(entry => entry.tab.key === tabKey);
 }
 
 export function focusTerminalTab(tabs: TerminalTabState[], key: string): string | null {

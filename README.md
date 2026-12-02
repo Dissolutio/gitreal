@@ -34,8 +34,11 @@ configured external terminal in the active repository. External terminal
 preference is `external_terminal`, then the legacy `launch_terminal` setting,
 then `cosmic-term`, `ghostty`, `x-terminal-emulator`, `gnome-terminal`,
 `konsole`, `kitty`, `alacritty`, and `xterm`. Ghostty is started with its
-repository working-directory option. Terminal output links open only HTTP(S)
-URLs without embedded credentials.
+repository working-directory option. External terminal, VSCode, and external
+Launch buttons show an opening spinner until Gitreal loses focus, the launched
+process exits within 15 seconds, or the spinner times out after 15 seconds.
+Nonzero exits within that window show an error. Terminal output links open only
+HTTP(S) URLs without embedded credentials.
 
 | Root metadata | Suggested command |
 | --- | --- |

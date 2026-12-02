@@ -120,7 +120,9 @@ export interface FileDiff {
 }
 export interface NativeError { code: string; message: string }
 export interface LaunchSuggestion { command: string; reason: string }
+export interface LaunchStart { launch_id: string; app_name: string }
 export interface TerminalOutput { data: number[]; exit_status: number | null; error: string | null }
+export interface ExternalLaunchExited { launch_id: string; success: boolean; code: number | null }
 
 export function nativeError(error: unknown): NativeError {
   if (typeof error === "object" && error !== null && "code" in error && "message" in error) {
@@ -149,6 +151,9 @@ export function onOpenPath(handler: (path: string) => void): Promise<UnlistenFn>
 }
 export function onWindowVisibility(handler: (visible: boolean) => void): Promise<UnlistenFn> {
   return desktop ? listen<boolean>("window-visibility", event => handler(event.payload)) : Promise.resolve(() => {});
+}
+export function onExternalLaunchExited(handler: (event: ExternalLaunchExited) => void): Promise<UnlistenFn> {
+  return desktop ? listen<ExternalLaunchExited>("external-launch-exited", event => handler(event.payload)) : Promise.resolve(() => {});
 }
 export function onJobStarted(handler: (event: JobStartedEvent) => void): Promise<UnlistenFn> {
   return desktop ? listen<JobStartedEvent>("job-started", event => handler(event.payload)) : Promise.resolve(() => {});
@@ -248,7 +253,7 @@ export const api = {
     call<string>("abort_operation", { repoId, kind }),
   skipOperation: (repoId: string, kind: OperationInfo["kind"]) =>
     call<string>("skip_operation", { repoId, kind }),
-  openInVSCode: (repoId: string) => call<void>("open_in_vscode", { repoId }),
+  openInVSCode: (repoId: string) => call<LaunchStart>("open_in_vscode", { repoId }),
   stashAndCheckout: (repoId: string, targetKind: string, target: string) =>
     call<string>("stash_and_checkout", { repoId, targetKind, target }),
   pushRemote: (repoId: string, branch: string) =>
@@ -260,7 +265,7 @@ export const api = {
     call<void>("set_launch_command", { repoId, command }),
   resetLaunchCommand: (repoId: string) =>
     call<void>("reset_launch_command", { repoId }),
-  launchRepo: (repoId: string) => call<string>("launch_repo", { repoId }),
+  launchRepo: (repoId: string) => call<LaunchStart>("launch_repo", { repoId }),
   terminalOpen: (repoId: string, onOutput: Channel<TerminalOutput>) =>
     call<string>("terminal_open", { repoId, onOutput }),
   terminalLaunch: (repoId: string, onOutput: Channel<TerminalOutput>) =>
@@ -273,7 +278,7 @@ export const api = {
     call<void>("terminal_resize", { terminalId, cols, rows }),
   terminalClose: (terminalId: string) => call<void>("terminal_close", { terminalId }),
   openUrl: (url: string) => call<void>("open_url", { url }),
-  openExternalTerminal: (repoId: string) => call<string>("open_external_terminal", { repoId }),
+  openExternalTerminal: (repoId: string) => call<LaunchStart>("open_external_terminal", { repoId }),
   externalTerminals: () => call<string[]>("get_external_terminals", {}),
   setLaunchMode: (repoId: string, mode: "builtin" | "external") =>
     call<void>("set_launch_mode", { repoId, mode }),

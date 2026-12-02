@@ -43,6 +43,14 @@ struct OpenPathEvent {
 
 struct TauriEventSink(AppHandle);
 
+fn launch_exit_handler(app: AppHandle) -> crate::launch::LaunchExitHandler {
+    Arc::new(move |event| {
+        if let Err(error) = app.emit("external-launch-exited", event) {
+            eprintln!("Gitreal could not report external launch exit: {error}");
+        }
+    })
+}
+
 impl EventSink for TauriEventSink {
     fn repo_changed(&self, event: RepoChanged) {
         let _ = self.0.emit("repo-changed", event);
@@ -487,9 +495,14 @@ async fn skip_operation(
 }
 
 #[tauri::command]
-async fn open_in_vscode(backend: State<'_, Arc<Backend>>, repo_id: String) -> Result<()> {
+async fn open_in_vscode(
+    app: AppHandle,
+    backend: State<'_, Arc<Backend>>,
+    repo_id: String,
+) -> Result<crate::launch::LaunchStart> {
     let backend = Arc::clone(&backend);
-    blocking(move || backend.open_in_vscode(&repo_id)).await
+    let on_exit = launch_exit_handler(app);
+    blocking(move || backend.open_in_vscode(&repo_id, on_exit)).await
 }
 
 #[tauri::command]
@@ -555,12 +568,14 @@ async fn reset_launch_command(
 
 #[tauri::command]
 async fn launch_repo(
+    app: AppHandle,
     backend: State<'_, Arc<Backend>>,
     config: State<'_, Arc<ConfigManager>>,
     repo_id: String,
-) -> Result<String> {
+) -> Result<crate::launch::LaunchStart> {
     let backend = Arc::clone(&backend);
     let config = Arc::clone(&config);
+    let on_exit = launch_exit_handler(app);
     blocking(move || {
         let path = backend.repo_path(&repo_id)?;
         let app_config = config.get_config()?;
@@ -575,9 +590,14 @@ async fn launch_repo(
                 )
             })?;
         if let Some(terminal) = app_config.external_terminal.as_deref() {
-            crate::launch::launch_external_repo(&path, command, Some(terminal))
+            crate::launch::launch_external_repo(&path, command, Some(terminal), on_exit)
         } else {
-            crate::launch::launch_terminal(&path, command, app_config.launch_terminal.as_deref())
+            crate::launch::launch_external_repo_fallback(
+                &path,
+                command,
+                app_config.launch_terminal.as_deref(),
+                on_exit,
+            )
         }
     })
     .await
@@ -692,21 +712,24 @@ async fn terminal_close(
 
 #[tauri::command]
 async fn open_external_terminal(
+    app: AppHandle,
     backend: State<'_, Arc<Backend>>,
     config: State<'_, Arc<ConfigManager>>,
     repo_id: String,
-) -> Result<String> {
+) -> Result<crate::launch::LaunchStart> {
     let backend = Arc::clone(&backend);
     let config = Arc::clone(&config);
+    let on_exit = launch_exit_handler(app);
     blocking(move || {
         let cwd = backend.repo_path(&repo_id)?;
         let app_config = config.get_config()?;
         if let Some(terminal) = app_config.external_terminal.as_deref() {
-            crate::launch::open_external_terminal(&cwd, Some(terminal))
+            crate::launch::open_external_terminal(&cwd, Some(terminal), on_exit)
         } else {
             crate::launch::open_external_terminal_fallback(
                 &cwd,
                 app_config.launch_terminal.as_deref(),
+                on_exit,
             )
         }
     })

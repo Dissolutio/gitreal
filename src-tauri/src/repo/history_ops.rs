@@ -171,8 +171,11 @@ pub fn stash_drop(path: PathBuf, index: usize, expected_oid: &str) -> Result<Job
     Ok(spec)
 }
 
-pub fn open_in_vscode(path: &Path) -> Result<()> {
-    open_in_vscode_with_search_path(path, None)
+pub fn open_in_vscode(
+    path: &Path,
+    on_exit: crate::launch::LaunchExitHandler,
+) -> Result<crate::launch::LaunchStart> {
+    open_in_vscode_with_search_path(path, None, on_exit)
 }
 
 pub fn open_release_page() -> Result<()> {
@@ -197,12 +200,13 @@ pub fn open_release_page() -> Result<()> {
 fn open_in_vscode_with_search_path(
     path: &Path,
     search_path: Option<&std::ffi::OsStr>,
-) -> Result<()> {
+    on_exit: crate::launch::LaunchExitHandler,
+) -> Result<crate::launch::LaunchStart> {
     let mut command = std::process::Command::new("code");
     if let Some(search_path) = search_path {
         command.env("PATH", search_path);
     }
-    let mut child = command
+    let child = command
         .arg(path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -214,10 +218,11 @@ fn open_in_vscode_with_search_path(
                 format!("Could not open VSCode: {error}. Ensure `code` is on PATH."),
             )
         })?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    Ok(crate::launch::reap_external_child(
+        child,
+        "VSCode".into(),
+        on_exit,
+    ))
 }
 
 pub fn detect_operation(path: &Path) -> Result<Option<&'static str>> {
@@ -374,7 +379,12 @@ mod tests {
             "test started with zombie code launchers"
         );
         for _ in 0..5 {
-            open_in_vscode_with_search_path(&marker, Some(bin.as_os_str())).unwrap();
+            open_in_vscode_with_search_path(
+                &marker,
+                Some(bin.as_os_str()),
+                std::sync::Arc::new(|_| {}),
+            )
+            .unwrap();
         }
 
         let launch_deadline = std::time::Instant::now() + Duration::from_secs(2);

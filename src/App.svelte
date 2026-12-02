@@ -7,7 +7,7 @@
   import FileDiffView from "./FileDiffView.svelte";
   import Snackbar from "./Snackbar.svelte";
   import ContextMenu from "./ContextMenu.svelte";
-  import { api, desktop, nativeError, onJobFinished, onJobStarted, onOpenPath, onRepoChanged, onRepoError, onUpdateError, onUpdateFound, onUpdateProgress, onUpdateWaitingForPassword, onWindowVisibility, onWorktreeChanged, type AppConfig, type CommitDetail, type FileChange, type FileDiff, type FileDiffSource, type GraphRow, type KnownRepo, type NativeError, type OperationInfo, type RefInfo, type Repository, type StashInfo, type WorktreeStatus } from "./lib/api";
+  import { api, desktop, nativeError, onExternalLaunchExited, onJobFinished, onJobStarted, onOpenPath, onRepoChanged, onRepoError, onUpdateError, onUpdateFound, onUpdateProgress, onUpdateWaitingForPassword, onWindowVisibility, onWorktreeChanged, type AppConfig, type CommitDetail, type FileChange, type FileDiff, type FileDiffSource, type GraphRow, type KnownRepo, type NativeError, type OperationInfo, type RefInfo, type Repository, type StashInfo, type WorktreeStatus } from "./lib/api";
   import { editLaunch, launchClick, resetLaunch, type LaunchPopover } from "./lib/launch";
   import { closeTab, createTab, cycleTabs, MAX_TABS, openTab, restoreTabs, type RepoTab } from "./lib/tabs";
   import { PageCache, PAGE_SIZE, ROW_HEIGHT, pageOffsets, visibleRange } from "./lib/virtual";
@@ -22,6 +22,7 @@
   import { beginBackgroundFetch, finishFetch } from "./lib/autoFetchStatus";
   import { canCommit, groupWorktreeFiles, hasWorktreeChanges, selectFile, summaryTone, worktreeFileCount } from "./lib/worktree";
   import { terminalButtonEmoji, terminalEmojis, terminalSettingChoice, terminalToggleShortcut } from "./lib/terminal";
+  import { createLaunchSpinner, type LaunchButton, type LaunchCompletion } from "./lib/launchSpinner";
 
   type MenuTarget = { kind: "ref"; ref: RefInfo } | { kind: "commit"; oid: string } | { kind: "stash"; stash: StashInfo } | { kind: "worktree"; file: FileChange; staged: boolean };
   type PromptState = { kind: "create" | "rename"; x: number; y: number; ref?: RefInfo; oid: string; name: string; checkout: boolean; message: string };
@@ -50,6 +51,11 @@
   let launchMenuOpen = $state(false);
   let launchPopover = $state<(LaunchPopover & { repoId: string; launchMode: "builtin" | "external" }) | null>(null);
   let launchBusy = $state(false);
+  let launchStartingButtons = $state<Set<LaunchButton>>(new Set());
+  let launchSpinningButtons = $state<ReadonlySet<LaunchButton>>(new Set());
+  let launchSpinnerAppNames = $state<Partial<Record<LaunchButton, string>>>({});
+  const launchSpinner = createLaunchSpinner();
+  let launchFocusGeneration = 0;
   let launchModes = $state<Record<string, "builtin" | "external">>({});
   let externalTerminal = $state<string | null>(null);
   let externalTerminalEmoji = $state<string | null>(null);
@@ -793,6 +799,7 @@
     const wasVisible = windowVisible;
     windowVisible = visible;
     if (wasVisible && !visible) {
+      stopLaunchSpinners();
       ++epoch;
       ++selectionEpoch;
       pending.clear();
@@ -904,6 +911,79 @@
     }, repo.name);
   }
 
+  function stopLaunchSpinners() {
+    launchFocusGeneration++;
+    launchSpinner.blur();
+    launchStartingButtons = new Set();
+  }
+
+  function showLaunchExitFailure(completion: LaunchCompletion) {
+    if (!completion.errorMessage) return;
+    snackbarStore.failed({
+      job_id: `external-launch-${completion.launchId}`,
+      repo_id: completion.repoId ?? repository?.repo_id ?? "external-launch",
+      kind: "external-launch",
+      label: completion.appName,
+      ok: false,
+      message: completion.errorMessage,
+      stderr_tail: "",
+      background: false,
+    }, completion.repoName ?? repository?.name ?? "Gitreal");
+  }
+
+  function displayLaunchAppName(appName: string, fallback: string) {
+    if (!appName.trim()) return fallback;
+    if (appName.toLowerCase() === "code") return "VSCode";
+    return appName[0].toUpperCase() + appName.slice(1);
+  }
+
+  async function startExternalLaunch(
+    button: LaunchButton,
+    repo: Repository,
+    fallbackAppName: string,
+    failureKind: string,
+    failureLabel: string,
+    invoke: () => ReturnType<typeof api.launchRepo>,
+    onStarted?: (appName: string) => void,
+  ) {
+    if (launchStartingButtons.has(button) || launchSpinner.isPending(button)) return;
+    if (!launchSpinner.begin(button)) return;
+    const focusGeneration = launchFocusGeneration;
+    launchStartingButtons = new Set([...launchStartingButtons, button]);
+    try {
+      const started = await invoke();
+      const appName = displayLaunchAppName(started.app_name, fallbackAppName);
+      if (focusGeneration !== launchFocusGeneration) {
+        onStarted?.(appName);
+        return;
+      }
+      launchSpinnerAppNames = { ...launchSpinnerAppNames, [button]: appName };
+      const completion = launchSpinner.start(button, started.launch_id, appName, {
+        id: repo.repo_id,
+        name: repo.name,
+      });
+      if (!launchSpinner.isPending(button)) {
+        const appNames = { ...launchSpinnerAppNames };
+        delete appNames[button];
+        launchSpinnerAppNames = appNames;
+      }
+      if (completion?.errorMessage) showLaunchExitFailure(completion);
+      else if (completion) onStarted?.(appName);
+    } catch (failure) {
+      launchSpinner.cancel(button);
+      showOperationError(repo, failureKind, failureLabel, failure);
+    } finally {
+      const starting = new Set(launchStartingButtons);
+      starting.delete(button);
+      launchStartingButtons = starting;
+    }
+  }
+
+  function reportExternalLaunchExit(event: { launch_id: string; success: boolean; code: number | null }) {
+    const completion = launchSpinner.exit(event);
+    if (completion?.errorMessage) showLaunchExitFailure(completion);
+  }
+
   async function launchSavedCommand(repo: Repository, command: string) {
     launchBusy = true;
     launchPopover = null;
@@ -911,8 +991,15 @@
       if ((launchModes[repo.path] ?? "builtin") === "builtin") {
         await openBuiltInLaunch(repo);
       } else {
-        const terminal = await api.launchRepo(repo.repo_id);
-        showLaunchSuccess(repo, command, terminal);
+        await startExternalLaunch(
+          "launch",
+          repo,
+          "external terminal",
+          "launch",
+          command,
+          () => api.launchRepo(repo.repo_id),
+          appName => showLaunchSuccess(repo, command, appName),
+        );
       }
     } catch (failure) {
       showOperationError(repo, "launch", command, failure);
@@ -976,8 +1063,15 @@
       if (popover.launchMode === "builtin") {
         await openBuiltInLaunch(repo);
       } else {
-        const terminal = await api.launchRepo(repo.repo_id);
-        showLaunchSuccess(repo, command, terminal);
+        await startExternalLaunch(
+          "launch",
+          repo,
+          "external terminal",
+          "launch",
+          command,
+          () => api.launchRepo(repo.repo_id),
+          appName => showLaunchSuccess(repo, command, appName),
+        );
       }
     } catch (failure) {
       showOperationError(repo, "launch", command, failure);
@@ -1044,12 +1138,16 @@
   }
 
   async function openExternalTerminalHere() {
-    if (!repository) return;
-    try {
-      await api.openExternalTerminal(repository.repo_id);
-    } catch (failure) {
-      showOperationError(repository, "external-terminal", "Open in terminal", failure);
-    }
+    const repo = repository;
+    if (!repo) return;
+    await startExternalLaunch(
+      "external-terminal",
+      repo,
+      "terminal",
+      "external-terminal",
+      "Open in terminal",
+      () => api.openExternalTerminal(repo.repo_id),
+    );
   }
 
   async function confirmForcePush() {
@@ -1350,11 +1448,22 @@
         }
       }
     } else if (action.kind === "open_in_vscode") {
-      try {
-        await api.openInVSCode(entry.repo_id);
-      } catch (failure) {
-        const repo = tabs.find(tab => tab.repository?.repo_id === entry.repo_id)?.repository;
-        if (repo) showOperationError(repo, "open-in-vscode", action.label, failure);
+      const repo = tabs.find(tab => tab.repository?.repo_id === entry.repo_id)?.repository;
+      if (repo) {
+        await startExternalLaunch(
+          "vscode",
+          repo,
+          "VSCode",
+          "open-in-vscode",
+          action.label,
+          () => api.openInVSCode(repo.repo_id),
+        );
+      } else {
+        try {
+          await api.openInVSCode(entry.repo_id);
+        } catch (failure) {
+          error = nativeError(failure);
+        }
       }
     } else if (action.kind === "force_delete") {
       const branch = String(action.payload?.branch ?? "");
@@ -1407,11 +1516,14 @@
   async function openRepositoryInVSCode() {
     if (!repository) return;
     const repo = repository;
-    try {
-      await api.openInVSCode(repo.repo_id);
-    } catch (failure) {
-      showOperationError(repo, "open-in-vscode", "Open in VSCode", failure);
-    }
+    await startExternalLaunch(
+      "vscode",
+      repo,
+      "VSCode",
+      "open-in-vscode",
+      "Open in VSCode",
+      () => api.openInVSCode(repo.repo_id),
+    );
   }
 
   async function handleUpdateAction(update: UpdateSnackbarEntry) {
@@ -1436,6 +1548,7 @@
     let unlistenError: (() => void) | undefined;
     let unlistenOpenPath: (() => void) | undefined;
     let unlistenVisibility: (() => void) | undefined;
+    let unlistenLaunchExited: (() => void) | undefined;
     let unlistenWorktree: (() => void) | undefined;
     windowVisible = document.visibilityState === "visible";
     const onDocumentVisibility = () => updateWindowVisibility(document.visibilityState === "visible");
@@ -1443,8 +1556,18 @@
       scheduleAutoFetch("window_focused");
       scheduleWorktreeRefresh();
     };
+    const onWindowBlur = stopLaunchSpinners;
     document.addEventListener("visibilitychange", onDocumentVisibility);
     window.addEventListener("focus", onWindowFocus);
+    window.addEventListener("blur", onWindowBlur);
+    const unsubscribeLaunchSpinner = launchSpinner.subscribe(buttons => {
+      const appNames = { ...launchSpinnerAppNames };
+      for (const button of ["external-terminal", "vscode", "launch"] as const) {
+        if (launchSpinningButtons.has(button) && !buttons.has(button)) delete appNames[button];
+      }
+      launchSpinnerAppNames = appNames;
+      launchSpinningButtons = buttons;
+    });
     let unlistenJobStarted: (() => void) | undefined;
     let unlistenJobFinished: (() => void) | undefined;
     let unlistenUpdateFound: (() => void) | undefined;
@@ -1470,6 +1593,10 @@
     void onJobFinished(finishJob).then(unlisten => {
       if (disposed) unlisten();
       else unlistenJobFinished = unlisten;
+    }).catch(failure => { error = nativeError(failure); });
+    void onExternalLaunchExited(reportExternalLaunchExit).then(unlisten => {
+      if (disposed) unlisten();
+      else unlistenLaunchExited = unlisten;
     }).catch(failure => { error = nativeError(failure); });
     void onUpdateFound(update => { updateStore.found(update); }).then(unlisten => {
       if (disposed) unlisten();
@@ -1518,9 +1645,12 @@
       unlistenError?.();
       unlistenOpenPath?.();
       unlistenVisibility?.();
+      unlistenLaunchExited?.();
       unlistenWorktree?.();
       document.removeEventListener("visibilitychange", onDocumentVisibility);
       window.removeEventListener("focus", onWindowFocus);
+      window.removeEventListener("blur", onWindowBlur);
+      unsubscribeLaunchSpinner();
       clearTimeout(worktreeRefreshTimer);
       autoFetchDebouncer.cancel();
       unlistenJobStarted?.();
@@ -1643,8 +1773,16 @@
           <button disabled={!repository || activeRepoMutationsDisabled} onclick={() => { void runStashPop(); }}>Pop</button>
           <div class="launch-control">
             <div class="launch-button-group">
-              <button class="launch-button" title={repository ? launchCommands[repository.path] ?? "Set up launch command" : "Set up launch command"}
-                disabled={!repository || launchBusy} onclick={() => { void requestLaunch(); }}>🚀 Launch</button>
+              <button class="launch-button"
+                disabled={!repository || launchBusy || launchStartingButtons.has("launch") || launchSpinningButtons.has("launch")}
+                title={launchStartingButtons.has("launch") || launchSpinningButtons.has("launch")
+                  ? `Opening ${launchSpinnerAppNames.launch ?? "external terminal"}…`
+                  : repository ? launchCommands[repository.path] ?? "Set up launch command" : "Set up launch command"}
+                onclick={() => { void requestLaunch(); }}>
+                {#if launchStartingButtons.has("launch") || launchSpinningButtons.has("launch")}
+                  <span class="launch-spinner" aria-hidden="true"></span>
+                {:else}🚀{/if} Launch
+              </button>
               <button class="push-menu-toggle" aria-label="Launch options" aria-expanded={launchMenuOpen}
                 disabled={!repository || launchBusy} onclick={() => { launchMenuOpen = !launchMenuOpen; }}>⌄</button>
             </div>
@@ -1681,15 +1819,19 @@
           <div class="external-terminal-control">
             <div class="launch-button-group">
               <button
-                title="Open in terminal"
+                title={launchStartingButtons.has("external-terminal") || launchSpinningButtons.has("external-terminal")
+                  ? `Opening ${launchSpinnerAppNames["external-terminal"] ?? "terminal"}…`
+                  : "Open in terminal"}
                 aria-label="Open in external terminal"
-                disabled={!repository}
+                disabled={!repository || launchStartingButtons.has("external-terminal") || launchSpinningButtons.has("external-terminal")}
                 oncontextmenu={(event) => {
                   event.preventDefault();
                   if (!externalTerminalSettingsOpen) void openExternalTerminalSettings();
                 }}
                 onclick={() => { void openExternalTerminalHere(); }}
-              >{terminalButtonEmoji(externalTerminal, externalTerminalEmoji)}</button>
+              >{#if launchStartingButtons.has("external-terminal") || launchSpinningButtons.has("external-terminal")}
+                <span class="launch-spinner" aria-hidden="true"></span>
+              {:else}{terminalButtonEmoji(externalTerminal, externalTerminalEmoji)}{/if}</button>
               <button class="push-menu-toggle" aria-label="External terminal settings" aria-expanded={externalTerminalSettingsOpen}
                 disabled={!repository} onclick={() => { void openExternalTerminalSettings(); }}>⌄</button>
             </div>
@@ -1725,11 +1867,15 @@
           </div>
           <button
             class="vscode-toolbar-button"
-            title={repository ? "Open in VSCode" : "Open a repository to use VSCode"}
+            title={launchStartingButtons.has("vscode") || launchSpinningButtons.has("vscode")
+              ? `Opening ${launchSpinnerAppNames.vscode ?? "VSCode"}…`
+              : repository ? "Open in VSCode" : "Open a repository to use VSCode"}
             aria-label="Open in VSCode"
-            disabled={!repository}
+            disabled={!repository || launchStartingButtons.has("vscode") || launchSpinningButtons.has("vscode")}
             onclick={() => { void openRepositoryInVSCode(); }}
-          >🧩</button>
+          >{#if launchStartingButtons.has("vscode") || launchSpinningButtons.has("vscode")}
+            <span class="launch-spinner" aria-hidden="true"></span>
+          {:else}🧩{/if}</button>
           <button
             disabled={!repository || activeRepoMutationsDisabled}
             title={repository ? fetchWarnings[repository.repo_id] ?? "Fetch remotes" : "Fetch remotes"}

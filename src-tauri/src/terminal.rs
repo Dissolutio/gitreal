@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use tauri::ipc::Channel;
@@ -80,6 +80,12 @@ struct TerminalSession {
 #[derive(Default)]
 pub struct TerminalManager {
     sessions: Mutex<HashMap<String, Arc<TerminalSession>>>,
+    closing: Mutex<HashMap<String, ClosingTerminal>>,
+}
+
+struct ClosingTerminal {
+    repo_id: String,
+    reaper: JoinHandle<Result<()>>,
 }
 
 impl TerminalManager {
@@ -321,24 +327,74 @@ impl TerminalManager {
     }
 
     pub fn close(&self, terminal_id: &str) -> Result<()> {
-        let session = self
-            .lock_sessions()?
-            .remove(terminal_id)
-            .ok_or_else(unknown_terminal)?;
-        terminate_session(&session)
+        let mut sessions = self.lock_sessions()?;
+        let mut closing = self.lock_closing()?;
+        reap_finished_closings(&mut closing);
+        let Some(session) = sessions.remove(terminal_id) else {
+            return Ok(());
+        };
+        if let Err(error) = signal_session(&session, libc::SIGTERM) {
+            sessions.insert(terminal_id.to_owned(), session);
+            return Err(BackendError::new("terminal_error", error));
+        }
+
+        let thread_session = Arc::clone(&session);
+        let reaper = thread::Builder::new()
+            .name(format!("terminal-close-{terminal_id}"))
+            .spawn(move || {
+                let result = terminate_session_after_signal(&thread_session, None);
+                if let Err(error) = &result {
+                    eprintln!("Gitreal could not reap terminal session: {}", error.message);
+                }
+                result
+            });
+        match reaper {
+            Ok(reaper) => {
+                closing.insert(
+                    terminal_id.to_owned(),
+                    ClosingTerminal {
+                        repo_id: session.repo_id.clone(),
+                        reaper,
+                    },
+                );
+                Ok(())
+            }
+            Err(error) => {
+                eprintln!("Gitreal could not start terminal reaper: {error}");
+                match terminate_session_after_signal(&session, None) {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        sessions.insert(terminal_id.to_owned(), session);
+                        Err(error)
+                    }
+                }
+            }
+        }
     }
 
     pub fn close_repo(&self, repo_id: &str) -> Result<()> {
-        let sessions = {
+        let (sessions, reapers) = {
             let mut active = self.lock_sessions()?;
+            let mut closing = self.lock_closing()?;
             let ids: Vec<_> = active
                 .iter()
                 .filter(|(_, session)| session.repo_id == repo_id)
                 .map(|(id, _)| id.clone())
                 .collect();
-            ids.into_iter()
+            let sessions = ids
+                .into_iter()
                 .filter_map(|id| active.remove(&id))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            let ids: Vec<_> = closing
+                .iter()
+                .filter(|(_, terminal)| terminal.repo_id == repo_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let reapers = ids
+                .into_iter()
+                .filter_map(|id| closing.remove(&id).map(|terminal| terminal.reaper))
+                .collect::<Vec<_>>();
+            (sessions, reapers)
         };
         let mut first_error = None;
         for session in sessions {
@@ -348,20 +404,40 @@ impl TerminalManager {
                 first_error = Some(error);
             }
         }
+        for reaper in reapers {
+            if let Err(error) = join_terminal_reaper(reaper)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
         first_error.map_or(Ok(()), Err)
     }
 
     pub fn close_all(&self) -> Result<()> {
-        let sessions = {
+        let (sessions, reapers) = {
             let mut active = self.lock_sessions()?;
-            active
+            let mut closing = self.lock_closing()?;
+            let sessions = active
                 .drain()
                 .map(|(_, session)| session)
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            let reapers = closing
+                .drain()
+                .map(|(_, terminal)| terminal.reaper)
+                .collect::<Vec<_>>();
+            (sessions, reapers)
         };
         let mut first_error = None;
         for session in sessions {
             if let Err(error) = terminate_session(&session)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        for reaper in reapers {
+            if let Err(error) = join_terminal_reaper(reaper)
                 && first_error.is_none()
             {
                 first_error = Some(error);
@@ -381,6 +457,12 @@ impl TerminalManager {
         &self,
     ) -> Result<std::sync::MutexGuard<'_, HashMap<String, Arc<TerminalSession>>>> {
         self.sessions
+            .lock()
+            .map_err(|_| BackendError::new("terminal_error", "Terminal state unavailable"))
+    }
+
+    fn lock_closing(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, ClosingTerminal>>> {
+        self.closing
             .lock()
             .map_err(|_| BackendError::new("terminal_error", "Terminal state unavailable"))
     }
@@ -499,7 +581,14 @@ fn send_output(
 }
 
 fn terminate_session(session: &TerminalSession) -> Result<()> {
-    let mut first_error = signal_session(session, libc::SIGTERM).err();
+    let first_error = signal_session(session, libc::SIGTERM).err();
+    terminate_session_after_signal(session, first_error)
+}
+
+fn terminate_session_after_signal(
+    session: &TerminalSession,
+    mut first_error: Option<std::io::Error>,
+) -> Result<()> {
     let mut child = session
         .child
         .lock()
@@ -564,6 +653,27 @@ fn terminate_session(session: &TerminalSession) -> Result<()> {
     first_error.map_or(Ok(()), |error| {
         Err(BackendError::new("terminal_error", error))
     })
+}
+
+fn reap_finished_closings(closing: &mut HashMap<String, ClosingTerminal>) {
+    let finished = closing
+        .iter()
+        .filter(|(_, terminal)| terminal.reaper.is_finished())
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>();
+    for id in finished {
+        if let Some(terminal) = closing.remove(&id)
+            && let Err(error) = terminal.reaper.join()
+        {
+            eprintln!("Gitreal terminal reaper thread failed: {error:?}");
+        }
+    }
+}
+
+fn join_terminal_reaper(reaper: JoinHandle<Result<()>>) -> Result<()> {
+    reaper
+        .join()
+        .map_err(|_| BackendError::new("terminal_error", "Terminal reaper thread failed"))?
 }
 
 fn terminate_after_interrupt(session: &TerminalSession) -> Result<()> {
@@ -853,7 +963,7 @@ mod tests {
 
         let pid = process_group as u32;
         let process = PathBuf::from(format!("/proc/{pid}"));
-        let reap_deadline = Instant::now() + Duration::from_secs(3);
+        let reap_deadline = Instant::now() + CLOSE_TIMEOUT + Duration::from_secs(3);
         while !session_process_ids(process_group).is_empty() && Instant::now() < reap_deadline {
             thread::sleep(Duration::from_millis(10));
         }
@@ -865,6 +975,132 @@ mod tests {
             !process.exists(),
             "shell process remains after terminal close"
         );
+    }
+
+    #[test]
+    fn closing_an_unknown_terminal_is_idempotent() {
+        assert!(TerminalManager::default().close("terminal-missing").is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closing_twice_returns_success_without_waiting_for_the_process() {
+        let directory = tempdir().unwrap();
+        let manager = TerminalManager::default();
+        let id = manager
+            .open_with_callback(
+                "repo-close-twice".into(),
+                directory.path().to_path_buf(),
+                None,
+                TerminalOpenOptions::deterministic_shell(),
+                Arc::new(|_| {}),
+            )
+            .unwrap();
+
+        let started = Instant::now();
+        manager.close(&id).unwrap();
+        manager.close(&id).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "terminal close waited for process shutdown"
+        );
+        manager.close_all().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn close_returns_before_escalation_and_background_reaper_removes_the_session() {
+        let directory = tempdir().unwrap();
+        let manager = TerminalManager::default();
+        let id = manager
+            .open_with_callback(
+                "repo-close-escalation".into(),
+                directory.path().to_path_buf(),
+                None,
+                TerminalOpenOptions::deterministic_shell(),
+                Arc::new(|_| {}),
+            )
+            .unwrap();
+        let process_group = manager.session(&id).unwrap().process_group.unwrap();
+        manager
+            .write(&id, b"trap '' HUP TERM\nwhile :; do sleep 10; done\n")
+            .unwrap();
+        let child_deadline = Instant::now() + Duration::from_secs(5);
+        while session_process_ids(process_group).len() < 2 && Instant::now() < child_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            session_process_ids(process_group).len() >= 2,
+            "expected the shell and its running child in the PTY session"
+        );
+
+        let started = Instant::now();
+        manager.close(&id).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "terminal close waited for the escalation deadline"
+        );
+
+        let reap_deadline = Instant::now() + CLOSE_TIMEOUT + Duration::from_secs(3);
+        while !session_process_ids(process_group).is_empty() && Instant::now() < reap_deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            session_process_ids(process_group).is_empty(),
+            "terminal processes or zombies remain after background reaping"
+        );
+        manager.close_all().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn repository_and_app_close_wait_for_in_flight_reapers() {
+        let directory = tempdir().unwrap();
+        let manager = TerminalManager::default();
+        for close_repo in [true, false] {
+            let repo_id = if close_repo {
+                "repo-close-repo"
+            } else {
+                "repo-close-all"
+            };
+            let id = manager
+                .open_with_callback(
+                    repo_id.into(),
+                    directory.path().to_path_buf(),
+                    None,
+                    TerminalOpenOptions::deterministic_shell(),
+                    Arc::new(|_| {}),
+                )
+                .unwrap();
+            let process_group = manager.session(&id).unwrap().process_group.unwrap();
+            manager
+                .write(&id, b"trap '' TERM\nwhile :; do sleep 10; done\n")
+                .unwrap();
+            let child_deadline = Instant::now() + Duration::from_secs(5);
+            while session_process_ids(process_group).len() < 2 && Instant::now() < child_deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                session_process_ids(process_group).len() >= 2,
+                "expected the shell and its running child in the PTY session"
+            );
+            manager.close(&id).unwrap();
+
+            let started = Instant::now();
+            if close_repo {
+                manager.close_repo(repo_id).unwrap();
+            } else {
+                manager.close_all().unwrap();
+            }
+            assert!(
+                started.elapsed() >= Duration::from_secs(2),
+                "shutdown did not wait for the in-flight terminal reaper"
+            );
+            assert!(
+                session_process_ids(process_group).is_empty(),
+                "terminal processes or zombies remain after shutdown"
+            );
+        }
     }
 
     #[test]

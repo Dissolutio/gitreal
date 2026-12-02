@@ -18,6 +18,8 @@ export interface AppConfig {
   launch_terminal?: string | null;
   external_terminal?: string | null;
   external_terminal_emoji?: string | null;
+  sidebar_width?: number | null;
+  details_width?: number | null;
   repos: KnownRepo[];
   tabs: PersistedTab[];
 }
@@ -259,6 +261,8 @@ export const api = {
   pushRemote: (repoId: string, branch: string) =>
     call<string>("get_push_remote", { repoId, branch }),
   config: () => call<AppConfig>("get_config", {}),
+  setColumnWidths: (sidebarWidth: number, detailsWidth: number) =>
+    call<void>("set_column_widths", { sidebarWidth, detailsWidth }),
   launchSuggestion: (repoId: string) =>
     call<LaunchSuggestion | null>("get_launch_suggestion", { repoId }),
   setLaunchCommand: (repoId: string, command: string) =>

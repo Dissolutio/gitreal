@@ -523,6 +523,16 @@ async fn get_config(config: State<'_, Arc<ConfigManager>>) -> Result<AppConfig> 
 }
 
 #[tauri::command]
+async fn set_column_widths(
+    config: State<'_, Arc<ConfigManager>>,
+    sidebar_width: u32,
+    details_width: u32,
+) -> Result<()> {
+    let config = Arc::clone(&config);
+    blocking(move || config.set_column_widths(sidebar_width, details_width)).await
+}
+
+#[tauri::command]
 async fn get_launch_suggestion(
     backend: State<'_, Arc<Backend>>,
     repo_id: String,
@@ -1433,6 +1443,7 @@ pub fn run() {
             open_in_vscode,
             stash_and_checkout,
             get_config,
+            set_column_widths,
             get_launch_suggestion,
             set_launch_command,
             reset_launch_command,

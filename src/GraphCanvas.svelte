@@ -27,22 +27,39 @@
   } = $props();
   let canvas: HTMLCanvasElement;
   let dpr = $state(1);
+  let containerWidth = $state(0);
   const colors = ["#54d4b0", "#ac96fa", "#65b9f4", "#e7b665", "#f080a0", "#65d2de"];
 
   onMount(() => {
     let query: MediaQueryList;
+    let resizeFrame = 0;
+    let pendingWidth = 0;
     const update = () => {
       dpr = window.devicePixelRatio || 1;
       query?.removeEventListener("change", update);
       query = window.matchMedia(`(resolution: ${dpr}dppx)`);
       query.addEventListener("change", update, { once: true });
     };
+    const observer = new ResizeObserver(entries => {
+      pendingWidth = entries[0]?.contentRect.width ?? 0;
+      if (resizeFrame) return;
+      resizeFrame = requestAnimationFrame(() => {
+        resizeFrame = 0;
+        containerWidth = pendingWidth;
+      });
+    });
+    if (canvas.parentElement) observer.observe(canvas.parentElement);
     update();
-    return () => query?.removeEventListener("change", update);
+    return () => {
+      query?.removeEventListener("change", update);
+      observer.disconnect();
+      if (resizeFrame) cancelAnimationFrame(resizeFrame);
+    };
   });
 
   $effect(() => {
-    if (!canvas || !visible) return;
+    const availableWidth = containerWidth;
+    if (!canvas || !visible || availableWidth <= 0) return;
     canvas.width = Math.round(width * dpr);
     canvas.height = Math.round(height * dpr);
     const context = canvas.getContext("2d");

@@ -23,9 +23,27 @@
   import { canCommit, groupWorktreeFiles, hasWorktreeChanges, selectFile, summaryTone, worktreeFileCount } from "./lib/worktree";
   import { terminalButtonEmoji, terminalEmojis, terminalSettingChoice, terminalToggleShortcut } from "./lib/terminal";
   import { createLaunchSpinner, type LaunchButton, type LaunchCompletion } from "./lib/launchSpinner";
+  import {
+    clampColumnWidths,
+    clampDetailsWidth,
+    clampSidebarWidth,
+    keyboardColumnStep,
+    resetColumnWidth,
+    responsiveColumnDefaults,
+    toggleWidenedDetails,
+    type ColumnName,
+    type ColumnWidths,
+  } from "./lib/columns";
 
   type MenuTarget = { kind: "ref"; ref: RefInfo } | { kind: "commit"; oid: string } | { kind: "stash"; stash: StashInfo } | { kind: "worktree"; file: FileChange; staged: boolean };
   type PromptState = { kind: "create" | "rename"; x: number; y: number; ref?: RefInfo; oid: string; name: string; checkout: boolean; message: string };
+  type ColumnDrag = {
+    column: ColumnName;
+    pointerId: number;
+    startX: number;
+    startWidths: ColumnWidths;
+    pendingX: number;
+  };
   const WIP_SELECTION = "__worktree__";
 
   let tabs = $state<RepoTab[]>([]);
@@ -97,6 +115,16 @@
   let viewportHeight = $state(600);
   let windowVisible = $state(true);
   let viewport: HTMLDivElement;
+  let workspaceElement: HTMLDivElement;
+  let windowWidth = $state(window.innerWidth);
+  let columnWidths = $state(responsiveColumnDefaults(window.innerWidth));
+  let columnsInitialized = $state(!desktop);
+  let columnWidthsPersisted = $state(false);
+  let detailsWidened = $state(false);
+  let previousDetailsWidth = $state<number | null>(null);
+  let columnDrag: ColumnDrag | null = null;
+  let columnDragFrame = 0;
+  let columnSaveTimer: ReturnType<typeof setTimeout>;
   let revision = $state(0);
   let generation = 0;
   let eventGeneration = 0;
@@ -181,6 +209,10 @@
     Array.from(stashIndex.values()).reduce((maximum, group) => Math.max(maximum, group.length), 0),
   );
   const graphWidth = $derived(graphLaneWidth + (maxStashStack ? 18 + maxStashStack * 14 : 0));
+  $effect(() => {
+    if (!columnsInitialized || columnWidthsPersisted) return;
+    applyColumnWidths(responsiveColumnDefaults(windowWidth, fileDiffSource !== null));
+  });
   const stashPlacements = $derived(placeVisibleStashes(
     stashIndex,
     visibleRows,
@@ -272,6 +304,173 @@
       void api.setOpenTabs(tabs.map(tab => tab.path), activePath)
         .catch(failure => { error = nativeError(failure); });
     }, 500);
+  }
+
+  function applyColumnWidths(widths: ColumnWidths) {
+    const rounded = {
+      sidebar: Math.round(widths.sidebar),
+      details: Math.round(widths.details),
+    };
+    columnWidths = rounded;
+    workspaceElement?.style.setProperty("--sidebar-width", `${rounded.sidebar}px`);
+    workspaceElement?.style.setProperty("--details-width", `${rounded.details}px`);
+  }
+
+  function scheduleColumnWidthsSave() {
+    if (!desktop || !columnsInitialized) return;
+    clearTimeout(columnSaveTimer);
+    columnSaveTimer = setTimeout(() => {
+      void api.setColumnWidths(columnWidths.sidebar, columnWidths.details)
+        .catch(failure => { error = nativeError(failure); });
+    }, 300);
+  }
+
+  function sidebarWidthMaximum() {
+    return clampSidebarWidth(480, windowWidth, columnWidths.details);
+  }
+
+  function detailsWidthMaximum() {
+    return Math.max(250, windowWidth - columnWidths.sidebar - 340);
+  }
+
+  function onColumnWindowResize() {
+    const nextWindowWidth = window.innerWidth;
+    windowWidth = nextWindowWidth;
+    const nextWidths = columnWidthsPersisted
+      ? clampColumnWidths(columnWidths, nextWindowWidth)
+      : responsiveColumnDefaults(nextWindowWidth, fileDiffSource !== null);
+    const changed = nextWidths.sidebar !== columnWidths.sidebar
+      || nextWidths.details !== columnWidths.details;
+    if (changed) {
+      applyColumnWidths(nextWidths);
+      if (columnWidthsPersisted) scheduleColumnWidthsSave();
+    }
+  }
+
+  function updateColumnDrag(drag: ColumnDrag, clientX: number) {
+    const delta = clientX - drag.startX;
+    const widths = drag.column === "sidebar"
+      ? {
+          ...drag.startWidths,
+          sidebar: clampSidebarWidth(
+            drag.startWidths.sidebar + delta,
+            windowWidth,
+            drag.startWidths.details,
+          ),
+        }
+      : {
+          ...drag.startWidths,
+          details: clampDetailsWidth(
+            drag.startWidths.details - delta,
+            windowWidth,
+            drag.startWidths.sidebar,
+          ),
+        };
+    applyColumnWidths(widths);
+  }
+
+  function startColumnDrag(event: PointerEvent, column: ColumnName) {
+    if (!columnsInitialized || event.button !== 0) return;
+    event.preventDefault();
+    const target = event.currentTarget as HTMLElement;
+    columnDrag = {
+      column,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startWidths: { ...columnWidths },
+      pendingX: event.clientX,
+    };
+    columnWidthsPersisted = true;
+    if (column === "details") {
+      detailsWidened = false;
+      previousDetailsWidth = null;
+    }
+    workspaceElement.classList.add("is-resizing-columns");
+    target.setPointerCapture(event.pointerId);
+  }
+
+  function moveColumnDrag(event: PointerEvent) {
+    if (!columnDrag || event.pointerId !== columnDrag.pointerId) return;
+    columnDrag.pendingX = event.clientX;
+    if (columnDragFrame) return;
+    columnDragFrame = requestAnimationFrame(() => {
+      columnDragFrame = 0;
+      if (columnDrag) updateColumnDrag(columnDrag, columnDrag.pendingX);
+    });
+  }
+
+  function finishColumnDrag(event: PointerEvent) {
+    if (!columnDrag || event.pointerId !== columnDrag.pointerId) return;
+    columnDrag.pendingX = event.clientX;
+    if (columnDragFrame) {
+      cancelAnimationFrame(columnDragFrame);
+      columnDragFrame = 0;
+    }
+    updateColumnDrag(columnDrag, columnDrag.pendingX);
+    columnDrag = null;
+    workspaceElement.classList.remove("is-resizing-columns");
+    scheduleColumnWidthsSave();
+  }
+
+  function resetWorkspaceColumn(column: ColumnName) {
+    if (!columnsInitialized) return;
+    applyColumnWidths(resetColumnWidth(
+      column,
+      columnWidths,
+      windowWidth,
+      fileDiffSource !== null,
+    ));
+    columnWidthsPersisted = true;
+    if (column === "details") {
+      detailsWidened = false;
+      previousDetailsWidth = null;
+    }
+    scheduleColumnWidthsSave();
+  }
+
+  function handleColumnKeydown(event: KeyboardEvent, column: ColumnName) {
+    if (!columnsInitialized || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const step = keyboardColumnStep(event.shiftKey);
+    const widths = column === "sidebar"
+      ? {
+          ...columnWidths,
+          sidebar: clampSidebarWidth(
+            columnWidths.sidebar + (event.key === "ArrowRight" ? step : -step),
+            windowWidth,
+            columnWidths.details,
+          ),
+        }
+      : {
+          ...columnWidths,
+          details: clampDetailsWidth(
+            columnWidths.details + (event.key === "ArrowLeft" ? step : -step),
+            windowWidth,
+            columnWidths.sidebar,
+          ),
+        };
+    applyColumnWidths(widths);
+    columnWidthsPersisted = true;
+    if (column === "details") {
+      detailsWidened = false;
+      previousDetailsWidth = null;
+    }
+    scheduleColumnWidthsSave();
+  }
+
+  function toggleDetailsWidth() {
+    const toggled = toggleWidenedDetails(
+      columnWidths.details,
+      previousDetailsWidth,
+      windowWidth,
+      columnWidths.sidebar,
+    );
+    previousDetailsWidth = toggled.previousWidth;
+    detailsWidened = toggled.widened;
+    applyColumnWidths({ ...columnWidths, details: toggled.width });
+    columnWidthsPersisted = true;
+    scheduleColumnWidthsSave();
   }
 
   function focusTab(path: string) {
@@ -456,6 +655,7 @@
       await Promise.all(tabs.map(tab => openRepositoryTab(tab, false)));
     } catch (failure) {
       initialized = true;
+      columnsInitialized = true;
       error = nativeError(failure);
     }
   }
@@ -466,6 +666,13 @@
     launchModes = config.launch_modes ?? {};
     externalTerminal = config.external_terminal ?? null;
     externalTerminalEmoji = config.external_terminal_emoji ?? null;
+    columnWidthsPersisted = config.sidebar_width != null || config.details_width != null;
+    const defaults = responsiveColumnDefaults(windowWidth, fileDiffSource !== null);
+    applyColumnWidths(clampColumnWidths({
+      sidebar: config.sidebar_width ?? defaults.sidebar,
+      details: config.details_width ?? defaults.details,
+    }, windowWidth));
+    columnsInitialized = true;
   }
 
   async function loadTerminalPanel() {
@@ -1560,6 +1767,7 @@
     document.addEventListener("visibilitychange", onDocumentVisibility);
     window.addEventListener("focus", onWindowFocus);
     window.addEventListener("blur", onWindowBlur);
+    window.addEventListener("resize", onColumnWindowResize);
     const unsubscribeLaunchSpinner = launchSpinner.subscribe(buttons => {
       const appNames = { ...launchSpinnerAppNames };
       for (const button of ["external-terminal", "vscode", "launch"] as const) {
@@ -1637,10 +1845,12 @@
     const observer = new ResizeObserver(() => { viewportHeight = viewport.clientHeight; });
     observer.observe(viewport);
     viewportHeight = viewport.clientHeight;
+    onColumnWindowResize();
     if (desktop) void restoreConfig();
     return () => {
       disposed = true;
       clearTimeout(persistTimer);
+      clearTimeout(columnSaveTimer);
       unlistenChanged?.();
       unlistenError?.();
       unlistenOpenPath?.();
@@ -1650,6 +1860,7 @@
       document.removeEventListener("visibilitychange", onDocumentVisibility);
       window.removeEventListener("focus", onWindowFocus);
       window.removeEventListener("blur", onWindowBlur);
+      window.removeEventListener("resize", onColumnWindowResize);
       unsubscribeLaunchSpinner();
       clearTimeout(worktreeRefreshTimer);
       autoFetchDebouncer.cancel();
@@ -1660,6 +1871,8 @@
       unlistenUpdateWaitingForPassword?.();
       unlistenUpdateError?.();
       observer.disconnect();
+      if (columnDragFrame) cancelAnimationFrame(columnDragFrame);
+      workspaceElement?.classList.remove("is-resizing-columns");
       ++epoch; ++selectionEpoch;
       for (const tab of tabs) {
         if (tab.repository) void api.close(tab.repository.repo_id).catch(() => {});
@@ -1671,7 +1884,14 @@
 <svelte:window onkeydown={handleShortcut} />
 <svelte:head><title>{repository ? `${repository.name} · Gitreal` : "Gitreal — Repository explorer"}</title></svelte:head>
 
-<div class="workspace" class:diff-open={fileDiffSource !== null}>
+<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (The focusable separator supports pointer and keyboard resizing.) -->
+<div
+  bind:this={workspaceElement}
+  class="workspace"
+  class:diff-open={fileDiffSource !== null}
+  style:--sidebar-width="{columnWidths.sidebar}px"
+  style:--details-width="{columnWidths.details}px"
+>
   <header class="topbar">
     <div class="brand"><span class="brand-mark">⑂</span> gitreal<span class="brand-caption">REPOSITORY EXPLORER</span></div>
     {#if activeRepoRunning}<div class="job-indicator"><span class="snackbar-spinner"></span> Git operation running</div>{/if}
@@ -1689,7 +1909,27 @@
     onCycle={cycleTabsInOrder}
   />
 
-  <aside class="sidebar">
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (The focusable separator supports pointer and keyboard resizing.) -->
+  <div
+    class="column-splitter sidebar-splitter"
+    role="separator"
+    aria-orientation="vertical"
+    aria-label="Resize sidebar"
+    aria-controls="sidebar-panel"
+    aria-valuenow={columnWidths.sidebar}
+    aria-valuemin={160}
+    aria-valuemax={sidebarWidthMaximum()}
+    aria-disabled={!columnsInitialized}
+    tabindex={columnsInitialized ? 0 : -1}
+    onpointerdown={(event) => startColumnDrag(event, "sidebar")}
+    onpointermove={moveColumnDrag}
+    onpointerup={finishColumnDrag}
+    onpointercancel={finishColumnDrag}
+    onlostpointercapture={finishColumnDrag}
+    ondblclick={() => resetWorkspaceColumn("sidebar")}
+    onkeydown={(event) => handleColumnKeydown(event, "sidebar")}
+  ></div>
+  <aside id="sidebar-panel" class="sidebar">
     <div class="repository-block">
       <span class="eyebrow">WORKSPACE</span>
       <h1 title={repository?.path ?? activeTab?.path}><span class="repo-icon">▣</span> {repository?.name ?? activeTab?.name ?? "No repository"}</h1>
@@ -1994,13 +2234,34 @@
     {/if}
   </main>
 
-  <aside class="details" aria-label="Commit details" aria-busy={detailLoading}>
+  <div
+    class="column-splitter details-splitter"
+    role="separator"
+    aria-orientation="vertical"
+    aria-label="Resize details panel"
+    aria-controls="details-panel"
+    aria-valuenow={columnWidths.details}
+    aria-valuemin={250}
+    aria-valuemax={detailsWidthMaximum()}
+    aria-disabled={!columnsInitialized || windowWidth <= 800}
+    tabindex={columnsInitialized && windowWidth > 800 ? 0 : -1}
+    onpointerdown={(event) => startColumnDrag(event, "details")}
+    onpointermove={moveColumnDrag}
+    onpointerup={finishColumnDrag}
+    onpointercancel={finishColumnDrag}
+    onlostpointercapture={finishColumnDrag}
+    ondblclick={() => resetWorkspaceColumn("details")}
+    onkeydown={(event) => handleColumnKeydown(event, "details")}
+  ></div>
+  <aside id="details-panel" class="details" aria-label="Commit details" aria-busy={detailLoading}>
     <div class="details-heading"><span>{wipSelected ? "WORKTREE CHANGES" : "COMMIT DETAILS"}</span><span class="detail-symbol">{wipSelected ? "✎" : "⌘"}</span></div>
     {#if wipSelected}
       <div class="worktree-panel" class:showing-file-diff={fileDiffSource !== null && fileDiffSource.kind !== "commit"}>
         {#if fileDiffSource !== null && fileDiffSource.kind !== "commit"}
           <FileDiffView diff={fileDiff} loading={fileDiffLoading} error={fileDiffError}
             onClose={closeFileDiff}
+            onToggleWiden={windowWidth > 800 ? toggleDetailsWidth : undefined}
+            detailsWidened={detailsWidened}
             onShowAnyway={() => {
               if (fileDiff && fileDiffSource && fileDiffSource.kind !== "commit") {
                 void openFileDiff(fileDiff.path, fileDiffSource, fileDiff.old_path, true);
@@ -2074,6 +2335,8 @@
       <div class="commit-file-diff">
         <FileDiffView diff={fileDiff} loading={fileDiffLoading} error={fileDiffError}
           onClose={closeFileDiff}
+          onToggleWiden={windowWidth > 800 ? toggleDetailsWidth : undefined}
+          detailsWidened={detailsWidened}
           onShowAnyway={() => {
             if (fileDiff && fileDiffSource?.kind === "commit") {
               void openFileDiff(fileDiff.path, fileDiffSource, fileDiff.old_path, true);

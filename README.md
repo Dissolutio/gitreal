@@ -18,6 +18,9 @@ operation; it never updates optimistically. A metadata-only watcher keeps
 references and history current after external Git activity; it never watches
 the working tree. It watches Git metadata in the resolved worktree and common
 directories, debounces events for 150 ms, and ignores lock and transient files.
+The sidebar and details panel use draggable, keyboard-accessible splitters;
+their widths are saved globally, and the diff header can widen the details
+panel for longer lines.
 Auto-fetch runs when a repository tab is activated or the window regains focus,
 at most once per repository every five minutes by default (configurable from
 1–120 minutes with the `auto_fetch_interval_minutes` app config setting). It

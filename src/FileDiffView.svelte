@@ -11,12 +11,16 @@
     loading,
     error,
     onClose,
+    onToggleWiden,
+    detailsWidened = false,
     onShowAnyway,
   }: {
     diff: FileDiff | null;
     loading: boolean;
     error: string | null;
     onClose: () => void;
+    onToggleWiden?: () => void;
+    detailsWidened?: boolean;
     onShowAnyway: () => void;
   } = $props();
 
@@ -86,6 +90,11 @@
           <button class:active={mode === "full_file"} onclick={() => { mode = "full_file"; }}>Full file</button>
           <button class:active={mode === "changes_only"} onclick={() => { mode = "changes_only"; }}>Changes only</button>
         </div>
+        {#if onToggleWiden}
+          <button class="file-diff-widen" aria-pressed={detailsWidened} onclick={onToggleWiden}>
+            {detailsWidened ? "⤡ Restore" : "⤢ Widen"}
+          </button>
+        {/if}
         <button onclick={() => { expandAll = !expandAll; expandedRegions = new Set(); }}>
           {expandAll ? "Collapse all" : "Expand all"}
         </button>

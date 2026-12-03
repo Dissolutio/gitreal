@@ -15,6 +15,9 @@ use std::{
 const CONFIG_VERSION: u32 = 1;
 const MAX_KNOWN_REPOS: usize = 50;
 const MAX_TABS: usize = 16;
+const MIN_SIDEBAR_WIDTH: u32 = 160;
+const MAX_SIDEBAR_WIDTH: u32 = 480;
+const MIN_DETAILS_WIDTH: u32 = 250;
 static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
 fn default_check_for_updates() -> bool {
@@ -76,6 +79,10 @@ pub struct AppConfig {
     pub external_terminal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_terminal_emoji: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details_width: Option<u32>,
     pub repos: Vec<KnownRepo>,
     pub tabs: Vec<OpenTab>,
 }
@@ -94,6 +101,8 @@ impl Default for AppConfig {
             launch_terminal: None,
             external_terminal: None,
             external_terminal_emoji: None,
+            sidebar_width: None,
+            details_width: None,
             repos: Vec::new(),
             tabs: Vec::new(),
         }
@@ -213,6 +222,15 @@ impl ConfigManager {
         let path = config_path()?;
         let mut config = load_config(&path)?;
         config.external_terminal_emoji = emoji;
+        save_config(&path, &config)
+    }
+
+    pub fn set_column_widths(&self, sidebar_width: u32, details_width: u32) -> Result<()> {
+        let _guard = self.lock()?;
+        let path = config_path()?;
+        let mut config = load_config(&path)?;
+        config.sidebar_width = Some(sidebar_width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH));
+        config.details_width = Some(details_width.max(MIN_DETAILS_WIDTH));
         save_config(&path, &config)
     }
 
@@ -406,6 +424,7 @@ fn load_config(path: &Path) -> Result<AppConfig> {
         Ok(mut config) if config.version == CONFIG_VERSION => {
             config.repos.truncate(MAX_KNOWN_REPOS);
             config.tabs.truncate(MAX_TABS);
+            clamp_loaded_column_widths(&mut config);
             deduplicate_repos(&mut config);
             normalize_loaded_tabs(&mut config);
             Ok(config)
@@ -415,6 +434,15 @@ fn load_config(path: &Path) -> Result<AppConfig> {
             Ok(AppConfig::default())
         }
     }
+}
+
+fn clamp_loaded_column_widths(config: &mut AppConfig) {
+    config.sidebar_width = config
+        .sidebar_width
+        .map(|width| width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH));
+    config.details_width = config
+        .details_width
+        .map(|width| width.max(MIN_DETAILS_WIDTH));
 }
 
 fn save_config(path: &Path, config: &AppConfig) -> Result<()> {
@@ -573,6 +601,8 @@ mod tests {
             launch_terminal: Some("cosmic-term".into()),
             external_terminal: Some("ghostty".into()),
             external_terminal_emoji: Some("👻".into()),
+            sidebar_width: Some(300),
+            details_width: Some(390),
             repos: vec![KnownRepo {
                 path: "/repo/one".into(),
                 name: "one".into(),
@@ -614,6 +644,22 @@ mod tests {
         assert_eq!(config.launch_terminal, None);
         assert_eq!(config.external_terminal, None);
         assert_eq!(config.external_terminal_emoji, None);
+        assert_eq!(config.sidebar_width, None);
+        assert_eq!(config.details_width, None);
+    }
+
+    #[test]
+    fn column_widths_are_clamped_when_loaded() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        fs::write(
+            &path,
+            "version = 1\nrepos = []\ntabs = []\nsidebar_width = 900\ndetails_width = 20",
+        )
+        .unwrap();
+        let config = load_config(&path).unwrap();
+        assert_eq!(config.sidebar_width, Some(MAX_SIDEBAR_WIDTH));
+        assert_eq!(config.details_width, Some(MIN_DETAILS_WIDTH));
     }
 
     #[test]

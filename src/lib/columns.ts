@@ -10,15 +10,12 @@ function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(value, max));
 }
 
-export function responsiveColumnDefaults(windowWidth: number, diffOpen = false): ColumnWidths {
+export function responsiveColumnDefaults(windowWidth: number): ColumnWidths {
   if (windowWidth <= 800) {
-    return { sidebar: 168, details: diffOpen ? 320 : 270 };
+    return { sidebar: 168, details: 270 };
   }
   if (windowWidth <= 1100) {
-    return { sidebar: 194, details: diffOpen ? 340 : 250 };
-  }
-  if (diffOpen) {
-    return { sidebar: 224, details: 420 };
+    return { sidebar: 194, details: 250 };
   }
   if (windowWidth >= 1500) {
     return { sidebar: 244, details: 336 };
@@ -56,9 +53,8 @@ export function resetColumnWidth(
   column: ColumnName,
   widths: ColumnWidths,
   windowWidth: number,
-  diffOpen = false,
 ): ColumnWidths {
-  const defaults = responsiveColumnDefaults(windowWidth, diffOpen);
+  const defaults = responsiveColumnDefaults(windowWidth);
   return column === "sidebar"
     ? { ...widths, sidebar: clampSidebarWidth(defaults.sidebar, windowWidth, widths.details) }
     : { ...widths, details: clampDetailsWidth(defaults.details, windowWidth, widths.sidebar) };
@@ -66,24 +62,4 @@ export function resetColumnWidth(
 
 export function keyboardColumnStep(shiftKey: boolean): number {
   return shiftKey ? 64 : 16;
-}
-
-export function toggleWidenedDetails(
-  currentWidth: number,
-  previousWidth: number | null,
-  windowWidth: number,
-  sidebarWidth: number,
-): { width: number; previousWidth: number | null; widened: boolean } {
-  if (previousWidth !== null) {
-    return {
-      width: clampDetailsWidth(previousWidth, windowWidth, sidebarWidth),
-      previousWidth: null,
-      widened: false,
-    };
-  }
-  return {
-    width: clampDetailsWidth(Math.round(windowWidth * 0.6), windowWidth, sidebarWidth),
-    previousWidth: currentWidth,
-    widened: true,
-  };
 }

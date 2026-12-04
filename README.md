@@ -48,6 +48,7 @@ HTTP(S) URLs without embedded credentials.
 
 | Root metadata | Suggested command |
 | --- | --- |
+| `package.json` with a `tauri:dev` script | `<package manager> run tauri:dev` |
 | `package.json` with `tauri` script or `@tauri-apps/cli` dependency | `<package manager> tauri dev` |
 | `package.json` with `dev`, `start`, or `serve` script | `<package manager> run <script>` |
 | `Cargo.toml` | `cargo run` |
@@ -80,13 +81,21 @@ rustup default stable
 rustup component add rustfmt clippy
 npm install -g pnpm@10.34.9
 pnpm install --frozen-lockfile
-pnpm tauri dev
+pnpm tauri:dev
 ```
 
 Install Rust with [rustup](https://rustup.rs/) and Node.js LTS with your preferred
 version manager if they are not already available. Run the desktop app in your
 normal graphical session; `pnpm dev` alone serves the frontend but does not
 provide native repository access.
+
+`pnpm tauri:dev` uses the development identity from
+`src-tauri/tauri.dev.conf.json`, so it can run alongside the installed Gitreal
+app. Development settings are stored in
+`~/.config/gitreal-dev/config.toml` (or
+`$XDG_CONFIG_HOME/gitreal-dev/config.toml`); release settings remain in
+`~/.config/gitreal/config.toml`. Development autostart uses
+`gitreal-dev.desktop`, separate from the installed app's `gitreal.desktop`.
 
 ### Always-on setup on Pop!_OS (COSMIC)
 

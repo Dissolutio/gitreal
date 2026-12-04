@@ -139,10 +139,20 @@ fn detect_suggestion(files: &LaunchFiles) -> Option<LaunchSuggestion> {
             });
 
         let scripts = package.get("scripts");
+        let tauri_dev_script = scripts
+            .and_then(|scripts| scripts.get("tauri:dev"))
+            .and_then(Value::as_str)
+            .is_some();
         let tauri_script = scripts
             .and_then(|scripts| scripts.get("tauri"))
             .and_then(Value::as_str)
             .is_some();
+        if tauri_dev_script {
+            return Some(LaunchSuggestion {
+                command: format!("{manager} run tauri:dev"),
+                reason: format!("{manager_reason} + package.json script 'tauri:dev'"),
+            });
+        }
         let tauri_dependency = ["dependencies", "devDependencies"].iter().any(|section| {
             package
                 .get(section)
@@ -606,6 +616,19 @@ mod tests {
 
     #[test]
     fn detects_package_manager_commands_and_prioritizes_tauri() {
+        assert_eq!(
+            suggestion(&[
+                (
+                    "package.json",
+                    r#"{"scripts":{"tauri":"tauri","tauri:dev":"tauri dev --config src-tauri/tauri.dev.conf.json"},"dependencies":{}}"#
+                ),
+                ("pnpm-lock.yaml", ""),
+            ]),
+            Some(LaunchSuggestion {
+                command: "pnpm run tauri:dev".into(),
+                reason: "pnpm-lock.yaml + package.json script 'tauri:dev'".into(),
+            })
+        );
         assert_eq!(
             suggestion(&[
                 (

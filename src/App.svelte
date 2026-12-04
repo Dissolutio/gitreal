@@ -30,7 +30,6 @@
     keyboardColumnStep,
     resetColumnWidth,
     responsiveColumnDefaults,
-    toggleWidenedDetails,
     type ColumnName,
     type ColumnWidths,
   } from "./lib/columns";
@@ -104,6 +103,8 @@
   let detailLoading = $state(false);
   let fileDiff = $state<FileDiff | null>(null);
   let fileDiffSource = $state<FileDiffSource | null>(null);
+  let fileDiffPath = $state<string | null>(null);
+  let fileDiffOldPath = $state<string | null>(null);
   let fileDiffLoading = $state(false);
   let fileDiffError = $state<string | null>(null);
   let fileDiffRequest = 0;
@@ -120,8 +121,6 @@
   let columnWidths = $state(responsiveColumnDefaults(window.innerWidth));
   let columnsInitialized = $state(!desktop);
   let columnWidthsPersisted = $state(false);
-  let detailsWidened = $state(false);
-  let previousDetailsWidth = $state<number | null>(null);
   let columnDrag: ColumnDrag | null = null;
   let columnDragFrame = 0;
   let columnSaveTimer: ReturnType<typeof setTimeout>;
@@ -160,6 +159,11 @@
   const worktreeGroups = $derived(groupWorktreeFiles(worktreeStatus));
   const unstagedFiles = $derived(worktreeGroups.unstaged);
   const stagedFiles = $derived(worktreeGroups.staged);
+  const fileDiffSourceLabel = $derived.by(() => {
+    if (!fileDiffSource) return "";
+    if (fileDiffSource.kind === "commit") return `Commit ${fileDiffSource.oid.slice(0, 7)}`;
+    return fileDiffSource.kind === "worktree_staged" ? "Staged changes" : "Unstaged changes";
+  });
   const contextItems = $derived.by(() => {
     if (!contextMenu) return [];
     if (contextMenu.target.kind === "stash") return stashMenuItems(activeRepoRunning, operation !== null);
@@ -211,7 +215,7 @@
   const graphWidth = $derived(graphLaneWidth + (maxStashStack ? 18 + maxStashStack * 14 : 0));
   $effect(() => {
     if (!columnsInitialized || columnWidthsPersisted) return;
-    applyColumnWidths(responsiveColumnDefaults(windowWidth, fileDiffSource !== null));
+    applyColumnWidths(responsiveColumnDefaults(windowWidth));
   });
   const stashPlacements = $derived(placeVisibleStashes(
     stashIndex,
@@ -338,7 +342,7 @@
     windowWidth = nextWindowWidth;
     const nextWidths = columnWidthsPersisted
       ? clampColumnWidths(columnWidths, nextWindowWidth)
-      : responsiveColumnDefaults(nextWindowWidth, fileDiffSource !== null);
+      : responsiveColumnDefaults(nextWindowWidth);
     const changed = nextWidths.sidebar !== columnWidths.sidebar
       || nextWidths.details !== columnWidths.details;
     if (changed) {
@@ -381,10 +385,6 @@
       pendingX: event.clientX,
     };
     columnWidthsPersisted = true;
-    if (column === "details") {
-      detailsWidened = false;
-      previousDetailsWidth = null;
-    }
     workspaceElement.classList.add("is-resizing-columns");
     target.setPointerCapture(event.pointerId);
   }
@@ -418,13 +418,8 @@
       column,
       columnWidths,
       windowWidth,
-      fileDiffSource !== null,
     ));
     columnWidthsPersisted = true;
-    if (column === "details") {
-      detailsWidened = false;
-      previousDetailsWidth = null;
-    }
     scheduleColumnWidthsSave();
   }
 
@@ -451,24 +446,6 @@
           ),
         };
     applyColumnWidths(widths);
-    columnWidthsPersisted = true;
-    if (column === "details") {
-      detailsWidened = false;
-      previousDetailsWidth = null;
-    }
-    scheduleColumnWidthsSave();
-  }
-
-  function toggleDetailsWidth() {
-    const toggled = toggleWidenedDetails(
-      columnWidths.details,
-      previousDetailsWidth,
-      windowWidth,
-      columnWidths.sidebar,
-    );
-    previousDetailsWidth = toggled.previousWidth;
-    detailsWidened = toggled.widened;
-    applyColumnWidths({ ...columnWidths, details: toggled.width });
     columnWidthsPersisted = true;
     scheduleColumnWidthsSave();
   }
@@ -667,7 +644,7 @@
     externalTerminal = config.external_terminal ?? null;
     externalTerminalEmoji = config.external_terminal_emoji ?? null;
     columnWidthsPersisted = config.sidebar_width != null || config.details_width != null;
-    const defaults = responsiveColumnDefaults(windowWidth, fileDiffSource !== null);
+    const defaults = responsiveColumnDefaults(windowWidth);
     applyColumnWidths(clampColumnWidths({
       sidebar: config.sidebar_width ?? defaults.sidebar,
       details: config.details_width ?? defaults.details,
@@ -831,10 +808,42 @@
     saveActiveTab();
   }
 
+  function navigateFileDiff(
+    event: KeyboardEvent,
+    files: Array<{ path: string; old_path: string | null }>,
+    index: number,
+    source: FileDiffSource,
+  ) {
+    const direction = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+    const nextIndex = index + direction;
+    const next = files[nextIndex];
+    if (!direction || !next) return;
+    event.preventDefault();
+
+    const list = (event.currentTarget as HTMLElement).closest(".virtual-list");
+    if (list instanceof HTMLElement) {
+      const itemTop = nextIndex * 36;
+      const itemBottom = itemTop + 36;
+      const shouldScroll = itemTop < list.scrollTop || itemBottom > list.scrollTop + list.clientHeight;
+      if (shouldScroll) list.scrollTop = itemTop < list.scrollTop ? itemTop : itemBottom - list.clientHeight;
+      const focusNext = () => list.querySelector<HTMLElement>(`[data-file-index="${nextIndex}"]`)?.focus();
+      if (shouldScroll) requestAnimationFrame(focusNext);
+      else focusNext();
+    }
+
+    if (source.kind !== "commit") {
+      selectedWorktreeFiles = [next.path];
+      saveActiveTab();
+    }
+    void openFileDiff(next.path, source, next.old_path);
+  }
+
   function closeFileDiff() {
     fileDiffRequest++;
     fileDiff = null;
     fileDiffSource = null;
+    fileDiffPath = null;
+    fileDiffOldPath = null;
     fileDiffLoading = false;
     fileDiffError = null;
   }
@@ -850,6 +859,8 @@
     const request = ++fileDiffRequest;
     fileDiff = null;
     fileDiffSource = source;
+    fileDiffPath = path;
+    fileDiffOldPath = oldPath;
     fileDiffLoading = true;
     fileDiffError = null;
     try {
@@ -1027,6 +1038,11 @@
   }
 
   function handleShortcut(event: KeyboardEvent) {
+    if (event.key === "Escape" && fileDiffSource) {
+      event.preventDefault();
+      closeFileDiff();
+      return;
+    }
     if (terminalToggleShortcut(event)) {
       event.preventDefault();
       void toggleTerminalPanel();
@@ -1842,7 +1858,9 @@
         updateWindowVisibility(await api.windowVisible());
       }
     }).catch(failure => { error = nativeError(failure); });
-    const observer = new ResizeObserver(() => { viewportHeight = viewport.clientHeight; });
+    const observer = new ResizeObserver(() => {
+      if (viewport.clientHeight > 0) viewportHeight = viewport.clientHeight;
+    });
     observer.observe(viewport);
     viewportHeight = viewport.clientHeight;
     onColumnWindowResize();
@@ -1889,8 +1907,10 @@
   bind:this={workspaceElement}
   class="workspace"
   class:diff-open={fileDiffSource !== null}
+  class:terminal-open={terminalPanelOpen}
   style:--sidebar-width="{columnWidths.sidebar}px"
   style:--details-width="{columnWidths.details}px"
+  style:--terminal-panel-height="{terminalPanelHeight}px"
 >
   <header class="topbar">
     <div class="brand"><span class="brand-mark">⑂</span> gitreal<span class="brand-caption">REPOSITORY EXPLORER</span></div>
@@ -1908,6 +1928,25 @@
     onOpenFolder={chooseRepository}
     onCycle={cycleTabsInOrder}
   />
+
+  <div class="file-diff-main">
+    {#if fileDiffSource}
+      <FileDiffView
+        diff={fileDiff}
+        path={fileDiffPath ?? "File diff"}
+        oldPath={fileDiffOldPath}
+        sourceLabel={fileDiffSourceLabel}
+        loading={fileDiffLoading}
+        error={fileDiffError}
+        onClose={closeFileDiff}
+        onShowAnyway={() => {
+          if (fileDiff && fileDiffSource) {
+            void openFileDiff(fileDiff.path, fileDiffSource, fileDiff.old_path, true);
+          }
+        }}
+      />
+    {/if}
+  </div>
 
   <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (The focusable separator supports pointer and keyboard resizing.) -->
   <div
@@ -2222,16 +2261,6 @@
       {/if}
     </div>
     <footer class="history-footer"><span><span class="status-dot"></span>{repository ? "Live repository history" : "Ready when you are"}</span><span>{total ? `${(Math.floor(scrollTop / ROW_HEIGHT) + 1).toLocaleString()}–${Math.min(total, Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT)).toLocaleString()} of ${total.toLocaleString()}` : "No repository loaded"}</span></footer>
-    {#if TerminalPanelComponent}
-      <TerminalPanelComponent
-        activeRepository={repository}
-        repositories={tabs.flatMap(tab => tab.repository ? [tab.repository] : [])}
-        open={terminalPanelOpen}
-        height={terminalPanelHeight}
-        onHeight={(value) => { terminalPanelHeight = value; }}
-        launchRequest={terminalLaunchRequest}
-      />
-    {/if}
   </main>
 
   <div
@@ -2256,31 +2285,23 @@
   <aside id="details-panel" class="details" aria-label="Commit details" aria-busy={detailLoading}>
     <div class="details-heading"><span>{wipSelected ? "WORKTREE CHANGES" : "COMMIT DETAILS"}</span><span class="detail-symbol">{wipSelected ? "✎" : "⌘"}</span></div>
     {#if wipSelected}
-      <div class="worktree-panel" class:showing-file-diff={fileDiffSource !== null && fileDiffSource.kind !== "commit"}>
-        {#if fileDiffSource !== null && fileDiffSource.kind !== "commit"}
-          <FileDiffView diff={fileDiff} loading={fileDiffLoading} error={fileDiffError}
-            onClose={closeFileDiff}
-            onToggleWiden={windowWidth > 800 ? toggleDetailsWidth : undefined}
-            detailsWidened={detailsWidened}
-            onShowAnyway={() => {
-              if (fileDiff && fileDiffSource && fileDiffSource.kind !== "commit") {
-                void openFileDiff(fileDiff.path, fileDiffSource, fileDiff.old_path, true);
-              }
-            }} />
-        {:else}
-          <div class="worktree-files">
+      <div class="worktree-panel">
+        <div class="worktree-files">
         <section>
           <div class="paths-heading"><span class="eyebrow">Unstaged Files ({unstagedFiles.length})</span><button disabled={!unstagedFiles.length || activeRepoMutationsDisabled} onclick={() => runStageAll()}>Stage All Changes</button></div>
           {#if unstagedFiles.length}
             <VirtualList items={unstagedFiles} maxHeight={220}>
-              {#snippet children(file)}
-                <div class="worktree-file" class:selected={selectedWorktreeFiles.includes(file.path)}
+              {#snippet children(file, index)}
+                <div class="worktree-file" data-file-index={index}
+                  class:selected={selectedWorktreeFiles.includes(file.path) || (fileDiffSource?.kind === "worktree_unstaged" && fileDiffPath === file.path)}
                   role="button" tabindex="0"
                   title={safeRefLabel(file.path)}
-                  onclick={(event) => { chooseWorktreeFile(unstagedFiles, event, file); void openFileDiff(file.path, { kind: "worktree_unstaged" }, file.old_path); }}
+                  onclick={(event) => { event.currentTarget.focus(); chooseWorktreeFile(unstagedFiles, event, file); void openFileDiff(file.path, { kind: "worktree_unstaged" }, file.old_path); }}
                   ondblclick={(event) => { event.preventDefault(); void runStage([file.path]); }}
                   onkeydown={(event) => {
-                    if (event.key === "Enter" || event.key === " ") {
+                    if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+                      navigateFileDiff(event, unstagedFiles, index, { kind: "worktree_unstaged" });
+                    } else if (event.key === "Enter" || event.key === " ") {
                       event.preventDefault();
                       void openFileDiff(file.path, { kind: "worktree_unstaged" }, file.old_path);
                     }
@@ -2297,14 +2318,17 @@
           <div class="paths-heading"><span class="eyebrow">Staged Files ({stagedFiles.length})</span><button disabled={!stagedFiles.length || activeRepoMutationsDisabled} onclick={() => runUnstageAll()}>Unstage All</button></div>
           {#if stagedFiles.length}
             <VirtualList items={stagedFiles} maxHeight={220}>
-              {#snippet children(file)}
-                <div class="worktree-file" class:selected={selectedWorktreeFiles.includes(file.path)}
+              {#snippet children(file, index)}
+                <div class="worktree-file" data-file-index={index}
+                  class:selected={selectedWorktreeFiles.includes(file.path) || (fileDiffSource?.kind === "worktree_staged" && fileDiffPath === file.path)}
                   role="button" tabindex="0"
                   title={safeRefLabel(file.path)}
-                  onclick={(event) => { chooseWorktreeFile(stagedFiles, event, file); void openFileDiff(file.path, { kind: "worktree_staged" }, file.old_path); }}
+                  onclick={(event) => { event.currentTarget.focus(); chooseWorktreeFile(stagedFiles, event, file); void openFileDiff(file.path, { kind: "worktree_staged" }, file.old_path); }}
                   ondblclick={(event) => { event.preventDefault(); void runUnstage([file.path]); }}
                   onkeydown={(event) => {
-                    if (event.key === "Enter" || event.key === " ") {
+                    if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+                      navigateFileDiff(event, stagedFiles, index, { kind: "worktree_staged" });
+                    } else if (event.key === "Enter" || event.key === " ") {
                       event.preventDefault();
                       void openFileDiff(file.path, { kind: "worktree_staged" }, file.old_path);
                     }
@@ -2318,8 +2342,7 @@
           {:else}<p class="root-label">No staged files</p>{/if}
         </section>
         {#if worktreeStatus?.truncated}<p class="worktree-truncated">Showing the first 5,000 changed entries.</p>{/if}
-          </div>
-        {/if}
+        </div>
         <section class="commit-form">
           <label class="eyebrow" for="commit-summary">Commit summary</label>
           <input id="commit-summary" class:warning={summaryCounterTone === "warning"} class:error={summaryCounterTone === "error"}
@@ -2330,18 +2353,6 @@
           <label class="amend-option"><input type="checkbox" checked={amend} disabled={!refs.some(ref => ref.is_head && ref.target) || activeRepoMutationsDisabled} onchange={(event) => { void toggleAmend(event.currentTarget.checked); }} /> Amend previous commit</label>
           <button class="commit-button" disabled={!commitEnabled || activeRepoMutationsDisabled} onclick={() => runCommit()}>Commit {stagedFiles.length} file{stagedFiles.length === 1 ? "" : "s"}</button>
         </section>
-      </div>
-    {:else if fileDiffSource?.kind === "commit"}
-      <div class="commit-file-diff">
-        <FileDiffView diff={fileDiff} loading={fileDiffLoading} error={fileDiffError}
-          onClose={closeFileDiff}
-          onToggleWiden={windowWidth > 800 ? toggleDetailsWidth : undefined}
-          detailsWidened={detailsWidened}
-          onShowAnyway={() => {
-            if (fileDiff && fileDiffSource?.kind === "commit") {
-              void openFileDiff(fileDiff.path, fileDiffSource, fileDiff.old_path, true);
-            }
-          }} />
       </div>
     {:else if detailLoading}
       <div class="details-empty"><span class="details-icon">◷</span><h3>Loading commit…</h3></div>
@@ -2362,8 +2373,15 @@
         </div>
         <div class="paths-heading"><span class="eyebrow">CHANGED FILES</span><span class="count">{detail.changed_paths.length}</span></div>
         <VirtualList items={detail.changed_paths} maxHeight={360}>
-          {#snippet children(change)}<button class="changed-path" title={safeRefLabel(change.old_path ? `${change.old_path} → ${change.path}` : change.path)}
-            onclick={() => { void openFileDiff(change.path, { kind: "commit", oid: detail!.commit_id }, change.old_path); }}>
+          {#snippet children(change, index)}<button class="changed-path" data-file-index={index}
+            class:selected={fileDiffSource?.kind === "commit" && fileDiffSource.oid === detail?.commit_id && fileDiffPath === change.path}
+            title={safeRefLabel(change.old_path ? `${change.old_path} → ${change.path}` : change.path)}
+            onclick={() => { void openFileDiff(change.path, { kind: "commit", oid: detail!.commit_id }, change.old_path); }}
+            onkeydown={(event) => {
+              if (detail && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+                navigateFileDiff(event, detail.changed_paths, index, { kind: "commit", oid: detail.commit_id });
+              }
+            }}>
             <span class="file-status" class:added={change.status === "added"} class:deleted={change.status === "deleted"}>{change.status.slice(0, 1).toUpperCase()}</span><span class="truncate">{safeRefLabel(change.path)}</span>
           </button>{/snippet}
         </VirtualList>
@@ -2373,6 +2391,18 @@
       <div class="details-empty"><span class="details-icon">◇</span><h3>The details matter.</h3><p>Select a commit to explore its author, message, parents, and changed files.</p><span class="keyboard-hint">CLICK A COMMIT TO INSPECT</span></div>
     {/if}
   </aside>
+  {#if TerminalPanelComponent}
+    <div class="terminal-host">
+      <TerminalPanelComponent
+        activeRepository={repository}
+        repositories={tabs.flatMap(tab => tab.repository ? [tab.repository] : [])}
+        open={terminalPanelOpen}
+        height={terminalPanelHeight}
+        onHeight={(value) => { terminalPanelHeight = value; }}
+        launchRequest={terminalLaunchRequest}
+      />
+    </div>
+  {/if}
   <Snackbar onAction={followUpAction} onUpdateAction={handleUpdateAction} />
   {#if contextMenu}
     <ContextMenu x={contextMenu.x} y={contextMenu.y} items={contextItems} onSelect={selectContextMenuItem} onClose={() => { contextMenu = null; }} />

@@ -6,7 +6,6 @@ import {
   keyboardColumnStep,
   resetColumnWidth,
   responsiveColumnDefaults,
-  toggleWidenedDetails,
 } from "./columns";
 
 describe("resizable columns", () => {
@@ -36,15 +35,7 @@ describe("resizable columns", () => {
   it("resets to the responsive default for the current window width", () => {
     expect(responsiveColumnDefaults(1600)).toEqual({ sidebar: 244, details: 336 });
     expect(responsiveColumnDefaults(1000)).toEqual({ sidebar: 194, details: 250 });
-    expect(responsiveColumnDefaults(1600, true)).toEqual({ sidebar: 224, details: 420 });
     expect(resetColumnWidth("details", { sidebar: 300, details: 700 }, 1000))
       .toEqual({ sidebar: 300, details: 250 });
-  });
-
-  it("widens to about sixty percent and restores the prior width", () => {
-    const widened = toggleWidenedDetails(302, null, 1280, 224);
-    expect(widened).toEqual({ width: 716, previousWidth: 302, widened: true });
-    expect(toggleWidenedDetails(widened.width, widened.previousWidth, 1280, 224))
-      .toEqual({ width: 302, previousWidth: null, widened: false });
   });
 });

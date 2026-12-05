@@ -1,0 +1,180 @@
+# Architecture and native API
+
+This document describes the current implementation for contributors. Git on
+disk is the source of truth: the interface changes only after Git state has
+been read back and confirmed.
+
+## Architecture
+
+Gitreal is a Tauri 2 desktop application with a Svelte 5, TypeScript and Vite
+frontend. The frontend asks the Rust backend to read repository state or enqueue
+a Git operation; it does not read or write repository files itself.
+
+| Area | Responsibility |
+| --- | --- |
+| `src-tauri/src/repo/reader.rs` | Repository handles, refs, stashes, status, history snapshots and commit details; history and refs use `gix`. |
+| `src-tauri/src/repo/graph.rs` | Pure graph lane assignment and per-page edge reconstruction; no IO or Tauri dependencies. |
+| `src-tauri/src/repo/jobs.rs` | Per-repository serialized Git CLI jobs, preconditions, timeouts and job events. |
+| `src-tauri/src/repo/` operation modules | Build validated Git jobs for branches, remotes, commits, stashes and in-progress history operations. |
+| `src-tauri/src/commands.rs` | Typed Tauri commands, repository handles, event forwarding and blocking-work offload. |
+| `src/` | Svelte UI, virtualized lists, visible graph rows, diffs and terminal panels. |
+
+Repository history and references are read with `gix`. Worktree status uses
+Git's porcelain output with `core.fsmonitor=false`, so reading status does not
+run a repository-configured fsmonitor command. Git mutations use the `git`
+executable with separate arguments, on a serialized worker queue per
+repository. Commits run hooks normally and set `GIT_EDITOR=true`. After a job,
+Gitreal refreshes state and notifies the frontend; it does not update the UI
+optimistically. Blocking repository work stays off the async runtime.
+
+## Native API
+
+The frontend invokes the Rust commands registered in
+`src-tauri/src/commands.rs`; TypeScript wrappers and response types live in
+`src/lib/api.ts`. Repository-specific commands take the opaque `repoId`
+returned by `open_repo`. Errors serialize as `{ "code": string, "message":
+string }`.
+
+### Reading repositories
+
+| Command | Inputs | Result |
+| --- | --- | --- |
+| `open_repo` | `path` | `{ repo_id, path, name, worktree_status }`; opens the selected repository and starts its metadata watcher. |
+| `close_repo` | `repoId` | Releases the repository handle and its job queue. |
+| `get_refs` | `repoId` | `{ refs, stashes, operation, conflicted_files, generation }`. |
+| `get_worktree_status` | `repoId` | `{ staged, unstaged, untracked, conflicted, truncated, generation }`. |
+| `get_graph_page` | `repoId`, `offset`, `limit` | `{ rows, total, max_lane, generation }`; limit must be 1–500. |
+| `get_commit_detail` | `repoId`, full `commitId` | Commit message, author, Unix timestamp, parents and changed paths. |
+| `get_file_diff` | `repoId`, `source`, `path`, optional `oldPath`, optional `force` | Text/binary and size metadata, diff lines, hunks and added/removed counts. |
+
+Ref entries contain `name`, `full_name`, `kind` (`local`, `remote`, `tag` or
+`head`), nullable commit `target`, `is_head`, nullable upstream/ahead/behind
+values, `upstream_gone` and `truncated`. Annotated tags are peeled; refs that
+do not resolve to commits have a null target. Local branch upstreams follow
+Git's fetch refspecs. Ahead/behind walks are capped at 10,000 commits per side;
+`truncated` marks counts that hit the cap.
+
+`operation` is null or describes merge, rebase, cherry-pick, revert or bisect
+state. The backend reads Git's operation metadata, including rebase state under
+`rebase-merge/` or `rebase-apply/`. `conflicted_files` counts unresolved index
+entries while an operation is active.
+
+Status is limited to 5,000 changed entries; `truncated` indicates more were
+present. It is refreshed when a repository opens, after operations, when
+relevant Git metadata changes, and on relevant UI activation/selection. It is
+not computed while paging history.
+
+Graph pages contain rows with commit metadata, reference labels, a lane, parent
+IDs and parent edges. Edges connect the row to its parents, including lanes that
+continue through a page boundary. `max_lane` is the widest lane index in the
+snapshot.
+
+Commit detail accepts a full 40- or 64-character hexadecimal object ID in the
+current snapshot (or a known stash), not a revision expression. Changed paths
+compare the commit with its first parent; root commits and shallow boundaries
+compare with an empty tree.
+
+File-diff sources are tagged values: `worktree_unstaged`,
+`worktree_staged`, or `{ "kind": "commit", "oid": "..." }`. File paths are
+validated before being read. Diffs identify binary and oversized files; normal
+diff output is withheld above 2 MiB or 20,000 lines unless the caller explicitly
+requests the forced view.
+
+### Git operations
+
+Operations return a job ID; their completion is reported by events below.
+Commands include:
+
+- Remote operations: `fetch`, `pull`, `push`, `force_push` and `get_push_remote`.
+  Pull is fast-forward-only. Force push requires a previously observed remote
+  tracking ref and uses `--force-with-lease` against its object ID.
+- Worktree changes: `stage_paths`, `stage_all`, `unstage_paths`, `unstage_all`
+  and `commit_changes`. A commit accepts a summary, optional description and
+  amend settings.
+- Branch operations: `checkout_local`, `checkout_remote`, `checkout_commit`,
+  `create_branch`, `rename_branch`, `delete_local`, `delete_remote`,
+  `delete_local_and_remote` and `reset_local_to_remote`.
+- Stashes: `stash_push`, `stash_pop`, `stash_apply`, `stash_pop_at`,
+  `stash_drop` and `stash_and_checkout`.
+- History operations: `merge_into_current`, `rebase_current_onto`,
+  `cherry_pick`, `revert`, `reset_current`, `continue_operation`,
+  `skip_operation` and `abort_operation`.
+
+Git runs through argument vectors rather than a shell command string. Branch
+names, remote names, commit IDs and paths are validated at the native boundary.
+Jobs use preconditions where an operation depends on state that may have moved
+since the user requested it. Each repository has its own queue, so operations
+for one repository are serialized without blocking work for another.
+
+Other IPC commands handle configuration and tabs, auto-fetch settings,
+launch-command suggestions, the built-in terminal, external terminals, opening
+the repository in VSCode, and update checks/install. The built-in terminal
+streams output over a Tauri channel; its output events contain byte data, an
+optional exit status and an optional error.
+
+### Events
+
+| Event | Payload |
+| --- | --- |
+| `repo-changed` | `{ repo_id, generation }` when repository state changes. |
+| `worktree-changed` | `{ repo_id, generation }` when worktree status changes. |
+| `repo-error` | `{ repo_id, message }` for a watcher/refresh error. |
+| `job-started` | `{ job_id, repo_id, kind, label, background }`. |
+| `job-finished` | `{ job_id, repo_id, kind, label, ok, message, stderr_tail, action, background }`. `action` may be null or a follow-up action. |
+| `open-path` | `{ path }`, forwarded from a `gitreal open` request. |
+| `window-visibility` | A boolean. |
+| `external-launch-exited` | `{ launch_id, success, code }`. |
+| `update-found` | `{ version, notes, date, can_install, install_kind }`. |
+| `update-progress` | `{ downloaded, total }`. |
+| `update-waiting-for-password` | Empty payload, before a `.deb` install requests authorization. |
+| `update-error` | `{ message }`. |
+
+Background job events are identified by `background: true`, allowing the UI to
+show background fetch status without presenting it as a foreground operation.
+Repository and worktree generations let the frontend discard stale responses.
+
+## Layout, refresh and performance
+
+The reader walks reachable commits from reference targets in topological order
+and keeps a compact snapshot of commit rows, parent indexes and lane
+assignments. Lane-occupancy checkpoints are stored every 256 rows; graph edges
+are reconstructed only for the requested page. Page sizes are bounded at 500,
+and the frontend keeps a bounded page cache.
+
+When refs move, Gitreal rebuilds the graph snapshot. A status-only refresh
+updates status and operation state without rebuilding unchanged graph lanes.
+The metadata watcher observes Git metadata in the worktree and common Git
+directories; it does not recursively watch project files. Relevant filesystem
+events are debounced for 150 ms. Inactive repository tabs do not run periodic
+refresh loops.
+
+Other deliberate bounds include 16 open repository handles, a maximum 10,000
+commits per side when counting upstream differences, 5,000 worktree entries,
+and 2 MiB/20,000-line file diffs by default. Auto-fetch is event-driven on tab
+activation or window focus, defaults to five minutes between attempts per
+repository, and can be configured from one to 120 minutes. It fetches refs; it
+never pulls.
+
+## Security model
+
+The webview Content Security Policy in `src-tauri/tauri.conf.json` restricts
+scripts to the app origin, disables objects and frames, and limits connections
+to Tauri IPC (plus the local Vite server in development). Images are limited to
+app/asset/data sources. The main-window capability grants Tauri core defaults
+and the native open-file dialog; it does not grant broad filesystem access.
+
+Repository-derived labels are rendered as text, not HTML. The frontend also
+makes invisible direction and zero-width characters visible in ref labels.
+Native commands validate paths and Git identifiers, and Git operations pass
+arguments separately instead of interpolating them into a shell string. The
+Launch feature is intentionally different: a suggested command is shown for
+review and only runs after the user confirms it in the chosen terminal.
+
+Destructive actions require confirmation in the interface. Force pushes use
+the observed remote-tracking object ID as a lease, rather than an unconditional
+force flag. Remote operations use the user's installed Git environment, so
+their normal SSH agent and credential-helper setup can be used.
+
+The updater requires signed versions. Signing private keys and their password
+belong in repository secrets; they must never be placed in source, docs or
+build artifacts.

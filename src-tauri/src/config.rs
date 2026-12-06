@@ -15,13 +15,64 @@ use std::{
 const CONFIG_VERSION: u32 = 1;
 const MAX_KNOWN_REPOS: usize = 50;
 const MAX_TABS: usize = 16;
+const MIN_SIDEBAR_WIDTH: u32 = 160;
+const MAX_SIDEBAR_WIDTH: u32 = 480;
+const MIN_DETAILS_WIDTH: u32 = 250;
 static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfigProfile {
+    Installed,
+    Development,
+}
+
+impl ConfigProfile {
+    pub(crate) const fn current() -> Self {
+        if cfg!(debug_assertions) {
+            Self::Development
+        } else {
+            Self::Installed
+        }
+    }
+
+    const fn config_directory(self) -> &'static str {
+        match self {
+            Self::Installed => "gitreal",
+            Self::Development => "gitreal-dev",
+        }
+    }
+
+    const fn autostart_filename(self) -> &'static str {
+        match self {
+            Self::Installed => "gitreal.desktop",
+            Self::Development => "gitreal-dev.desktop",
+        }
+    }
+
+    pub(crate) const fn display_name(self) -> &'static str {
+        match self {
+            Self::Installed => "Gitreal",
+            Self::Development => "Gitreal (dev)",
+        }
+    }
+
+    const fn desktop_entry_name(self) -> &'static str {
+        match self {
+            Self::Installed => "Gitreal",
+            Self::Development => "Gitreal Dev",
+        }
+    }
+}
 
 fn default_check_for_updates() -> bool {
     true
 }
 
 fn default_auto_fetch() -> bool {
+    true
+}
+
+fn default_confirm_discard_single() -> bool {
     true
 }
 
@@ -53,6 +104,8 @@ pub struct OpenTab {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct AppConfig {
     pub version: u32,
+    #[serde(default = "default_projects_dir")]
+    pub projects_dir: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_tab: Option<String>,
     #[serde(default)]
@@ -61,6 +114,8 @@ pub struct AppConfig {
     pub check_for_updates: bool,
     #[serde(default = "default_auto_fetch")]
     pub auto_fetch: bool,
+    #[serde(default = "default_confirm_discard_single")]
+    pub confirm_discard_single: bool,
     #[serde(
         default = "default_auto_fetch_interval_minutes",
         deserialize_with = "deserialize_auto_fetch_interval"
@@ -76,6 +131,10 @@ pub struct AppConfig {
     pub external_terminal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_terminal_emoji: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details_width: Option<u32>,
     pub repos: Vec<KnownRepo>,
     pub tabs: Vec<OpenTab>,
 }
@@ -84,16 +143,20 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             version: CONFIG_VERSION,
+            projects_dir: default_projects_dir(),
             active_tab: None,
             start_at_login: false,
             check_for_updates: true,
             auto_fetch: true,
+            confirm_discard_single: true,
             auto_fetch_interval_minutes: default_auto_fetch_interval_minutes(),
             launch_commands: HashMap::new(),
             launch_modes: HashMap::new(),
             launch_terminal: None,
             external_terminal: None,
             external_terminal_emoji: None,
+            sidebar_width: None,
+            details_width: None,
             repos: Vec::new(),
             tabs: Vec::new(),
         }
@@ -109,6 +172,21 @@ impl ConfigManager {
     pub fn get_config(&self) -> Result<AppConfig> {
         let _guard = self.lock()?;
         load_config(&config_path()?)
+    }
+
+    pub fn set_projects_dir(&self, projects_dir: String) -> Result<()> {
+        let projects_dir = expand_home(&projects_dir)?;
+        if !projects_dir.is_absolute() {
+            return Err(BackendError::new(
+                "invalid_projects_dir",
+                "Projects folder must be an absolute path",
+            ));
+        }
+        let _guard = self.lock()?;
+        let path = config_path()?;
+        let mut config = load_config(&path)?;
+        config.projects_dir = projects_dir.to_string_lossy().into_owned();
+        save_config(&path, &config)
     }
 
     pub fn set_open_tabs(&self, paths: Vec<String>, active: Option<String>) -> Result<()> {
@@ -216,6 +294,15 @@ impl ConfigManager {
         save_config(&path, &config)
     }
 
+    pub fn set_column_widths(&self, sidebar_width: u32, details_width: u32) -> Result<()> {
+        let _guard = self.lock()?;
+        let path = config_path()?;
+        let mut config = load_config(&path)?;
+        config.sidebar_width = Some(sidebar_width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH));
+        config.details_width = Some(details_width.max(MIN_DETAILS_WIDTH));
+        save_config(&path, &config)
+    }
+
     pub fn set_start_at_login(&self, enabled: bool) -> Result<()> {
         let _guard = self.lock()?;
         let path = config_path()?;
@@ -226,7 +313,12 @@ impl ConfigManager {
         } else {
             None
         };
-        set_autostart_file(&autostart_path, enabled, executable.as_deref())?;
+        set_autostart_file(
+            &autostart_path,
+            enabled,
+            executable.as_deref(),
+            ConfigProfile::current(),
+        )?;
         config.start_at_login = enabled;
         save_config(&path, &config)
     }
@@ -244,6 +336,14 @@ impl ConfigManager {
         let path = config_path()?;
         let mut config = load_config(&path)?;
         config.auto_fetch = enabled;
+        save_config(&path, &config)
+    }
+
+    pub fn set_confirm_discard_single(&self, enabled: bool) -> Result<()> {
+        let _guard = self.lock()?;
+        let path = config_path()?;
+        let mut config = load_config(&path)?;
+        config.confirm_discard_single = enabled;
         save_config(&path, &config)
     }
 
@@ -283,12 +383,17 @@ fn config_path() -> Result<PathBuf> {
             .as_deref()
             .map(Path::new),
         std::env::var_os("HOME").as_deref().map(Path::new),
+        ConfigProfile::current(),
     )
 }
 
-fn config_path_from(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Result<PathBuf> {
+fn config_path_from(
+    xdg_config_home: Option<&Path>,
+    home: Option<&Path>,
+    profile: ConfigProfile,
+) -> Result<PathBuf> {
     if let Some(path) = xdg_config_home.filter(|path| path.is_absolute()) {
-        return Ok(path.join("gitreal").join("config.toml"));
+        return Ok(path.join(profile.config_directory()).join("config.toml"));
     }
     let home = home.ok_or_else(|| {
         BackendError::new(
@@ -296,7 +401,10 @@ fn config_path_from(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Resu
             "Neither XDG_CONFIG_HOME nor HOME is available",
         )
     })?;
-    Ok(home.join(".config").join("gitreal").join("config.toml"))
+    Ok(home
+        .join(".config")
+        .join(profile.config_directory())
+        .join("config.toml"))
 }
 
 fn autostart_path() -> Result<PathBuf> {
@@ -305,10 +413,15 @@ fn autostart_path() -> Result<PathBuf> {
             .as_deref()
             .map(Path::new),
         std::env::var_os("HOME").as_deref().map(Path::new),
+        ConfigProfile::current(),
     )
 }
 
-fn autostart_path_from(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Result<PathBuf> {
+fn autostart_path_from(
+    xdg_config_home: Option<&Path>,
+    home: Option<&Path>,
+    profile: ConfigProfile,
+) -> Result<PathBuf> {
     let config_dir = if let Some(path) = xdg_config_home.filter(|path| path.is_absolute()) {
         path.to_path_buf()
     } else {
@@ -320,7 +433,32 @@ fn autostart_path_from(xdg_config_home: Option<&Path>, home: Option<&Path>) -> R
         })?;
         home.join(".config")
     };
-    Ok(config_dir.join("autostart").join("gitreal.desktop"))
+    Ok(config_dir
+        .join("autostart")
+        .join(profile.autostart_filename()))
+}
+
+fn default_projects_dir() -> String {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("code")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn expand_home(path: &str) -> Result<PathBuf> {
+    if path == "~" || path.starts_with("~/") {
+        let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
+            BackendError::new("invalid_projects_dir", "Home folder is unavailable")
+        })?;
+        return Ok(if path == "~" {
+            home
+        } else {
+            home.join(path.trim_start_matches("~/"))
+        });
+    }
+    Ok(PathBuf::from(path))
 }
 
 fn autostart_executable() -> Result<PathBuf> {
@@ -368,7 +506,12 @@ fn exec_line(executable: &Path) -> String {
     format!("Exec=\"{quoted}\" --hidden\n")
 }
 
-fn set_autostart_file(path: &Path, enabled: bool, executable: Option<&Path>) -> Result<()> {
+fn set_autostart_file(
+    path: &Path,
+    enabled: bool,
+    executable: Option<&Path>,
+    profile: ConfigProfile,
+) -> Result<()> {
     if enabled {
         let executable = executable.ok_or_else(|| {
             BackendError::new("config_error", "Could not determine executable path")
@@ -380,7 +523,8 @@ fn set_autostart_file(path: &Path, enabled: bool, executable: Option<&Path>) -> 
         fs::write(
             path,
             format!(
-                "[Desktop Entry]\nType=Application\nName=Gitreal\n{}X-GNOME-Autostart-enabled=true\n",
+                "[Desktop Entry]\nType=Application\nName={}\n{}X-GNOME-Autostart-enabled=true\n",
+                profile.desktop_entry_name(),
                 exec_line(executable)
             ),
         )
@@ -406,6 +550,7 @@ fn load_config(path: &Path) -> Result<AppConfig> {
         Ok(mut config) if config.version == CONFIG_VERSION => {
             config.repos.truncate(MAX_KNOWN_REPOS);
             config.tabs.truncate(MAX_TABS);
+            clamp_loaded_column_widths(&mut config);
             deduplicate_repos(&mut config);
             normalize_loaded_tabs(&mut config);
             Ok(config)
@@ -415,6 +560,15 @@ fn load_config(path: &Path) -> Result<AppConfig> {
             Ok(AppConfig::default())
         }
     }
+}
+
+fn clamp_loaded_column_widths(config: &mut AppConfig) {
+    config.sidebar_width = config
+        .sidebar_width
+        .map(|width| width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH));
+    config.details_width = config
+        .details_width
+        .map(|width| width.max(MIN_DETAILS_WIDTH));
 }
 
 fn save_config(path: &Path, config: &AppConfig) -> Result<()> {
@@ -563,16 +717,20 @@ mod tests {
         let path = directory.path().join("config.toml");
         let config = AppConfig {
             version: CONFIG_VERSION,
+            projects_dir: "/home/test/code".into(),
             active_tab: Some("/repo/one".into()),
             start_at_login: true,
             check_for_updates: true,
             auto_fetch: false,
+            confirm_discard_single: true,
             auto_fetch_interval_minutes: 17,
             launch_commands: HashMap::from([("/repo/one".into(), "pnpm tauri dev".into())]),
             launch_modes: HashMap::from([("/repo/one".into(), "external".into())]),
             launch_terminal: Some("cosmic-term".into()),
             external_terminal: Some("ghostty".into()),
             external_terminal_emoji: Some("👻".into()),
+            sidebar_width: Some(300),
+            details_width: Some(390),
             repos: vec![KnownRepo {
                 path: "/repo/one".into(),
                 name: "one".into(),
@@ -608,12 +766,29 @@ mod tests {
         assert!(!config.start_at_login);
         assert!(config.check_for_updates);
         assert!(config.auto_fetch);
+        assert!(config.confirm_discard_single);
         assert_eq!(config.auto_fetch_interval_minutes, 5);
         assert!(config.launch_commands.is_empty());
         assert!(config.launch_modes.is_empty());
         assert_eq!(config.launch_terminal, None);
         assert_eq!(config.external_terminal, None);
         assert_eq!(config.external_terminal_emoji, None);
+        assert_eq!(config.sidebar_width, None);
+        assert_eq!(config.details_width, None);
+    }
+
+    #[test]
+    fn column_widths_are_clamped_when_loaded() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        fs::write(
+            &path,
+            "version = 1\nrepos = []\ntabs = []\nsidebar_width = 900\ndetails_width = 20",
+        )
+        .unwrap();
+        let config = load_config(&path).unwrap();
+        assert_eq!(config.sidebar_width, Some(MAX_SIDEBAR_WIDTH));
+        assert_eq!(config.details_width, Some(MIN_DETAILS_WIDTH));
     }
 
     #[test]
@@ -691,32 +866,65 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let xdg = directory.path().join("xdg");
         let home = directory.path().join("home");
-        assert_eq!(
-            config_path_from(Some(&xdg), Some(&home)).unwrap(),
-            xdg.join("gitreal/config.toml")
-        );
-        assert_eq!(
-            config_path_from(None, Some(&home)).unwrap(),
-            home.join(".config/gitreal/config.toml")
-        );
+        for (profile, directory_name) in [
+            (ConfigProfile::Installed, "gitreal"),
+            (ConfigProfile::Development, "gitreal-dev"),
+        ] {
+            assert_eq!(
+                config_path_from(Some(&xdg), Some(&home), profile).unwrap(),
+                xdg.join(directory_name).join("config.toml")
+            );
+            assert_eq!(
+                config_path_from(None, Some(&home), profile).unwrap(),
+                home.join(".config")
+                    .join(directory_name)
+                    .join("config.toml")
+            );
+        }
     }
 
     #[test]
-    fn autostart_file_is_written_and_removed() {
+    fn autostart_files_are_profile_specific_and_do_not_remove_each_other() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("autostart/gitreal.desktop");
+        let xdg = directory.path().join("xdg");
+        let home = directory.path().join("home");
+        let installed_path =
+            autostart_path_from(Some(&xdg), Some(&home), ConfigProfile::Installed).unwrap();
+        let development_path =
+            autostart_path_from(Some(&xdg), Some(&home), ConfigProfile::Development).unwrap();
         let executable = std::env::current_exe().unwrap();
-        set_autostart_file(&path, true, Some(&executable)).unwrap();
+        set_autostart_file(
+            &installed_path,
+            true,
+            Some(&executable),
+            ConfigProfile::Installed,
+        )
+        .unwrap();
+        set_autostart_file(
+            &development_path,
+            true,
+            Some(&executable),
+            ConfigProfile::Development,
+        )
+        .unwrap();
         assert_eq!(
-            fs::read_to_string(&path).unwrap(),
+            fs::read_to_string(&installed_path).unwrap(),
             format!(
                 "[Desktop Entry]\nType=Application\nName=Gitreal\n{}X-GNOME-Autostart-enabled=true\n",
                 exec_line(&executable)
             )
         );
-        set_autostart_file(&path, false, None).unwrap();
-        assert!(!path.exists());
-        set_autostart_file(&path, false, None).unwrap();
+        assert_eq!(
+            fs::read_to_string(&development_path).unwrap(),
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Gitreal Dev\n{}X-GNOME-Autostart-enabled=true\n",
+                exec_line(&executable)
+            )
+        );
+        set_autostart_file(&development_path, false, None, ConfigProfile::Development).unwrap();
+        assert!(!development_path.exists());
+        assert!(installed_path.is_file());
+        set_autostart_file(&development_path, false, None, ConfigProfile::Development).unwrap();
     }
 
     #[test]
@@ -750,12 +958,19 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let xdg = directory.path().join("xdg");
         let home = directory.path().join("home");
-        let autostart = autostart_path_from(Some(&xdg), Some(&home)).unwrap();
+        let autostart =
+            autostart_path_from(Some(&xdg), Some(&home), ConfigProfile::Installed).unwrap();
         assert_eq!(autostart, xdg.join("autostart/gitreal.desktop"));
-        set_autostart_file(&autostart, true, Some(&std::env::current_exe().unwrap())).unwrap();
+        set_autostart_file(
+            &autostart,
+            true,
+            Some(&std::env::current_exe().unwrap()),
+            ConfigProfile::Installed,
+        )
+        .unwrap();
         assert!(autostart.is_file());
         assert_eq!(
-            autostart_path_from(None, Some(&home)).unwrap(),
+            autostart_path_from(None, Some(&home), ConfigProfile::Installed).unwrap(),
             home.join(".config/autostart/gitreal.desktop")
         );
     }

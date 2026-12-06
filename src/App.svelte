@@ -6,35 +6,57 @@
   import VirtualList from "./VirtualList.svelte";
   import FileDiffView from "./FileDiffView.svelte";
   import Snackbar from "./Snackbar.svelte";
+  import GithubDialog from "./GithubDialog.svelte";
   import ContextMenu from "./ContextMenu.svelte";
-  import { api, desktop, nativeError, onExternalLaunchExited, onJobFinished, onJobStarted, onOpenPath, onRepoChanged, onRepoError, onUpdateError, onUpdateFound, onUpdateProgress, onUpdateWaitingForPassword, onWindowVisibility, onWorktreeChanged, type AppConfig, type CommitDetail, type FileChange, type FileDiff, type FileDiffSource, type GraphRow, type KnownRepo, type NativeError, type OperationInfo, type RefInfo, type Repository, type StashInfo, type WorktreeStatus } from "./lib/api";
+  import { api, desktop, nativeError, onExternalLaunchExited, onJobFinished, onJobProgress, onJobStarted, onOpenPath, onRepoChanged, onRepoError, onUpdateError, onUpdateFound, onUpdateProgress, onUpdateWaitingForPassword, onWindowVisibility, onWorktreeChanged, type AppConfig, type CommitDetail, type FileChange, type FileDiff, type FileDiffSource, type GraphRow, type KnownRepo, type NativeError, type OperationInfo, type RefInfo, type Repository, type StashInfo, type WorktreeStatus } from "./lib/api";
   import { editLaunch, launchClick, resetLaunch, type LaunchPopover } from "./lib/launch";
   import { closeTab, createTab, cycleTabs, MAX_TABS, openTab, restoreTabs, type RepoTab } from "./lib/tabs";
   import { PageCache, PAGE_SIZE, ROW_HEIGHT, pageOffsets, visibleRange } from "./lib/virtual";
   import { formatAheadBehind, formatOperationBanner, operationBannerActions } from "./lib/status";
-  import { snackbarStore, type JobAction, type JobFinishedEvent, type JobStartedEvent, type SnackbarEntry } from "./lib/snackbar";
-  import { branchMenuItems, commitMenuItems, mergeCommitRefLabels, refIcon, stashMenuItems, type MenuItem } from "./lib/menus";
+  import { snackbarStore, type JobAction, type JobFinishedEvent, type JobProgressEvent, type JobStartedEvent, type SnackbarEntry } from "./lib/snackbar";
+  import { branchMenuItems, commitMenuItems, mergeCommitRefLabels, refIcon, stashMenuItems, worktreeMenuItems, type MenuItem } from "./lib/menus";
   import { safeRefLabel } from "./lib/display";
   import { validateBranchName } from "./lib/refnames";
   import { formatRelativeDate, indexStashes, placeVisibleStashes } from "./lib/stashes";
   import { updateStore, type UpdateSnackbarEntry } from "./lib/update";
   import { createAutoFetchDebouncer, type AutoFetchReason } from "./lib/autoFetch";
   import { beginBackgroundFetch, finishFetch } from "./lib/autoFetchStatus";
-  import { canCommit, groupWorktreeFiles, hasWorktreeChanges, selectFile, summaryTone, worktreeFileCount } from "./lib/worktree";
+  import { canCommit, discardConfirmationText, discardDisabled, groupWorktreeFiles, hasWorktreeChanges, selectFile, shouldConfirmDiscard, summaryTone, worktreeFileCount } from "./lib/worktree";
   import { terminalButtonEmoji, terminalEmojis, terminalSettingChoice, terminalToggleShortcut } from "./lib/terminal";
   import { createLaunchSpinner, type LaunchButton, type LaunchCompletion } from "./lib/launchSpinner";
+  import {
+    clampColumnWidths,
+    clampDetailsWidth,
+    clampSidebarWidth,
+    keyboardColumnStep,
+    resetColumnWidth,
+    responsiveColumnDefaults,
+    type ColumnName,
+    type ColumnWidths,
+  } from "./lib/columns";
 
-  type MenuTarget = { kind: "ref"; ref: RefInfo } | { kind: "commit"; oid: string } | { kind: "stash"; stash: StashInfo } | { kind: "worktree"; file: FileChange; staged: boolean };
+  type MenuTarget = { kind: "ref"; ref: RefInfo } | { kind: "commit"; oid: string } | { kind: "stash"; stash: StashInfo } | { kind: "worktree"; file: FileChange; staged: boolean; paths: string[] };
+  type DiscardConfirmation = { repoId: string; files: FileChange[]; all: boolean; truncated: boolean; dontAskAgain: boolean };
   type PromptState = { kind: "create" | "rename"; x: number; y: number; ref?: RefInfo; oid: string; name: string; checkout: boolean; message: string };
+  type ColumnDrag = {
+    column: ColumnName;
+    pointerId: number;
+    startX: number;
+    startWidths: ColumnWidths;
+    pendingX: number;
+  };
   const WIP_SELECTION = "__worktree__";
 
   let tabs = $state<RepoTab[]>([]);
   let activePath = $state<string | null>(null);
   let knownRepos = $state<KnownRepo[]>([]);
+  let projectsDir = $state("");
+  let githubDialogMode = $state<"clone" | "create" | "publish" | null>(null);
   let launchCommands = $state<Record<string, string>>({});
   let activeTab = $derived(tabs.find(tab => tab.path === activePath) ?? null);
   let repository = $state<Repository | null>(null);
   let refs = $state<RefInfo[]>([]);
+  let hasRemotes = $state(false);
   let stashes = $state<StashInfo[]>([]);
   let worktreeStatus = $state<WorktreeStatus | null>(null);
   let draftSummary = $state("");
@@ -59,6 +81,7 @@
   let launchModes = $state<Record<string, "builtin" | "external">>({});
   let externalTerminal = $state<string | null>(null);
   let externalTerminalEmoji = $state<string | null>(null);
+  let confirmDiscardSingle = $state(true);
   let externalTerminalChoices = $state<string[]>([]);
   let externalTerminalSettingsOpen = $state(false);
   let customTerminalOpen = $state(false);
@@ -70,6 +93,7 @@
   let terminalPanelModulePromise: Promise<typeof import("./TerminalPanel.svelte")> | null = null;
   let terminalRequestId = 0;
   let forceConfirmation = $state<{ repoId: string; branch: string; remote: string } | null>(null);
+  let discardConfirmation = $state<DiscardConfirmation | null>(null);
   let contextMenu = $state<{ x: number; y: number; target: MenuTarget } | null>(null);
   let inlinePrompt = $state<PromptState | null>(null);
   let remoteCheckoutPrompt = $state<{ local: RefInfo; remote: RefInfo; x: number; y: number } | null>(null);
@@ -86,6 +110,8 @@
   let detailLoading = $state(false);
   let fileDiff = $state<FileDiff | null>(null);
   let fileDiffSource = $state<FileDiffSource | null>(null);
+  let fileDiffPath = $state<string | null>(null);
+  let fileDiffOldPath = $state<string | null>(null);
   let fileDiffLoading = $state(false);
   let fileDiffError = $state<string | null>(null);
   let fileDiffRequest = 0;
@@ -97,6 +123,14 @@
   let viewportHeight = $state(600);
   let windowVisible = $state(true);
   let viewport: HTMLDivElement;
+  let workspaceElement: HTMLDivElement;
+  let windowWidth = $state(window.innerWidth);
+  let columnWidths = $state(responsiveColumnDefaults(window.innerWidth));
+  let columnsInitialized = $state(!desktop);
+  let columnWidthsPersisted = $state(false);
+  let columnDrag: ColumnDrag | null = null;
+  let columnDragFrame = 0;
+  let columnSaveTimer: ReturnType<typeof setTimeout>;
   let revision = $state(0);
   let generation = 0;
   let eventGeneration = 0;
@@ -132,15 +166,27 @@
   const worktreeGroups = $derived(groupWorktreeFiles(worktreeStatus));
   const unstagedFiles = $derived(worktreeGroups.unstaged);
   const stagedFiles = $derived(worktreeGroups.staged);
+  const discardableFiles = $derived(unstagedFiles.filter(file => file.kind !== "conflicted"));
+  const fileDiffSourceLabel = $derived.by(() => {
+    if (!fileDiffSource) return "";
+    if (fileDiffSource.kind === "commit") return `Commit ${fileDiffSource.oid.slice(0, 7)}`;
+    return fileDiffSource.kind === "worktree_staged" ? "Staged changes" : "Unstaged changes";
+  });
   const contextItems = $derived.by(() => {
     if (!contextMenu) return [];
     if (contextMenu.target.kind === "stash") return stashMenuItems(activeRepoRunning, operation !== null);
     if (contextMenu.target.kind === "worktree") {
-      return [
-        { id: contextMenu.target.staged ? "unstage-file" : "stage-file", label: contextMenu.target.staged ? "Unstage" : "Stage", disabled: activeRepoMutationsDisabled },
-        { id: "copy-path", label: "Copy path" },
-        { id: "open-file-in-vscode", label: "Open in VSCode" },
-      ];
+      const discardCount = contextMenu.target.staged
+        ? 0
+        : contextMenu.target.paths.filter(path =>
+          unstagedFiles.some(file => file.path === path && !discardDisabled(file, false)),
+        ).length;
+      return worktreeMenuItems(
+        contextMenu.target.file,
+        contextMenu.target.staged,
+        activeRepoMutationsDisabled,
+        discardCount,
+      );
     }
     if (contextMenu.target.kind === "commit") {
       return commitMenuItems({
@@ -181,6 +227,10 @@
     Array.from(stashIndex.values()).reduce((maximum, group) => Math.max(maximum, group.length), 0),
   );
   const graphWidth = $derived(graphLaneWidth + (maxStashStack ? 18 + maxStashStack * 14 : 0));
+  $effect(() => {
+    if (!columnsInitialized || columnWidthsPersisted) return;
+    applyColumnWidths(responsiveColumnDefaults(windowWidth));
+  });
   const stashPlacements = $derived(placeVisibleStashes(
     stashIndex,
     visibleRows,
@@ -225,9 +275,11 @@
 
   function activateView(tab: RepoTab | undefined) {
     closeFileDiff();
+    discardConfirmation = null;
     amendRequest += 1;
     repository = tab?.repository ?? null;
     refs = tab?.refs ?? [];
+    hasRemotes = tab?.hasRemotes ?? false;
     stashes = tab?.stashes ?? [];
     worktreeStatus = tab?.worktreeStatus ?? tab?.repository?.worktree_status ?? null;
     draftSummary = tab?.draftSummary ?? "";
@@ -272,6 +324,146 @@
       void api.setOpenTabs(tabs.map(tab => tab.path), activePath)
         .catch(failure => { error = nativeError(failure); });
     }, 500);
+  }
+
+  function applyColumnWidths(widths: ColumnWidths) {
+    const rounded = {
+      sidebar: Math.round(widths.sidebar),
+      details: Math.round(widths.details),
+    };
+    columnWidths = rounded;
+    workspaceElement?.style.setProperty("--sidebar-width", `${rounded.sidebar}px`);
+    workspaceElement?.style.setProperty("--details-width", `${rounded.details}px`);
+  }
+
+  function scheduleColumnWidthsSave() {
+    if (!desktop || !columnsInitialized) return;
+    clearTimeout(columnSaveTimer);
+    columnSaveTimer = setTimeout(() => {
+      void api.setColumnWidths(columnWidths.sidebar, columnWidths.details)
+        .catch(failure => { error = nativeError(failure); });
+    }, 300);
+  }
+
+  function sidebarWidthMaximum() {
+    return clampSidebarWidth(480, windowWidth, columnWidths.details);
+  }
+
+  function detailsWidthMaximum() {
+    return Math.max(250, windowWidth - columnWidths.sidebar - 340);
+  }
+
+  function onColumnWindowResize() {
+    const nextWindowWidth = window.innerWidth;
+    windowWidth = nextWindowWidth;
+    const nextWidths = columnWidthsPersisted
+      ? clampColumnWidths(columnWidths, nextWindowWidth)
+      : responsiveColumnDefaults(nextWindowWidth);
+    const changed = nextWidths.sidebar !== columnWidths.sidebar
+      || nextWidths.details !== columnWidths.details;
+    if (changed) {
+      applyColumnWidths(nextWidths);
+      if (columnWidthsPersisted) scheduleColumnWidthsSave();
+    }
+  }
+
+  function updateColumnDrag(drag: ColumnDrag, clientX: number) {
+    const delta = clientX - drag.startX;
+    const widths = drag.column === "sidebar"
+      ? {
+          ...drag.startWidths,
+          sidebar: clampSidebarWidth(
+            drag.startWidths.sidebar + delta,
+            windowWidth,
+            drag.startWidths.details,
+          ),
+        }
+      : {
+          ...drag.startWidths,
+          details: clampDetailsWidth(
+            drag.startWidths.details - delta,
+            windowWidth,
+            drag.startWidths.sidebar,
+          ),
+        };
+    applyColumnWidths(widths);
+  }
+
+  function startColumnDrag(event: PointerEvent, column: ColumnName) {
+    if (!columnsInitialized || event.button !== 0) return;
+    event.preventDefault();
+    const target = event.currentTarget as HTMLElement;
+    columnDrag = {
+      column,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startWidths: { ...columnWidths },
+      pendingX: event.clientX,
+    };
+    columnWidthsPersisted = true;
+    workspaceElement.classList.add("is-resizing-columns");
+    target.setPointerCapture(event.pointerId);
+  }
+
+  function moveColumnDrag(event: PointerEvent) {
+    if (!columnDrag || event.pointerId !== columnDrag.pointerId) return;
+    columnDrag.pendingX = event.clientX;
+    if (columnDragFrame) return;
+    columnDragFrame = requestAnimationFrame(() => {
+      columnDragFrame = 0;
+      if (columnDrag) updateColumnDrag(columnDrag, columnDrag.pendingX);
+    });
+  }
+
+  function finishColumnDrag(event: PointerEvent) {
+    if (!columnDrag || event.pointerId !== columnDrag.pointerId) return;
+    columnDrag.pendingX = event.clientX;
+    if (columnDragFrame) {
+      cancelAnimationFrame(columnDragFrame);
+      columnDragFrame = 0;
+    }
+    updateColumnDrag(columnDrag, columnDrag.pendingX);
+    columnDrag = null;
+    workspaceElement.classList.remove("is-resizing-columns");
+    scheduleColumnWidthsSave();
+  }
+
+  function resetWorkspaceColumn(column: ColumnName) {
+    if (!columnsInitialized) return;
+    applyColumnWidths(resetColumnWidth(
+      column,
+      columnWidths,
+      windowWidth,
+    ));
+    columnWidthsPersisted = true;
+    scheduleColumnWidthsSave();
+  }
+
+  function handleColumnKeydown(event: KeyboardEvent, column: ColumnName) {
+    if (!columnsInitialized || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const step = keyboardColumnStep(event.shiftKey);
+    const widths = column === "sidebar"
+      ? {
+          ...columnWidths,
+          sidebar: clampSidebarWidth(
+            columnWidths.sidebar + (event.key === "ArrowRight" ? step : -step),
+            windowWidth,
+            columnWidths.details,
+          ),
+        }
+      : {
+          ...columnWidths,
+          details: clampDetailsWidth(
+            columnWidths.details + (event.key === "ArrowLeft" ? step : -step),
+            windowWidth,
+            columnWidths.sidebar,
+          ),
+        };
+    applyColumnWidths(widths);
+    columnWidthsPersisted = true;
+    scheduleColumnWidthsSave();
   }
 
   function focusTab(path: string) {
@@ -335,6 +527,7 @@
       }
       opened = null;
       tab.refs = loaded.refs;
+      tab.hasRemotes = loaded.has_remotes;
       tab.stashes = loaded.stashes;
       tab.generation = loaded.generation;
       tab.eventGeneration = loaded.generation;
@@ -359,6 +552,7 @@
         if (activePath === openingPath || activePath === tab.path) {
           repository = null;
           refs = [];
+          hasRemotes = false;
           stashes = [];
           opening = false;
         }
@@ -456,16 +650,26 @@
       await Promise.all(tabs.map(tab => openRepositoryTab(tab, false)));
     } catch (failure) {
       initialized = true;
+      columnsInitialized = true;
       error = nativeError(failure);
     }
   }
 
   function applyConfig(config: AppConfig) {
     knownRepos = config.repos;
+    projectsDir = config.projects_dir;
     launchCommands = config.launch_commands ?? {};
     launchModes = config.launch_modes ?? {};
     externalTerminal = config.external_terminal ?? null;
     externalTerminalEmoji = config.external_terminal_emoji ?? null;
+    confirmDiscardSingle = config.confirm_discard_single;
+    columnWidthsPersisted = config.sidebar_width != null || config.details_width != null;
+    const defaults = responsiveColumnDefaults(windowWidth);
+    applyColumnWidths(clampColumnWidths({
+      sidebar: config.sidebar_width ?? defaults.sidebar,
+      details: config.details_width ?? defaults.details,
+    }, windowWidth));
+    columnsInitialized = true;
   }
 
   async function loadTerminalPanel() {
@@ -613,6 +817,48 @@
     await enqueueCustom("unstage", "Unstage all changes", repoId => api.unstageAll(repoId));
   }
 
+  async function requestDiscard(paths: string[], all = false) {
+    if (!repository || !worktreeStatus || activeRepoMutationsDisabled) return;
+    const requested = new Set(paths);
+    const files = all
+      ? discardableFiles
+      : unstagedFiles.filter(file => requested.has(file.path) && file.kind !== "conflicted");
+    if (!files.length) return;
+    if (!shouldConfirmDiscard(files.length, all, confirmDiscardSingle)) {
+      await enqueueCustom("discard", "Discard 1 file", repoId =>
+        api.discardPaths(repoId, [files[0].path]),
+      );
+      return;
+    }
+    discardConfirmation = {
+      repoId: repository.repo_id,
+      files,
+      all,
+      truncated: all && worktreeStatus.truncated,
+      dontAskAgain: false,
+    };
+  }
+
+  async function confirmDiscardChanges() {
+    const prompt = discardConfirmation;
+    if (!prompt || repository?.repo_id !== prompt.repoId || activeRepoMutationsDisabled) return;
+    discardConfirmation = null;
+    if (!prompt.all && prompt.files.length === 1 && prompt.dontAskAgain) {
+      confirmDiscardSingle = false;
+      void api.setConfirmDiscardSingle(false).catch(failure => {
+        showOperationError(repository!, "config", "Save discard preference", failure);
+      });
+    }
+    const paths = prompt.files.map(file => file.path);
+    const label = prompt.all
+      ? `Discard all ${paths.length} unstaged files`
+      : `Discard ${paths.length} file${paths.length === 1 ? "" : "s"}`;
+    await enqueueCustom("discard", label, repoId => prompt.all
+      ? api.discardAllUnstaged(repoId, paths)
+      : api.discardPaths(repoId, paths),
+    );
+  }
+
   function chooseWorktreeFile(files: FileChange[], event: MouseEvent, file: FileChange) {
     selectedWorktreeFiles = selectFile(
       files,
@@ -624,10 +870,42 @@
     saveActiveTab();
   }
 
+  function navigateFileDiff(
+    event: KeyboardEvent,
+    files: Array<{ path: string; old_path: string | null }>,
+    index: number,
+    source: FileDiffSource,
+  ) {
+    const direction = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+    const nextIndex = index + direction;
+    const next = files[nextIndex];
+    if (!direction || !next) return;
+    event.preventDefault();
+
+    const list = (event.currentTarget as HTMLElement).closest(".virtual-list");
+    if (list instanceof HTMLElement) {
+      const itemTop = nextIndex * 36;
+      const itemBottom = itemTop + 36;
+      const shouldScroll = itemTop < list.scrollTop || itemBottom > list.scrollTop + list.clientHeight;
+      if (shouldScroll) list.scrollTop = itemTop < list.scrollTop ? itemTop : itemBottom - list.clientHeight;
+      const focusNext = () => list.querySelector<HTMLElement>(`[data-file-index="${nextIndex}"]`)?.focus();
+      if (shouldScroll) requestAnimationFrame(focusNext);
+      else focusNext();
+    }
+
+    if (source.kind !== "commit") {
+      selectedWorktreeFiles = [next.path];
+      saveActiveTab();
+    }
+    void openFileDiff(next.path, source, next.old_path);
+  }
+
   function closeFileDiff() {
     fileDiffRequest++;
     fileDiff = null;
     fileDiffSource = null;
+    fileDiffPath = null;
+    fileDiffOldPath = null;
     fileDiffLoading = false;
     fileDiffError = null;
   }
@@ -643,6 +921,8 @@
     const request = ++fileDiffRequest;
     fileDiff = null;
     fileDiffSource = source;
+    fileDiffPath = path;
+    fileDiffOldPath = oldPath;
     fileDiffLoading = true;
     fileDiffError = null;
     try {
@@ -733,6 +1013,7 @@
       const result = await api.refs(repoId);
       if (token !== epoch || repository?.repo_id !== repoId) return;
       refs = result.refs;
+      hasRemotes = result.has_remotes;
       stashes = result.stashes;
       operation = result.operation;
       conflictedFiles = result.conflicted_files;
@@ -744,6 +1025,7 @@
       const tab = tabs.find(item => item.repository?.repo_id === repoId);
       if (tab) {
         tab.refs = result.refs;
+        tab.hasRemotes = result.has_remotes;
         tab.stashes = result.stashes;
         tab.staleGeneration = 0;
       }
@@ -820,6 +1102,11 @@
   }
 
   function handleShortcut(event: KeyboardEvent) {
+    if (event.key === "Escape" && fileDiffSource) {
+      event.preventDefault();
+      closeFileDiff();
+      return;
+    }
     if (terminalToggleShortcut(event)) {
       event.preventDefault();
       void toggleTerminalPanel();
@@ -861,6 +1148,12 @@
       runningRepoIds = [...new Set(runningJobs.values())];
     }
     snackbarStore.jobFinished(event, repositoryNameFor(event.repo_id));
+    if (event.kind === "discard" && event.ok && fileDiffSource?.kind === "worktree_unstaged") {
+      const paths = Array.isArray(event.action?.payload?.paths)
+        ? event.action.payload.paths.map(String)
+        : [];
+      if (fileDiffPath && paths.includes(fileDiffPath)) closeFileDiff();
+    }
     const fetchState = finishFetch(
       { fetchingRepoIds: backgroundFetchingRepoIds, warnings: fetchWarnings },
       event,
@@ -881,6 +1174,10 @@
         }
       }
     }
+  }
+
+  function updateJobProgress(event: JobProgressEvent) {
+    snackbarStore.jobProgress(event);
   }
 
   function showOperationError(repo: Repository, kind: string, label: string, failure: unknown) {
@@ -1248,6 +1545,13 @@
     remoteCheckoutPrompt = null;
   }
 
+  function showWorktreeContextMenu(event: MouseEvent, file: FileChange, staged: boolean) {
+    const paths = !staged && selectedWorktreeFiles.includes(file.path)
+      ? selectedWorktreeFiles.filter(path => unstagedFiles.some(candidate => candidate.path === path))
+      : [file.path];
+    showContextMenu(event, { kind: "worktree", file, staged, paths });
+  }
+
   function counterpartFor(ref: RefInfo) {
     if (ref.kind === "local") {
       return refs.find(candidate => candidate.kind === "remote" && candidate.name.endsWith(`/${ref.name}`));
@@ -1330,6 +1634,7 @@
     if (target.kind === "worktree") {
       if (id === "stage-file") await runStage([target.file.path]);
       else if (id === "unstage-file") await runUnstage([target.file.path]);
+      else if (id === "discard-file") await requestDiscard(target.paths);
       else if (id === "copy-path") await navigator.clipboard.writeText(target.file.path).catch(() => {});
       else if (id === "open-file-in-vscode") await api.openInVSCode(repository.repo_id).catch(failure => {
         showOperationError(repository!, "open-in-vscode", "Open in VSCode", failure);
@@ -1434,7 +1739,33 @@
   }
 
   async function followUpAction(action: JobAction, entry: SnackbarEntry) {
-    if (action.kind === "push") {
+    if (action.kind === "undo_discard") {
+      const stashes = Array.isArray(action.payload?.stashes)
+        ? action.payload.stashes.filter((stash): stash is string =>
+          typeof stash === "string" && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(stash),
+        )
+        : [];
+      const patches = Array.isArray(action.payload?.patches)
+        ? action.payload.patches.filter((patch): patch is string =>
+          typeof patch === "string" && /^[0-9a-f]{16,64}$/i.test(patch),
+        )
+        : [];
+      const target = tabs.find(tab => tab.repository?.repo_id === entry.repo_id)?.repository;
+      if (!target || (!stashes.length && !patches.length)) {
+        snackbarStore.dismiss(entry.job_id);
+        return;
+      }
+      if (runningRepoIds.includes(target.repo_id) || requestingRepoIds.includes(target.repo_id)) return;
+      snackbarStore.dismiss(entry.job_id);
+      requestingRepoIds = [...new Set([...requestingRepoIds, target.repo_id])];
+      try {
+        await api.undoDiscard(target.repo_id, stashes, patches);
+      } catch (failure) {
+        showOperationError(target, "discard-undo", "Undo discard", failure);
+      } finally {
+        requestingRepoIds = requestingRepoIds.filter(repoId => repoId !== target.repo_id);
+      }
+    } else if (action.kind === "push") {
       const branch = String(action.payload?.branch ?? "");
       const target = tabs.find(tab => tab.repository?.repo_id === entry.repo_id)?.repository;
       if (branch && target) {
@@ -1560,6 +1891,7 @@
     document.addEventListener("visibilitychange", onDocumentVisibility);
     window.addEventListener("focus", onWindowFocus);
     window.addEventListener("blur", onWindowBlur);
+    window.addEventListener("resize", onColumnWindowResize);
     const unsubscribeLaunchSpinner = launchSpinner.subscribe(buttons => {
       const appNames = { ...launchSpinnerAppNames };
       for (const button of ["external-terminal", "vscode", "launch"] as const) {
@@ -1570,6 +1902,7 @@
     });
     let unlistenJobStarted: (() => void) | undefined;
     let unlistenJobFinished: (() => void) | undefined;
+    let unlistenJobProgress: (() => void) | undefined;
     let unlistenUpdateFound: (() => void) | undefined;
     let unlistenUpdateProgress: (() => void) | undefined;
     let unlistenUpdateWaitingForPassword: (() => void) | undefined;
@@ -1593,6 +1926,10 @@
     void onJobFinished(finishJob).then(unlisten => {
       if (disposed) unlisten();
       else unlistenJobFinished = unlisten;
+    }).catch(failure => { error = nativeError(failure); });
+    void onJobProgress(updateJobProgress).then(unlisten => {
+      if (disposed) unlisten();
+      else unlistenJobProgress = unlisten;
     }).catch(failure => { error = nativeError(failure); });
     void onExternalLaunchExited(reportExternalLaunchExit).then(unlisten => {
       if (disposed) unlisten();
@@ -1634,13 +1971,17 @@
         updateWindowVisibility(await api.windowVisible());
       }
     }).catch(failure => { error = nativeError(failure); });
-    const observer = new ResizeObserver(() => { viewportHeight = viewport.clientHeight; });
+    const observer = new ResizeObserver(() => {
+      if (viewport.clientHeight > 0) viewportHeight = viewport.clientHeight;
+    });
     observer.observe(viewport);
     viewportHeight = viewport.clientHeight;
+    onColumnWindowResize();
     if (desktop) void restoreConfig();
     return () => {
       disposed = true;
       clearTimeout(persistTimer);
+      clearTimeout(columnSaveTimer);
       unlistenChanged?.();
       unlistenError?.();
       unlistenOpenPath?.();
@@ -1650,16 +1991,20 @@
       document.removeEventListener("visibilitychange", onDocumentVisibility);
       window.removeEventListener("focus", onWindowFocus);
       window.removeEventListener("blur", onWindowBlur);
+      window.removeEventListener("resize", onColumnWindowResize);
       unsubscribeLaunchSpinner();
       clearTimeout(worktreeRefreshTimer);
       autoFetchDebouncer.cancel();
       unlistenJobStarted?.();
       unlistenJobFinished?.();
+      unlistenJobProgress?.();
       unlistenUpdateFound?.();
       unlistenUpdateProgress?.();
       unlistenUpdateWaitingForPassword?.();
       unlistenUpdateError?.();
       observer.disconnect();
+      if (columnDragFrame) cancelAnimationFrame(columnDragFrame);
+      workspaceElement?.classList.remove("is-resizing-columns");
       ++epoch; ++selectionEpoch;
       for (const tab of tabs) {
         if (tab.repository) void api.close(tab.repository.repo_id).catch(() => {});
@@ -1671,9 +2016,21 @@
 <svelte:window onkeydown={handleShortcut} />
 <svelte:head><title>{repository ? `${repository.name} · Gitreal` : "Gitreal — Repository explorer"}</title></svelte:head>
 
-<div class="workspace" class:diff-open={fileDiffSource !== null}>
+<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (The focusable separator supports pointer and keyboard resizing.) -->
+<div
+  bind:this={workspaceElement}
+  class="workspace"
+  class:diff-open={fileDiffSource !== null}
+  class:terminal-open={terminalPanelOpen}
+  style:--sidebar-width="{columnWidths.sidebar}px"
+  style:--details-width="{columnWidths.details}px"
+  style:--terminal-panel-height="{terminalPanelHeight}px"
+>
   <header class="topbar">
     <div class="brand"><span class="brand-mark">⑂</span> gitreal<span class="brand-caption">REPOSITORY EXPLORER</span></div>
+    {#if repository && !hasRemotes}
+      <button class="publish-github-button" onclick={() => { githubDialogMode = "publish"; }}>Publish to GitHub…</button>
+    {/if}
     {#if activeRepoRunning}<div class="job-indicator"><span class="snackbar-spinner"></span> Git operation running</div>{/if}
   </header>
 
@@ -1686,10 +2043,50 @@
     onClose={closeRepositoryTab}
     onOpenKnown={(path) => openTabPath(path, true)}
     onOpenFolder={chooseRepository}
+    onOpenGithub={(mode) => { githubDialogMode = mode; }}
     onCycle={cycleTabsInOrder}
   />
 
-  <aside class="sidebar">
+  <div class="file-diff-main">
+    {#if fileDiffSource}
+      <FileDiffView
+        diff={fileDiff}
+        path={fileDiffPath ?? "File diff"}
+        oldPath={fileDiffOldPath}
+        sourceLabel={fileDiffSourceLabel}
+        loading={fileDiffLoading}
+        error={fileDiffError}
+        onClose={closeFileDiff}
+        onShowAnyway={() => {
+          if (fileDiff && fileDiffSource) {
+            void openFileDiff(fileDiff.path, fileDiffSource, fileDiff.old_path, true);
+          }
+        }}
+      />
+    {/if}
+  </div>
+
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (The focusable separator supports pointer and keyboard resizing.) -->
+  <div
+    class="column-splitter sidebar-splitter"
+    role="separator"
+    aria-orientation="vertical"
+    aria-label="Resize sidebar"
+    aria-controls="sidebar-panel"
+    aria-valuenow={columnWidths.sidebar}
+    aria-valuemin={160}
+    aria-valuemax={sidebarWidthMaximum()}
+    aria-disabled={!columnsInitialized}
+    tabindex={columnsInitialized ? 0 : -1}
+    onpointerdown={(event) => startColumnDrag(event, "sidebar")}
+    onpointermove={moveColumnDrag}
+    onpointerup={finishColumnDrag}
+    onpointercancel={finishColumnDrag}
+    onlostpointercapture={finishColumnDrag}
+    ondblclick={() => resetWorkspaceColumn("sidebar")}
+    onkeydown={(event) => handleColumnKeydown(event, "sidebar")}
+  ></div>
+  <aside id="sidebar-panel" class="sidebar">
     <div class="repository-block">
       <span class="eyebrow">WORKSPACE</span>
       <h1 title={repository?.path ?? activeTab?.path}><span class="repo-icon">▣</span> {repository?.name ?? activeTab?.name ?? "No repository"}</h1>
@@ -1982,51 +2379,54 @@
       {/if}
     </div>
     <footer class="history-footer"><span><span class="status-dot"></span>{repository ? "Live repository history" : "Ready when you are"}</span><span>{total ? `${(Math.floor(scrollTop / ROW_HEIGHT) + 1).toLocaleString()}–${Math.min(total, Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT)).toLocaleString()} of ${total.toLocaleString()}` : "No repository loaded"}</span></footer>
-    {#if TerminalPanelComponent}
-      <TerminalPanelComponent
-        activeRepository={repository}
-        repositories={tabs.flatMap(tab => tab.repository ? [tab.repository] : [])}
-        open={terminalPanelOpen}
-        height={terminalPanelHeight}
-        onHeight={(value) => { terminalPanelHeight = value; }}
-        launchRequest={terminalLaunchRequest}
-      />
-    {/if}
   </main>
 
-  <aside class="details" aria-label="Commit details" aria-busy={detailLoading}>
+  <div
+    class="column-splitter details-splitter"
+    role="separator"
+    aria-orientation="vertical"
+    aria-label="Resize details panel"
+    aria-controls="details-panel"
+    aria-valuenow={columnWidths.details}
+    aria-valuemin={250}
+    aria-valuemax={detailsWidthMaximum()}
+    aria-disabled={!columnsInitialized || windowWidth <= 800}
+    tabindex={columnsInitialized && windowWidth > 800 ? 0 : -1}
+    onpointerdown={(event) => startColumnDrag(event, "details")}
+    onpointermove={moveColumnDrag}
+    onpointerup={finishColumnDrag}
+    onpointercancel={finishColumnDrag}
+    onlostpointercapture={finishColumnDrag}
+    ondblclick={() => resetWorkspaceColumn("details")}
+    onkeydown={(event) => handleColumnKeydown(event, "details")}
+  ></div>
+  <aside id="details-panel" class="details" aria-label="Commit details" aria-busy={detailLoading}>
     <div class="details-heading"><span>{wipSelected ? "WORKTREE CHANGES" : "COMMIT DETAILS"}</span><span class="detail-symbol">{wipSelected ? "✎" : "⌘"}</span></div>
     {#if wipSelected}
-      <div class="worktree-panel" class:showing-file-diff={fileDiffSource !== null && fileDiffSource.kind !== "commit"}>
-        {#if fileDiffSource !== null && fileDiffSource.kind !== "commit"}
-          <FileDiffView diff={fileDiff} loading={fileDiffLoading} error={fileDiffError}
-            onClose={closeFileDiff}
-            onShowAnyway={() => {
-              if (fileDiff && fileDiffSource && fileDiffSource.kind !== "commit") {
-                void openFileDiff(fileDiff.path, fileDiffSource, fileDiff.old_path, true);
-              }
-            }} />
-        {:else}
-          <div class="worktree-files">
+      <div class="worktree-panel">
+        <div class="worktree-files">
         <section>
-          <div class="paths-heading"><span class="eyebrow">Unstaged Files ({unstagedFiles.length})</span><button disabled={!unstagedFiles.length || activeRepoMutationsDisabled} onclick={() => runStageAll()}>Stage All Changes</button></div>
+          <div class="paths-heading"><span class="eyebrow">Unstaged Files ({unstagedFiles.length})</span><div class="paths-actions"><button disabled={!unstagedFiles.length || activeRepoMutationsDisabled} onclick={() => runStageAll()}>Stage All Changes</button><button class="discard-all" disabled={!discardableFiles.length || activeRepoMutationsDisabled} onclick={() => { void requestDiscard(discardableFiles.map(file => file.path), true); }}>Discard All…</button></div></div>
           {#if unstagedFiles.length}
             <VirtualList items={unstagedFiles} maxHeight={220}>
-              {#snippet children(file)}
-                <div class="worktree-file" class:selected={selectedWorktreeFiles.includes(file.path)}
+              {#snippet children(file, index)}
+                <div class="worktree-file" data-file-index={index}
+                  class:selected={selectedWorktreeFiles.includes(file.path) || (fileDiffSource?.kind === "worktree_unstaged" && fileDiffPath === file.path)}
                   role="button" tabindex="0"
                   title={safeRefLabel(file.path)}
-                  onclick={(event) => { chooseWorktreeFile(unstagedFiles, event, file); void openFileDiff(file.path, { kind: "worktree_unstaged" }, file.old_path); }}
+                  onclick={(event) => { event.currentTarget.focus(); chooseWorktreeFile(unstagedFiles, event, file); void openFileDiff(file.path, { kind: "worktree_unstaged" }, file.old_path); }}
                   ondblclick={(event) => { event.preventDefault(); void runStage([file.path]); }}
                   onkeydown={(event) => {
-                    if (event.key === "Enter" || event.key === " ") {
+                    if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+                      navigateFileDiff(event, unstagedFiles, index, { kind: "worktree_unstaged" });
+                    } else if (event.key === "Enter" || event.key === " ") {
                       event.preventDefault();
                       void openFileDiff(file.path, { kind: "worktree_unstaged" }, file.old_path);
                     }
                   }}
-                  oncontextmenu={(event) => showContextMenu(event, { kind: "worktree", file, staged: false })}>
+                  oncontextmenu={(event) => showWorktreeContextMenu(event, file, false)}>
                   <span class="file-status" class:added={file.kind === "added" || file.kind === "untracked"} class:deleted={file.kind === "deleted"}>{file.kind.slice(0, 1).toUpperCase()}</span>
-                  <span class="truncate">{safeRefLabel(file.path)}</span><button class="file-action" disabled={activeRepoMutationsDisabled} onclick={(event) => { event.stopPropagation(); void runStage([file.path]); }}>Stage</button>
+                  <span class="truncate">{safeRefLabel(file.path)}</span><button class="file-action" disabled={activeRepoMutationsDisabled} onclick={(event) => { event.stopPropagation(); void runStage([file.path]); }}>Stage</button><button class="file-action discard-action" aria-label="Discard changes" disabled={discardDisabled(file, activeRepoMutationsDisabled)} title={file.kind === "conflicted" ? "Resolve or abort the merge first" : discardDisabled(file, false) ? "This change kind cannot be discarded" : "Discard changes…"} onclick={(event) => { event.stopPropagation(); void requestDiscard([file.path]); }}>🗑 Discard</button>
                 </div>
               {/snippet}
             </VirtualList>
@@ -2036,19 +2436,22 @@
           <div class="paths-heading"><span class="eyebrow">Staged Files ({stagedFiles.length})</span><button disabled={!stagedFiles.length || activeRepoMutationsDisabled} onclick={() => runUnstageAll()}>Unstage All</button></div>
           {#if stagedFiles.length}
             <VirtualList items={stagedFiles} maxHeight={220}>
-              {#snippet children(file)}
-                <div class="worktree-file" class:selected={selectedWorktreeFiles.includes(file.path)}
+              {#snippet children(file, index)}
+                <div class="worktree-file" data-file-index={index}
+                  class:selected={selectedWorktreeFiles.includes(file.path) || (fileDiffSource?.kind === "worktree_staged" && fileDiffPath === file.path)}
                   role="button" tabindex="0"
                   title={safeRefLabel(file.path)}
-                  onclick={(event) => { chooseWorktreeFile(stagedFiles, event, file); void openFileDiff(file.path, { kind: "worktree_staged" }, file.old_path); }}
+                  onclick={(event) => { event.currentTarget.focus(); chooseWorktreeFile(stagedFiles, event, file); void openFileDiff(file.path, { kind: "worktree_staged" }, file.old_path); }}
                   ondblclick={(event) => { event.preventDefault(); void runUnstage([file.path]); }}
                   onkeydown={(event) => {
-                    if (event.key === "Enter" || event.key === " ") {
+                    if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+                      navigateFileDiff(event, stagedFiles, index, { kind: "worktree_staged" });
+                    } else if (event.key === "Enter" || event.key === " ") {
                       event.preventDefault();
                       void openFileDiff(file.path, { kind: "worktree_staged" }, file.old_path);
                     }
                   }}
-                  oncontextmenu={(event) => showContextMenu(event, { kind: "worktree", file, staged: true })}>
+                  oncontextmenu={(event) => showWorktreeContextMenu(event, file, true)}>
                   <span class="file-status" class:added={file.kind === "added"} class:deleted={file.kind === "deleted"}>{file.kind.slice(0, 1).toUpperCase()}</span>
                   <span class="truncate">{safeRefLabel(file.path)}</span><button class="file-action" disabled={activeRepoMutationsDisabled} onclick={(event) => { event.stopPropagation(); void runUnstage([file.path]); }}>Unstage</button>
                 </div>
@@ -2057,8 +2460,7 @@
           {:else}<p class="root-label">No staged files</p>{/if}
         </section>
         {#if worktreeStatus?.truncated}<p class="worktree-truncated">Showing the first 5,000 changed entries.</p>{/if}
-          </div>
-        {/if}
+        </div>
         <section class="commit-form">
           <label class="eyebrow" for="commit-summary">Commit summary</label>
           <input id="commit-summary" class:warning={summaryCounterTone === "warning"} class:error={summaryCounterTone === "error"}
@@ -2069,16 +2471,6 @@
           <label class="amend-option"><input type="checkbox" checked={amend} disabled={!refs.some(ref => ref.is_head && ref.target) || activeRepoMutationsDisabled} onchange={(event) => { void toggleAmend(event.currentTarget.checked); }} /> Amend previous commit</label>
           <button class="commit-button" disabled={!commitEnabled || activeRepoMutationsDisabled} onclick={() => runCommit()}>Commit {stagedFiles.length} file{stagedFiles.length === 1 ? "" : "s"}</button>
         </section>
-      </div>
-    {:else if fileDiffSource?.kind === "commit"}
-      <div class="commit-file-diff">
-        <FileDiffView diff={fileDiff} loading={fileDiffLoading} error={fileDiffError}
-          onClose={closeFileDiff}
-          onShowAnyway={() => {
-            if (fileDiff && fileDiffSource?.kind === "commit") {
-              void openFileDiff(fileDiff.path, fileDiffSource, fileDiff.old_path, true);
-            }
-          }} />
       </div>
     {:else if detailLoading}
       <div class="details-empty"><span class="details-icon">◷</span><h3>Loading commit…</h3></div>
@@ -2099,8 +2491,15 @@
         </div>
         <div class="paths-heading"><span class="eyebrow">CHANGED FILES</span><span class="count">{detail.changed_paths.length}</span></div>
         <VirtualList items={detail.changed_paths} maxHeight={360}>
-          {#snippet children(change)}<button class="changed-path" title={safeRefLabel(change.old_path ? `${change.old_path} → ${change.path}` : change.path)}
-            onclick={() => { void openFileDiff(change.path, { kind: "commit", oid: detail!.commit_id }, change.old_path); }}>
+          {#snippet children(change, index)}<button class="changed-path" data-file-index={index}
+            class:selected={fileDiffSource?.kind === "commit" && fileDiffSource.oid === detail?.commit_id && fileDiffPath === change.path}
+            title={safeRefLabel(change.old_path ? `${change.old_path} → ${change.path}` : change.path)}
+            onclick={() => { void openFileDiff(change.path, { kind: "commit", oid: detail!.commit_id }, change.old_path); }}
+            onkeydown={(event) => {
+              if (detail && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+                navigateFileDiff(event, detail.changed_paths, index, { kind: "commit", oid: detail.commit_id });
+              }
+            }}>
             <span class="file-status" class:added={change.status === "added"} class:deleted={change.status === "deleted"}>{change.status.slice(0, 1).toUpperCase()}</span><span class="truncate">{safeRefLabel(change.path)}</span>
           </button>{/snippet}
         </VirtualList>
@@ -2110,7 +2509,35 @@
       <div class="details-empty"><span class="details-icon">◇</span><h3>The details matter.</h3><p>Select a commit to explore its author, message, parents, and changed files.</p><span class="keyboard-hint">CLICK A COMMIT TO INSPECT</span></div>
     {/if}
   </aside>
-  <Snackbar onAction={followUpAction} onUpdateAction={handleUpdateAction} />
+  {#if TerminalPanelComponent}
+    <div class="terminal-host">
+      <TerminalPanelComponent
+        activeRepository={repository}
+        repositories={tabs.flatMap(tab => tab.repository ? [tab.repository] : [])}
+        open={terminalPanelOpen}
+        height={terminalPanelHeight}
+        onHeight={(value) => { terminalPanelHeight = value; }}
+        launchRequest={terminalLaunchRequest}
+      />
+    </div>
+  {/if}
+  <Snackbar
+    onAction={followUpAction}
+    onUpdateAction={handleUpdateAction}
+    onCancel={(entry) => { void api.cancelGithubJob(entry.repo_id, entry.job_id).catch(failure => { error = nativeError(failure); }); }}
+  />
+  {#if githubDialogMode}
+    <GithubDialog
+      mode={githubDialogMode}
+      {knownRepos}
+      {repository}
+      {projectsDir}
+      onOpen={(path) => { void openTabPath(path, true); }}
+      onClose={() => { githubDialogMode = null; }}
+      onCommitPanel={() => { githubDialogMode = null; selectWip(); }}
+      onProjectsDirChange={(path) => { projectsDir = path; }}
+    />
+  {/if}
   {#if contextMenu}
     <ContextMenu x={contextMenu.x} y={contextMenu.y} items={contextItems} onSelect={selectContextMenuItem} onClose={() => { contextMenu = null; }} />
   {/if}
@@ -2129,6 +2556,29 @@
         <button disabled={activeRepoMutationsDisabled} onclick={() => { const local = remoteCheckoutPrompt!.local; remoteCheckoutPrompt = null; void enqueueCustom("checkout", `Checkout ${safeRefLabel(local.name)}`, repoId => api.checkoutLocal(repoId, local.name)); }}>Checkout local</button>
         <button disabled={activeRepoMutationsDisabled} onclick={() => { const prompt = remoteCheckoutPrompt!; remoteCheckoutPrompt = null; void enqueueCustom("reset-local-to-remote", `Reset ${safeRefLabel(prompt.local.name)} to ${safeRefLabel(prompt.remote.name)}`, repoId => api.resetLocalToRemote(repoId, prompt.local.name, prompt.remote.name, prompt.local.target!)); }}>Reset local to {safeRefLabel(remoteCheckoutPrompt.remote.name)}</button>
         <button onclick={() => { remoteCheckoutPrompt = null; }}>Cancel</button>
+      </div>
+    </div>
+  {/if}
+  {#if discardConfirmation}
+    <div class="discard-confirm-backdrop">
+      <div class="discard-confirm" role="dialog" aria-modal="true" aria-labelledby="discard-title">
+        <h2 id="discard-title">Confirm discard</h2>
+        <p>{discardConfirmationText(discardConfirmation.files, discardConfirmation.all, discardConfirmation.truncated)}</p>
+        <ul>
+          {#each discardConfirmation.files.slice(0, 5) as file (file.path)}
+            <li>{safeRefLabel(file.path)}</li>
+          {/each}
+          {#if discardConfirmation.files.length > 5}
+            <li>and {discardConfirmation.files.length - 5} more</li>
+          {/if}
+        </ul>
+        {#if !discardConfirmation.all && discardConfirmation.files.length === 1}
+          <label class="discard-confirm-check"><input type="checkbox" bind:checked={discardConfirmation.dontAskAgain} /> Don’t ask again for single files</label>
+        {/if}
+        <div>
+          <button onclick={() => { discardConfirmation = null; }}>Cancel</button>
+          <button class="discard-confirm-action" disabled={activeRepoMutationsDisabled} onclick={() => { void confirmDiscardChanges(); }}>Discard</button>
+        </div>
       </div>
     </div>
   {/if}

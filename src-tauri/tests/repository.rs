@@ -233,6 +233,34 @@ fn wait_for_change(
     }
 }
 
+/// Waits for a refresh after `before` whose state satisfies `settled`. A git command
+/// that writes several files (e.g. `rebase-merge/*`) can trigger a refresh that
+/// observes it half-way, so keep waiting for later refreshes until the state settles.
+fn wait_for_settled(
+    backend: &Backend,
+    repo_id: &str,
+    events: &mpsc::Receiver<RecordedEvent>,
+    before: u64,
+    settled: impl Fn(&RefsResponse) -> bool,
+) -> RefsResponse {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut refs = wait_for_change(backend, repo_id, events, before);
+    while !settled(&refs) {
+        let current = backend.get_refs(repo_id).unwrap();
+        if settled(&current) {
+            return current;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "repository state never settled; last state: operation {:?}, conflicted files {}",
+            refs.operation,
+            refs.conflicted_files
+        );
+        refs = wait_for_change(backend, repo_id, events, refs.generation);
+    }
+    refs
+}
+
 fn git_mismatch(backend: &Backend, repo_id: &str, path: &Path) -> Option<String> {
     let expected_commits: Vec<_> = git(path, &["log", "--all", "--topo-order", "--format=%H"])
         .lines()
@@ -711,7 +739,9 @@ fn operation_state_and_conflicts_refresh_for_merge_rebase_cherry_pick_and_revert
 
     let before_merge = backend.get_refs(&id).unwrap().generation;
     git_fails(&fixture.path, &["merge", "feature"]);
-    let merge = wait_for_change(&backend, &id, &events, before_merge);
+    let merge = wait_for_settled(&backend, &id, &events, before_merge, |refs| {
+        refs.operation.is_some() && refs.conflicted_files == 1
+    });
     assert_eq!(
         merge.operation.as_ref().map(|operation| operation.kind),
         Some("merge")
@@ -719,13 +749,20 @@ fn operation_state_and_conflicts_refresh_for_merge_rebase_cherry_pick_and_revert
     assert_eq!(merge.conflicted_files, 1);
     let before_abort = merge.generation;
     git(&fixture.path, &["merge", "--abort"]);
-    let after_abort = wait_for_change(&backend, &id, &events, before_abort);
+    let after_abort = wait_for_settled(&backend, &id, &events, before_abort, |refs| {
+        refs.operation.is_none() && refs.conflicted_files == 0
+    });
     assert_eq!(after_abort.operation, None);
     assert_eq!(after_abort.conflicted_files, 0);
 
     let before_rebase = after_abort.generation;
     git_fails(&fixture.path, &["rebase", "main", "feature"]);
-    let rebase = wait_for_change(&backend, &id, &events, before_rebase);
+    let rebase = wait_for_settled(&backend, &id, &events, before_rebase, |refs| {
+        refs.operation
+            .as_ref()
+            .is_some_and(|operation| operation.step.is_some() && operation.total_steps.is_some())
+            && refs.conflicted_files == 1
+    });
     let operation = rebase.operation.as_ref().unwrap();
     assert_eq!(operation.kind, "rebase");
     assert_eq!(operation.head_name.as_deref(), Some("feature"));
@@ -735,13 +772,17 @@ fn operation_state_and_conflicts_refresh_for_merge_rebase_cherry_pick_and_revert
     assert_eq!(rebase.conflicted_files, 1);
     let before_abort = rebase.generation;
     git(&fixture.path, &["rebase", "--abort"]);
-    let after_abort = wait_for_change(&backend, &id, &events, before_abort);
+    let after_abort = wait_for_settled(&backend, &id, &events, before_abort, |refs| {
+        refs.operation.is_none() && refs.conflicted_files == 0
+    });
     assert_eq!(after_abort.operation, None);
 
     git(&fixture.path, &["checkout", "main"]);
     let before_cherry_pick = after_abort.generation;
     git_fails(&fixture.path, &["cherry-pick", &feature_commit]);
-    let cherry_pick = wait_for_change(&backend, &id, &events, before_cherry_pick);
+    let cherry_pick = wait_for_settled(&backend, &id, &events, before_cherry_pick, |refs| {
+        refs.operation.is_some() && refs.conflicted_files == 1
+    });
     assert_eq!(
         cherry_pick
             .operation
@@ -752,12 +793,16 @@ fn operation_state_and_conflicts_refresh_for_merge_rebase_cherry_pick_and_revert
     assert_eq!(cherry_pick.conflicted_files, 1);
     let before_abort = cherry_pick.generation;
     git(&fixture.path, &["cherry-pick", "--abort"]);
-    let after_abort = wait_for_change(&backend, &id, &events, before_abort);
+    let after_abort = wait_for_settled(&backend, &id, &events, before_abort, |refs| {
+        refs.operation.is_none() && refs.conflicted_files == 0
+    });
     assert_eq!(after_abort.operation, None);
 
     let before_revert = after_abort.generation;
     git_fails(&fixture.path, &["revert", "--no-edit", &feature_commit]);
-    let revert = wait_for_change(&backend, &id, &events, before_revert);
+    let revert = wait_for_settled(&backend, &id, &events, before_revert, |refs| {
+        refs.operation.is_some() && refs.conflicted_files == 1
+    });
     assert_eq!(
         revert.operation.as_ref().map(|operation| operation.kind),
         Some("revert")
@@ -765,7 +810,9 @@ fn operation_state_and_conflicts_refresh_for_merge_rebase_cherry_pick_and_revert
     assert_eq!(revert.conflicted_files, 1);
     let before_abort = revert.generation;
     git(&fixture.path, &["revert", "--abort"]);
-    let after_abort = wait_for_change(&backend, &id, &events, before_abort);
+    let after_abort = wait_for_settled(&backend, &id, &events, before_abort, |refs| {
+        refs.operation.is_none() && refs.conflicted_files == 0
+    });
     assert_eq!(after_abort.operation, None);
 }
 

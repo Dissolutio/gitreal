@@ -203,6 +203,7 @@ fn open_in_vscode_with_search_path(
     on_exit: crate::launch::LaunchExitHandler,
 ) -> Result<crate::launch::LaunchStart> {
     let mut command = std::process::Command::new("code");
+    crate::shell_env::apply_user_env(&mut command);
     if let Some(search_path) = search_path {
         command.env("PATH", search_path);
     }

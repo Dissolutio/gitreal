@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { checkTauriVersions } from './check-tauri-versions.mjs';
 
@@ -60,5 +61,17 @@ describe('checkTauriVersions', () => {
     expect(checkTauriVersions({ cargoLock, packageJson, pnpmLock: driftedLock })).toEqual([
       expect.stringContaining('tauri-plugin-future 1.4.2 does not match @tauri-apps/plugin-future 1.3.8')
     ]);
+  });
+});
+
+describe('development Tauri identity', () => {
+  it('parses the dev config with a distinct app identity', () => {
+    const main = JSON.parse(readFileSync(new URL('../src-tauri/tauri.conf.json', import.meta.url), 'utf8'));
+    const development = JSON.parse(readFileSync(new URL('../src-tauri/tauri.dev.conf.json', import.meta.url), 'utf8'));
+
+    expect(development.identifier).toBe('io.github.dissolutio.gitreal.dev');
+    expect(development.identifier).not.toBe(main.identifier);
+    expect(development.productName).toBe('Gitreal Dev');
+    expect(development.app.windows[0].title).toBe('Gitreal (dev)');
   });
 });

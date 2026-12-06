@@ -139,10 +139,20 @@ fn detect_suggestion(files: &LaunchFiles) -> Option<LaunchSuggestion> {
             });
 
         let scripts = package.get("scripts");
+        let tauri_dev_script = scripts
+            .and_then(|scripts| scripts.get("tauri:dev"))
+            .and_then(Value::as_str)
+            .is_some();
         let tauri_script = scripts
             .and_then(|scripts| scripts.get("tauri"))
             .and_then(Value::as_str)
             .is_some();
+        if tauri_dev_script {
+            return Some(LaunchSuggestion {
+                command: format!("{manager} run tauri:dev"),
+                reason: format!("{manager_reason} + package.json script 'tauri:dev'"),
+            });
+        }
         let tauri_dependency = ["dependencies", "devDependencies"].iter().any(|section| {
             package
                 .get(section)
@@ -356,6 +366,25 @@ pub fn launch_repo(
     search_path: Option<&OsStr>,
     shell: &str,
 ) -> Result<(String, u32)> {
+    let user_environment = crate::shell_env::resolved_environment();
+    launch_repo_with_environment(
+        cwd,
+        command,
+        configured_terminal,
+        search_path,
+        shell,
+        &user_environment,
+    )
+}
+
+fn launch_repo_with_environment(
+    cwd: &Path,
+    command: &str,
+    configured_terminal: Option<&str>,
+    search_path: Option<&OsStr>,
+    shell: &str,
+    user_environment: &crate::shell_env::UserEnvironment,
+) -> Result<(String, u32)> {
     if command.trim().is_empty() || command.contains('\0') {
         return Err(BackendError::new(
             "launch_error",
@@ -364,7 +393,12 @@ pub fn launch_repo(
     }
     let terminal = select_terminal(configured_terminal, search_path)?;
     let args = terminal_argv(&terminal.name, shell, command, cwd);
-    let child = Command::new(terminal.executable)
+    let mut process = Command::new(terminal.executable);
+    crate::shell_env::apply_user_env_from(&mut process, user_environment);
+    if let Some(search_path) = search_path {
+        process.env("PATH", search_path);
+    }
+    let child = process
         .args(args)
         .current_dir(cwd)
         .process_group(0)
@@ -380,12 +414,13 @@ pub fn open_external_terminal(
     configured_terminal: Option<&str>,
     on_exit: LaunchExitHandler,
 ) -> Result<LaunchStart> {
-    let path = env::var_os("PATH");
+    let user_environment = crate::shell_env::resolved_environment();
+    let path = user_environment.path();
     let terminal = match configured_terminal {
-        Some(configured) => resolve_configured_terminal(configured, path.as_deref())?,
-        None => select_terminal(None, path.as_deref())?,
+        Some(configured) => resolve_configured_terminal(configured, path)?,
+        None => select_terminal(None, path)?,
     };
-    spawn_terminal_here(cwd, terminal, on_exit)
+    spawn_terminal_here(cwd, terminal, on_exit, &user_environment)
 }
 
 pub fn open_external_terminal_fallback(
@@ -393,17 +428,21 @@ pub fn open_external_terminal_fallback(
     configured_terminal: Option<&str>,
     on_exit: LaunchExitHandler,
 ) -> Result<LaunchStart> {
-    let path = env::var_os("PATH");
-    let terminal = select_terminal(configured_terminal, path.as_deref())?;
-    spawn_terminal_here(cwd, terminal, on_exit)
+    let user_environment = crate::shell_env::resolved_environment();
+    let path = user_environment.path();
+    let terminal = select_terminal(configured_terminal, path)?;
+    spawn_terminal_here(cwd, terminal, on_exit, &user_environment)
 }
 
 fn spawn_terminal_here(
     cwd: &Path,
     terminal: Terminal,
     on_exit: LaunchExitHandler,
+    user_environment: &crate::shell_env::UserEnvironment,
 ) -> Result<LaunchStart> {
-    let child = Command::new(terminal.executable)
+    let mut command = Command::new(terminal.executable);
+    crate::shell_env::apply_user_env_from(&mut command, user_environment);
+    let child = command
         .args(terminal_here_argv(&terminal.name, cwd))
         .current_dir(cwd)
         .process_group(0)
@@ -424,16 +463,17 @@ pub fn launch_external_repo(
             "Enter a non-empty launch command",
         ));
     }
-    let path = env::var_os("PATH");
-    let shell = env::var("SHELL")
-        .ok()
-        .filter(|shell| !shell.trim().is_empty())
+    let user_environment = crate::shell_env::resolved_environment();
+    let path = user_environment.path();
+    let shell = user_environment
+        .shell()
+        .map(|shell| shell.to_string_lossy().into_owned())
         .unwrap_or_else(|| "/bin/bash".into());
     let terminal = match configured_terminal {
-        Some(configured) => resolve_configured_terminal(configured, path.as_deref())?,
-        None => select_terminal(None, path.as_deref())?,
+        Some(configured) => resolve_configured_terminal(configured, path)?,
+        None => select_terminal(None, path)?,
     };
-    spawn_external_repo(cwd, command, shell, terminal, on_exit)
+    spawn_external_repo(cwd, command, shell, terminal, on_exit, &user_environment)
 }
 
 pub fn launch_external_repo_fallback(
@@ -448,13 +488,14 @@ pub fn launch_external_repo_fallback(
             "Enter a non-empty launch command",
         ));
     }
-    let path = env::var_os("PATH");
-    let shell = env::var("SHELL")
-        .ok()
-        .filter(|shell| !shell.trim().is_empty())
+    let user_environment = crate::shell_env::resolved_environment();
+    let path = user_environment.path();
+    let shell = user_environment
+        .shell()
+        .map(|shell| shell.to_string_lossy().into_owned())
         .unwrap_or_else(|| "/bin/bash".into());
-    let terminal = select_terminal(configured_terminal, path.as_deref())?;
-    spawn_external_repo(cwd, command, shell, terminal, on_exit)
+    let terminal = select_terminal(configured_terminal, path)?;
+    spawn_external_repo(cwd, command, shell, terminal, on_exit, &user_environment)
 }
 
 fn spawn_external_repo(
@@ -463,9 +504,12 @@ fn spawn_external_repo(
     shell: String,
     terminal: Terminal,
     on_exit: LaunchExitHandler,
+    user_environment: &crate::shell_env::UserEnvironment,
 ) -> Result<LaunchStart> {
     let args = terminal_argv(&terminal.name, &shell, command, cwd);
-    let child = Command::new(terminal.executable)
+    let mut process = Command::new(terminal.executable);
+    crate::shell_env::apply_user_env_from(&mut process, user_environment);
+    let child = process
         .args(args)
         .current_dir(cwd)
         .process_group(0)
@@ -578,12 +622,21 @@ pub fn launch_terminal(
     command: &str,
     configured_terminal: Option<&str>,
 ) -> Result<String> {
-    let path = env::var_os("PATH");
-    let shell = env::var("SHELL")
-        .ok()
-        .filter(|shell| !shell.trim().is_empty())
-        .unwrap_or_else(|| "/bin/bash".into());
-    launch_repo(cwd, command, configured_terminal, path.as_deref(), &shell).map(|(name, _)| name)
+    let user_environment = crate::shell_env::resolved_environment();
+    let path = user_environment.path();
+    let shell = user_environment
+        .shell()
+        .unwrap_or_else(|| OsStr::new("/bin/bash"))
+        .to_string_lossy();
+    launch_repo_with_environment(
+        cwd,
+        command,
+        configured_terminal,
+        path,
+        &shell,
+        &user_environment,
+    )
+    .map(|(name, _)| name)
 }
 
 #[cfg(test)]
@@ -606,6 +659,19 @@ mod tests {
 
     #[test]
     fn detects_package_manager_commands_and_prioritizes_tauri() {
+        assert_eq!(
+            suggestion(&[
+                (
+                    "package.json",
+                    r#"{"scripts":{"tauri":"tauri","tauri:dev":"tauri dev --config src-tauri/tauri.dev.conf.json"},"dependencies":{}}"#
+                ),
+                ("pnpm-lock.yaml", ""),
+            ]),
+            Some(LaunchSuggestion {
+                command: "pnpm run tauri:dev".into(),
+                reason: "pnpm-lock.yaml + package.json script 'tauri:dev'".into(),
+            })
+        );
         assert_eq!(
             suggestion(&[
                 (

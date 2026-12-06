@@ -73,4 +73,25 @@ describe("snackbar state", () => {
     store.jobFinished({ ...finished, background: true }, "repo");
     expect(snapshot(store)).toEqual([]);
   });
+
+  it("keeps discard Undo available until dismissal or the next discard for that repository", () => {
+    vi.useFakeTimers();
+    const store = createSnackbarStore();
+    const started = { ...events("discard-1").started, kind: "discard", label: "Discard 1 file" };
+    store.jobStarted(started, "repo");
+    store.jobFinished({
+      ...started,
+      ok: true,
+      message: "Discarded 1 file",
+      stderr_tail: "",
+      action: { kind: "undo_discard", label: "Undo", payload: { stashes: ["a".repeat(40)] } },
+    }, "repo");
+    vi.advanceTimersByTime(60_000);
+    expect(snapshot(store)[0].action?.kind).toBe("undo_discard");
+
+    store.jobStarted({ ...events("discard-2").started, kind: "discard" }, "repo");
+    expect(snapshot(store).find(entry => entry.job_id === "discard-1")?.action).toBeNull();
+    store.dismiss("discard-1");
+    expect(snapshot(store).some(entry => entry.job_id === "discard-1")).toBe(false);
+  });
 });

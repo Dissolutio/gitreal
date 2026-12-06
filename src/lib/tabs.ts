@@ -9,6 +9,7 @@ export interface RepoTab {
   name: string;
   repository: Repository | null;
   refs: RefInfo[];
+  hasRemotes: boolean;
   stashes: StashInfo[];
   worktreeStatus: WorktreeStatus | null;
   draftSummary: string;
@@ -42,6 +43,7 @@ export function createTab(path: string, name = repositoryName(path)): RepoTab {
     name,
     repository: null,
     refs: [],
+    hasRemotes: false,
     stashes: [],
     worktreeStatus: null,
     draftSummary: "",

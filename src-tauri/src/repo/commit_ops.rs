@@ -1,6 +1,6 @@
 use crate::{
     model::{BackendError, Result},
-    repo::jobs::{JobPrecondition, JobSpec},
+    repo::jobs::{DiscardRequest, JobPrecondition, JobSpec, UndoDiscardRequest},
 };
 use std::path::{Component, Path, PathBuf};
 
@@ -81,6 +81,66 @@ pub fn unstage_all(path: PathBuf, has_head: bool) -> JobSpec {
         args,
         "Unstaged all changes",
     )
+}
+
+pub fn discard_paths(path: PathBuf, paths: &[String]) -> Result<JobSpec> {
+    let paths = validate_paths(paths)?;
+    let count = paths.len();
+    let mut spec = JobSpec::new(
+        "discard",
+        format!("Discard {count} file{}", if count == 1 { "" } else { "s" }),
+        path,
+        Vec::new(),
+        "Discarded changes",
+    );
+    spec.discard = Some(DiscardRequest {
+        paths: Some(paths),
+        all: false,
+    });
+    Ok(spec)
+}
+
+pub fn discard_all_unstaged(path: PathBuf, paths: &[String]) -> Result<JobSpec> {
+    let paths = validate_paths(paths)?;
+    let mut spec = JobSpec::new(
+        "discard",
+        "Discard all unstaged changes",
+        path,
+        Vec::new(),
+        "Discarded all unstaged changes",
+    );
+    spec.discard = Some(DiscardRequest {
+        paths: Some(paths),
+        all: true,
+    });
+    Ok(spec)
+}
+
+pub fn undo_discard(path: PathBuf, stashes: &[String], patches: &[String]) -> Result<JobSpec> {
+    let valid_oid = |oid: &str| {
+        matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    let valid_patch = |patch: &str| {
+        (16..=64).contains(&patch.len()) && patch.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    if (stashes.is_empty() && patches.is_empty())
+        || stashes.iter().any(|oid| !valid_oid(oid))
+        || patches.iter().any(|patch| !valid_patch(patch))
+    {
+        return Err(BackendError::new("invalid_stash", "Invalid discard backup"));
+    }
+    let mut spec = JobSpec::new(
+        "discard-undo",
+        "Undo discard",
+        path,
+        Vec::new(),
+        "Restored discarded changes",
+    );
+    spec.undo_discard = Some(UndoDiscardRequest {
+        stashes: stashes.to_vec(),
+        patches: patches.to_vec(),
+    });
+    Ok(spec)
 }
 
 pub fn commit(
@@ -414,6 +474,287 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&staged.stdout).trim(), "safe.txt");
+    }
+
+    #[test]
+    fn discard_preserves_staged_content_and_undo_restores_worktree_and_untracked_bytes() {
+        let (_directory, path) = repository();
+        fs::write(path.join("tracked.txt"), "one\ntwo\nthree\n").unwrap();
+        git(&path, &["add", "tracked.txt"]);
+        git(
+            &path,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.test",
+                "commit",
+                "-m",
+                "base",
+            ],
+        );
+
+        fs::write(path.join("tracked.txt"), "ONE\ntwo\nthree\n").unwrap();
+        git(&path, &["add", "tracked.txt"]);
+        fs::write(path.join("tracked.txt"), "ONE\ntwo\nTHREE\n").unwrap();
+        let untracked = [0, 0xff, 0x28, 0x80];
+        fs::write(path.join("untracked ü.bin"), untracked).unwrap();
+
+        let finished = run(
+            &path,
+            discard_paths(
+                path.clone(),
+                &["tracked.txt".into(), "untracked ü.bin".into()],
+            )
+            .unwrap(),
+        );
+        assert!(finished.ok, "{}", finished.message);
+        assert_eq!(finished.message, "Discarded 2 files");
+        assert_eq!(
+            fs::read(path.join("tracked.txt")).unwrap(),
+            b"ONE\ntwo\nthree\n"
+        );
+        assert!(!path.join("untracked ü.bin").exists());
+        assert_eq!(
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .args(["show", ":tracked.txt"])
+                    .current_dir(&path)
+                    .output()
+                    .unwrap()
+                    .stdout
+            ),
+            "ONE\ntwo\nthree\n"
+        );
+
+        let stashes = finished.action.unwrap().payload["stashes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|stash| stash.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(stashes.len(), 2);
+        let undone = run(&path, undo_discard(path.clone(), &stashes, &[]).unwrap());
+        assert!(undone.ok, "{}", undone.message);
+        assert_eq!(
+            fs::read(path.join("tracked.txt")).unwrap(),
+            b"ONE\ntwo\nTHREE\n"
+        );
+        assert_eq!(fs::read(path.join("untracked ü.bin")).unwrap(), untracked);
+        assert_eq!(
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .args(["show", ":tracked.txt"])
+                    .current_dir(&path)
+                    .output()
+                    .unwrap()
+                    .stdout
+            ),
+            "ONE\ntwo\nthree\n"
+        );
+    }
+
+    #[test]
+    fn discard_restores_deleted_file_and_leaves_ignored_files_untouched() {
+        let (_directory, path) = repository();
+        fs::write(path.join("tracked.txt"), "tracked\n").unwrap();
+        fs::write(path.join(".gitignore"), "ignored/\n").unwrap();
+        git(&path, &["add", "."]);
+        git(
+            &path,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.test",
+                "commit",
+                "-m",
+                "base",
+            ],
+        );
+        fs::remove_file(path.join("tracked.txt")).unwrap();
+        fs::create_dir(path.join("ignored")).unwrap();
+        fs::write(path.join("ignored/keep.txt"), "ignored\n").unwrap();
+
+        let finished = run(
+            &path,
+            discard_paths(path.clone(), &["tracked.txt".into()]).unwrap(),
+        );
+        assert!(finished.ok, "{}", finished.message);
+        assert_eq!(fs::read(path.join("tracked.txt")).unwrap(), b"tracked\n");
+        assert_eq!(
+            fs::read(path.join("ignored/keep.txt")).unwrap(),
+            b"ignored\n"
+        );
+    }
+
+    #[test]
+    fn discard_all_handles_nested_untracked_files_and_conflicts_are_refused() {
+        let (_directory, path) = repository();
+        fs::write(path.join("tracked.txt"), "base\n").unwrap();
+        git(&path, &["add", "tracked.txt"]);
+        git(
+            &path,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.test",
+                "commit",
+                "-m",
+                "base",
+            ],
+        );
+        fs::create_dir(path.join("nested")).unwrap();
+        fs::write(path.join("nested/untracked.txt"), "untracked\n").unwrap();
+        let all_spec =
+            discard_all_unstaged(path.clone(), &["nested/untracked.txt".into()]).unwrap();
+        fs::write(path.join("nested/created-after-confirmation.txt"), "keep\n").unwrap();
+        let all = run(&path, all_spec);
+        assert!(all.ok, "{}", all.message);
+        assert!(!path.join("nested/untracked.txt").exists());
+        assert!(path.join("nested/created-after-confirmation.txt").exists());
+
+        git(&path, &["checkout", "-b", "side"]);
+        fs::write(path.join("tracked.txt"), "side\n").unwrap();
+        git(&path, &["add", "tracked.txt"]);
+        git(
+            &path,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.test",
+                "commit",
+                "-m",
+                "side",
+            ],
+        );
+        git(&path, &["checkout", "main"]);
+        fs::write(path.join("tracked.txt"), "main\n").unwrap();
+        git(&path, &["add", "tracked.txt"]);
+        git(
+            &path,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.test",
+                "commit",
+                "-m",
+                "main",
+            ],
+        );
+        assert!(
+            !Command::new("git")
+                .args(["merge", "side"])
+                .current_dir(&path)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let conflicted = run(
+            &path,
+            discard_paths(path.clone(), &["tracked.txt".into()]).unwrap(),
+        );
+        assert!(!conflicted.ok);
+        assert!(conflicted.message.contains("conflicted"));
+        assert!(path.join("tracked.txt").exists());
+    }
+
+    #[test]
+    fn discard_uses_literal_paths_and_skips_paths_that_are_no_longer_unstaged() {
+        let (_directory, path) = repository();
+        fs::write(path.join("base.txt"), "base\n").unwrap();
+        git(&path, &["add", "base.txt"]);
+        git(
+            &path,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.test",
+                "commit",
+                "-m",
+                "base",
+            ],
+        );
+        let magic_name = ":(top,glob)**.txt";
+        let dash_name = "--file";
+        fs::write(path.join(magic_name), "magic\n").unwrap();
+        fs::write(path.join(dash_name), "dash\n").unwrap();
+        let finished = run(
+            &path,
+            discard_paths(path.clone(), &[magic_name.into(), dash_name.into()]).unwrap(),
+        );
+        assert!(finished.ok, "{}", finished.message);
+        assert!(!path.join(magic_name).exists());
+        assert!(!path.join(dash_name).exists());
+
+        fs::write(path.join("changed.txt"), "changed\n").unwrap();
+        let spec = discard_paths(path.clone(), &["changed.txt".into()]).unwrap();
+        fs::remove_file(path.join("changed.txt")).unwrap();
+        let skipped = run(&path, spec);
+        assert!(!skipped.ok);
+        assert!(skipped.message.contains("no longer unstaged"));
+        assert!(!path.join("changed.txt").exists());
+    }
+
+    #[test]
+    fn discard_and_undo_preserve_a_staged_rename() {
+        let (_directory, path) = repository();
+        fs::write(path.join("old.txt"), "base\n").unwrap();
+        git(&path, &["add", "old.txt"]);
+        git(
+            &path,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.test",
+                "commit",
+                "-m",
+                "base",
+            ],
+        );
+        git(&path, &["mv", "old.txt", "new.txt"]);
+        git(&path, &["add", "-A"]);
+        fs::write(path.join("new.txt"), "edited after rename\n").unwrap();
+
+        let finished = run(
+            &path,
+            discard_paths(path.clone(), &["new.txt".into()]).unwrap(),
+        );
+        assert!(finished.ok, "{}", finished.message);
+        assert_eq!(fs::read(path.join("new.txt")).unwrap(), b"base\n");
+        assert!(!path.join("old.txt").exists());
+        assert_eq!(
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .args(["diff", "--cached", "--name-status"])
+                    .current_dir(&path)
+                    .output()
+                    .unwrap()
+                    .stdout
+            )
+            .trim(),
+            "R100\told.txt\tnew.txt"
+        );
+        let patches = finished.action.unwrap().payload["patches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|patch| patch.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(patches.len(), 1);
+        let undone = run(&path, undo_discard(path.clone(), &[], &patches).unwrap());
+        assert!(undone.ok, "{}", undone.message);
+        assert_eq!(
+            fs::read(path.join("new.txt")).unwrap(),
+            b"edited after rename\n"
+        );
+        assert!(!path.join("old.txt").exists());
     }
 
     #[test]

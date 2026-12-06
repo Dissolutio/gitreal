@@ -12,6 +12,7 @@ export interface JobFinishedEvent extends JobStartedEvent {
   stderr_tail: string;
   action?: JobAction | null;
 }
+export interface JobProgressEvent { job_id: string; percent: number }
 
 export interface JobAction {
   kind: string;
@@ -25,6 +26,7 @@ export interface SnackbarEntry extends JobStartedEvent {
   message: string;
   stderr_tail: string;
   details_open: boolean;
+  progress?: number;
   action?: JobAction | null;
 }
 
@@ -72,6 +74,11 @@ export function createSnackbarStore() {
     },
     jobStarted(event: JobStartedEvent, repoName: string) {
       if (event.background) return;
+      if (event.kind === "discard") {
+        entries = entries.map(entry => entry.repo_id === event.repo_id && entry.action?.kind === "undo_discard"
+          ? { ...entry, action: null }
+          : entry);
+      }
       clearTimeout(timers.get(event.job_id));
       timers.delete(event.job_id);
       put({
@@ -97,12 +104,18 @@ export function createSnackbarStore() {
         action: event.action,
         details_open: previous?.details_open ?? false,
       }, !previous);
-      if (event.ok && entries.some(entry => entry.job_id === event.job_id)) {
+      if (event.ok && event.action?.kind !== "undo_discard" && entries.some(entry => entry.job_id === event.job_id)) {
         timers.set(event.job_id, setTimeout(() => dismiss(event.job_id), 4000));
       }
     },
     failed(event: JobFinishedEvent, repoName: string) {
       this.jobFinished(event, repoName);
+    },
+    jobProgress(event: JobProgressEvent) {
+      entries = entries.map(entry => entry.job_id === event.job_id
+        ? { ...entry, progress: Math.max(0, Math.min(100, event.percent)) }
+        : entry);
+      publish();
     },
     dismiss,
     toggleDetails(jobId: string) {

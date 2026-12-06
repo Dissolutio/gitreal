@@ -20,6 +20,50 @@ const MAX_SIDEBAR_WIDTH: u32 = 480;
 const MIN_DETAILS_WIDTH: u32 = 250;
 static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfigProfile {
+    Installed,
+    Development,
+}
+
+impl ConfigProfile {
+    pub(crate) const fn current() -> Self {
+        if cfg!(debug_assertions) {
+            Self::Development
+        } else {
+            Self::Installed
+        }
+    }
+
+    const fn config_directory(self) -> &'static str {
+        match self {
+            Self::Installed => "gitreal",
+            Self::Development => "gitreal-dev",
+        }
+    }
+
+    const fn autostart_filename(self) -> &'static str {
+        match self {
+            Self::Installed => "gitreal.desktop",
+            Self::Development => "gitreal-dev.desktop",
+        }
+    }
+
+    pub(crate) const fn display_name(self) -> &'static str {
+        match self {
+            Self::Installed => "Gitreal",
+            Self::Development => "Gitreal (dev)",
+        }
+    }
+
+    const fn desktop_entry_name(self) -> &'static str {
+        match self {
+            Self::Installed => "Gitreal",
+            Self::Development => "Gitreal Dev",
+        }
+    }
+}
+
 fn default_check_for_updates() -> bool {
     true
 }
@@ -244,7 +288,12 @@ impl ConfigManager {
         } else {
             None
         };
-        set_autostart_file(&autostart_path, enabled, executable.as_deref())?;
+        set_autostart_file(
+            &autostart_path,
+            enabled,
+            executable.as_deref(),
+            ConfigProfile::current(),
+        )?;
         config.start_at_login = enabled;
         save_config(&path, &config)
     }
@@ -301,12 +350,17 @@ fn config_path() -> Result<PathBuf> {
             .as_deref()
             .map(Path::new),
         std::env::var_os("HOME").as_deref().map(Path::new),
+        ConfigProfile::current(),
     )
 }
 
-fn config_path_from(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Result<PathBuf> {
+fn config_path_from(
+    xdg_config_home: Option<&Path>,
+    home: Option<&Path>,
+    profile: ConfigProfile,
+) -> Result<PathBuf> {
     if let Some(path) = xdg_config_home.filter(|path| path.is_absolute()) {
-        return Ok(path.join("gitreal").join("config.toml"));
+        return Ok(path.join(profile.config_directory()).join("config.toml"));
     }
     let home = home.ok_or_else(|| {
         BackendError::new(
@@ -314,7 +368,10 @@ fn config_path_from(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Resu
             "Neither XDG_CONFIG_HOME nor HOME is available",
         )
     })?;
-    Ok(home.join(".config").join("gitreal").join("config.toml"))
+    Ok(home
+        .join(".config")
+        .join(profile.config_directory())
+        .join("config.toml"))
 }
 
 fn autostart_path() -> Result<PathBuf> {
@@ -323,10 +380,15 @@ fn autostart_path() -> Result<PathBuf> {
             .as_deref()
             .map(Path::new),
         std::env::var_os("HOME").as_deref().map(Path::new),
+        ConfigProfile::current(),
     )
 }
 
-fn autostart_path_from(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Result<PathBuf> {
+fn autostart_path_from(
+    xdg_config_home: Option<&Path>,
+    home: Option<&Path>,
+    profile: ConfigProfile,
+) -> Result<PathBuf> {
     let config_dir = if let Some(path) = xdg_config_home.filter(|path| path.is_absolute()) {
         path.to_path_buf()
     } else {
@@ -338,7 +400,9 @@ fn autostart_path_from(xdg_config_home: Option<&Path>, home: Option<&Path>) -> R
         })?;
         home.join(".config")
     };
-    Ok(config_dir.join("autostart").join("gitreal.desktop"))
+    Ok(config_dir
+        .join("autostart")
+        .join(profile.autostart_filename()))
 }
 
 fn autostart_executable() -> Result<PathBuf> {
@@ -386,7 +450,12 @@ fn exec_line(executable: &Path) -> String {
     format!("Exec=\"{quoted}\" --hidden\n")
 }
 
-fn set_autostart_file(path: &Path, enabled: bool, executable: Option<&Path>) -> Result<()> {
+fn set_autostart_file(
+    path: &Path,
+    enabled: bool,
+    executable: Option<&Path>,
+    profile: ConfigProfile,
+) -> Result<()> {
     if enabled {
         let executable = executable.ok_or_else(|| {
             BackendError::new("config_error", "Could not determine executable path")
@@ -398,7 +467,8 @@ fn set_autostart_file(path: &Path, enabled: bool, executable: Option<&Path>) -> 
         fs::write(
             path,
             format!(
-                "[Desktop Entry]\nType=Application\nName=Gitreal\n{}X-GNOME-Autostart-enabled=true\n",
+                "[Desktop Entry]\nType=Application\nName={}\n{}X-GNOME-Autostart-enabled=true\n",
+                profile.desktop_entry_name(),
                 exec_line(executable)
             ),
         )
@@ -737,32 +807,65 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let xdg = directory.path().join("xdg");
         let home = directory.path().join("home");
-        assert_eq!(
-            config_path_from(Some(&xdg), Some(&home)).unwrap(),
-            xdg.join("gitreal/config.toml")
-        );
-        assert_eq!(
-            config_path_from(None, Some(&home)).unwrap(),
-            home.join(".config/gitreal/config.toml")
-        );
+        for (profile, directory_name) in [
+            (ConfigProfile::Installed, "gitreal"),
+            (ConfigProfile::Development, "gitreal-dev"),
+        ] {
+            assert_eq!(
+                config_path_from(Some(&xdg), Some(&home), profile).unwrap(),
+                xdg.join(directory_name).join("config.toml")
+            );
+            assert_eq!(
+                config_path_from(None, Some(&home), profile).unwrap(),
+                home.join(".config")
+                    .join(directory_name)
+                    .join("config.toml")
+            );
+        }
     }
 
     #[test]
-    fn autostart_file_is_written_and_removed() {
+    fn autostart_files_are_profile_specific_and_do_not_remove_each_other() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("autostart/gitreal.desktop");
+        let xdg = directory.path().join("xdg");
+        let home = directory.path().join("home");
+        let installed_path =
+            autostart_path_from(Some(&xdg), Some(&home), ConfigProfile::Installed).unwrap();
+        let development_path =
+            autostart_path_from(Some(&xdg), Some(&home), ConfigProfile::Development).unwrap();
         let executable = std::env::current_exe().unwrap();
-        set_autostart_file(&path, true, Some(&executable)).unwrap();
+        set_autostart_file(
+            &installed_path,
+            true,
+            Some(&executable),
+            ConfigProfile::Installed,
+        )
+        .unwrap();
+        set_autostart_file(
+            &development_path,
+            true,
+            Some(&executable),
+            ConfigProfile::Development,
+        )
+        .unwrap();
         assert_eq!(
-            fs::read_to_string(&path).unwrap(),
+            fs::read_to_string(&installed_path).unwrap(),
             format!(
                 "[Desktop Entry]\nType=Application\nName=Gitreal\n{}X-GNOME-Autostart-enabled=true\n",
                 exec_line(&executable)
             )
         );
-        set_autostart_file(&path, false, None).unwrap();
-        assert!(!path.exists());
-        set_autostart_file(&path, false, None).unwrap();
+        assert_eq!(
+            fs::read_to_string(&development_path).unwrap(),
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Gitreal Dev\n{}X-GNOME-Autostart-enabled=true\n",
+                exec_line(&executable)
+            )
+        );
+        set_autostart_file(&development_path, false, None, ConfigProfile::Development).unwrap();
+        assert!(!development_path.exists());
+        assert!(installed_path.is_file());
+        set_autostart_file(&development_path, false, None, ConfigProfile::Development).unwrap();
     }
 
     #[test]
@@ -796,12 +899,19 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let xdg = directory.path().join("xdg");
         let home = directory.path().join("home");
-        let autostart = autostart_path_from(Some(&xdg), Some(&home)).unwrap();
+        let autostart =
+            autostart_path_from(Some(&xdg), Some(&home), ConfigProfile::Installed).unwrap();
         assert_eq!(autostart, xdg.join("autostart/gitreal.desktop"));
-        set_autostart_file(&autostart, true, Some(&std::env::current_exe().unwrap())).unwrap();
+        set_autostart_file(
+            &autostart,
+            true,
+            Some(&std::env::current_exe().unwrap()),
+            ConfigProfile::Installed,
+        )
+        .unwrap();
         assert!(autostart.is_file());
         assert_eq!(
-            autostart_path_from(None, Some(&home)).unwrap(),
+            autostart_path_from(None, Some(&home), ConfigProfile::Installed).unwrap(),
             home.join(".config/autostart/gitreal.desktop")
         );
     }

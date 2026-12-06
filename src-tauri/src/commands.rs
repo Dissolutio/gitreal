@@ -1,5 +1,5 @@
 use crate::cli::{self, CliAction};
-use crate::config::{AppConfig, ConfigManager};
+use crate::config::{AppConfig, ConfigManager, ConfigProfile};
 use crate::model::{
     BackendError, CommitDetail, FileDiff, FileDiffSource, GraphPage, JobFinished, JobId,
     JobStarted, OpenRepo, RefsResponse, RepoChanged, RepoError, Result, WorktreeChanged,
@@ -1176,6 +1176,8 @@ fn initialize_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         config.auto_fetch,
     )?;
     let mut builder = TrayIconBuilder::new()
+        .tooltip(ConfigProfile::current().display_name())
+        .title(ConfigProfile::current().display_name())
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| {

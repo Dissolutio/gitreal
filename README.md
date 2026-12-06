@@ -104,6 +104,19 @@ the window back into focus. It fetches remote-tracking refs only; it never
 pulls, because pulling changes your branch. Turn it off with **Auto-fetch** in
 the tray menu.
 
+### GitHub features
+
+Install the [GitHub CLI (`gh`)](https://cli.github.com/) and run
+`gh auth login` to use GitHub repository autocomplete, create a GitHub
+repository, or publish a local repository. From the **+** menu, choose
+**Clone repository…** to find and clone a repository you can access, or paste
+any HTTPS/SSH Git URL (public repositories can be cloned without `gh`).
+**New GitHub repository…** creates a repository and clones it into your
+projects folder. **Publish to GitHub…** creates a GitHub repository for an
+existing local repository and pushes its current branch. Gitreal never reads,
+stores, or passes around your GitHub token; GitHub authentication stays inside
+the `gh` CLI.
+
 ### Terminals and project commands
 
 Press **Ctrl+`** to show or hide the built-in terminal. The **🚀 Launch** button

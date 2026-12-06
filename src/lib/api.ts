@@ -1,6 +1,6 @@
 import { invoke, isTauri, type Channel } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { JobFinishedEvent, JobStartedEvent } from "./snackbar";
+import type { JobFinishedEvent, JobProgressEvent, JobStartedEvent } from "./snackbar";
 import type { UpdateInfo, UpdateProgress } from "./update";
 
 export interface Repository { repo_id: string; path: string; name: string; worktree_status: WorktreeStatus }
@@ -8,6 +8,7 @@ export interface KnownRepo { path: string; name: string; last_opened: number }
 export interface PersistedTab { path: string }
 export interface AppConfig {
   version: number;
+  projects_dir: string;
   active_tab: string | null;
   start_at_login: boolean;
   check_for_updates: boolean;
@@ -23,6 +24,20 @@ export interface AppConfig {
   repos: KnownRepo[];
   tabs: PersistedTab[];
 }
+export interface GithubStatus { installed: boolean; logged_in: boolean; login: string | null; hosts: string[] }
+export interface GithubRepo {
+  nameWithOwner: string;
+  description: string | null;
+  isPrivate: boolean;
+  isFork: boolean;
+  isArchived: boolean;
+  updatedAt: string;
+  url: string;
+  sshUrl: string;
+}
+export interface GithubRepoList { repos: GithubRepo[]; cached_at: number }
+export interface GithubChoices { owners: string[]; gitignore_templates: string[]; licenses: string[] }
+export interface CloneDestination { path: string; exists: boolean; same_repo: boolean }
 export interface RefInfo {
   name: string;
   full_name: string;
@@ -51,6 +66,7 @@ export interface StashInfo {
 }
 export interface RefsResponse {
   refs: RefInfo[];
+  has_remotes: boolean;
   stashes: StashInfo[];
   operation: OperationInfo | null;
   conflicted_files: number;
@@ -163,6 +179,9 @@ export function onJobStarted(handler: (event: JobStartedEvent) => void): Promise
 export function onJobFinished(handler: (event: JobFinishedEvent) => void): Promise<UnlistenFn> {
   return desktop ? listen<JobFinishedEvent>("job-finished", event => handler(event.payload)) : Promise.resolve(() => {});
 }
+export function onJobProgress(handler: (event: JobProgressEvent) => void): Promise<UnlistenFn> {
+  return desktop ? listen<JobProgressEvent>("job-progress", event => handler(event.payload)) : Promise.resolve(() => {});
+}
 export function onUpdateFound(handler: (event: UpdateInfo) => void): Promise<UnlistenFn> {
   return desktop ? listen<UpdateInfo>("update-found", event => handler(event.payload)) : Promise.resolve(() => {});
 }
@@ -261,6 +280,32 @@ export const api = {
   pushRemote: (repoId: string, branch: string) =>
     call<string>("get_push_remote", { repoId, branch }),
   config: () => call<AppConfig>("get_config", {}),
+  githubStatus: () => call<GithubStatus>("github_status", {}),
+  cancelGithubJob: (repoId: string, jobId: string) =>
+    call<void>("cancel_github_job", { repoId, jobId }),
+  githubGitProtocol: () => call<string>("github_git_protocol", {}),
+  githubRepositories: () => call<GithubRepoList>("github_repositories", {}),
+  githubChoices: () => call<GithubChoices>("github_choices", {}),
+  githubCloneDestination: (directoryName: string, url: string) =>
+    call<CloneDestination>("github_clone_destination", { directoryName, url }),
+  knownRepoRemoteUrls: () => call<Record<string, string[]>>("known_repo_remote_urls", {}),
+  setProjectsDir: (projectsDir: string) => call<void>("set_projects_dir", { projectsDir }),
+  ensureProjectsDir: (confirmed: boolean) => call<string>("ensure_projects_dir", { confirmed }),
+  cloneGithubRepository: (url: string, directoryName: string) =>
+    call<string>("clone_github_repository", { url, directoryName }),
+  createAndCloneGithubRepository: (
+    owner: string, name: string, description: string, privateRepo: boolean,
+    addReadme: boolean, gitignore: string | null, license: string | null, directoryName: string,
+  ) => call<string>("create_and_clone_github_repository", {
+    request: {
+      owner, name, description, private: privateRepo, addReadme, gitignore, license, directoryName,
+    },
+  }),
+  publishToGithub: (
+    repoId: string, owner: string, name: string, description: string, privateRepo: boolean,
+  ) => call<string>("publish_to_github", {
+    repoId, owner, name, description, private: privateRepo,
+  }),
   setColumnWidths: (sidebarWidth: number, detailsWidth: number) =>
     call<void>("set_column_widths", { sidebarWidth, detailsWidth }),
   launchSuggestion: (repoId: string) =>

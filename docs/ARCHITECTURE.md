@@ -98,9 +98,13 @@ Commands include:
 - Remote operations: `fetch`, `pull`, `push`, `force_push` and `get_push_remote`.
   Pull is fast-forward-only. Force push requires a previously observed remote
   tracking ref and uses `--force-with-lease` against its object ID.
-- Worktree changes: `stage_paths`, `stage_all`, `unstage_paths`, `unstage_all`
-  and `commit_changes`. A commit accepts a summary, optional description and
-  amend settings.
+- Worktree changes: `stage_paths`, `stage_all`, `unstage_paths`, `unstage_all`,
+  `discard_paths`, `discard_all_unstaged`, `undo_discard` and `commit_changes`.
+  Discard requests re-check the confirmed paths inside the repository job queue.
+  Tracked and untracked paths are saved in separate stash entries so staged
+  content is preserved; staged renames use a binary patch under the Git
+  directory because applying a path-limited stash can conflict with the index.
+  A commit accepts a summary, optional description and amend settings.
 - Branch operations: `checkout_local`, `checkout_remote`, `checkout_commit`,
   `create_branch`, `rename_branch`, `delete_local`, `delete_remote`,
   `delete_local_and_remote` and `reset_local_to_remote`.

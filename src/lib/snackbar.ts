@@ -74,6 +74,11 @@ export function createSnackbarStore() {
     },
     jobStarted(event: JobStartedEvent, repoName: string) {
       if (event.background) return;
+      if (event.kind === "discard") {
+        entries = entries.map(entry => entry.repo_id === event.repo_id && entry.action?.kind === "undo_discard"
+          ? { ...entry, action: null }
+          : entry);
+      }
       clearTimeout(timers.get(event.job_id));
       timers.delete(event.job_id);
       put({
@@ -99,7 +104,7 @@ export function createSnackbarStore() {
         action: event.action,
         details_open: previous?.details_open ?? false,
       }, !previous);
-      if (event.ok && entries.some(entry => entry.job_id === event.job_id)) {
+      if (event.ok && event.action?.kind !== "undo_discard" && entries.some(entry => entry.job_id === event.job_id)) {
         timers.set(event.job_id, setTimeout(() => dismiss(event.job_id), 4000));
       }
     },

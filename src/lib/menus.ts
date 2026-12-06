@@ -1,4 +1,4 @@
-import type { RefInfo } from "./api";
+import type { FileChange, RefInfo } from "./api";
 import { safeRefLabel } from "./display";
 
 export interface MenuItem {
@@ -103,6 +103,29 @@ export function stashMenuItems(running: boolean, operationInProgress: boolean): 
     item("stash-pop-at", "Pop stash", disabled),
     item("stash-drop", "Drop stash…", disabled, true),
   ];
+}
+
+export function worktreeMenuItems(
+  file: FileChange,
+  staged: boolean,
+  mutationsDisabled: boolean,
+  discardCount?: number,
+): MenuItem[] {
+  const items = [
+    item(staged ? "unstage-file" : "stage-file", staged ? "Unstage" : "Stage", mutationsDisabled),
+  ];
+  if (!staged) {
+    const eligibleCount = discardCount ?? (file.kind === "conflicted" ? 0 : 1);
+    items.push(item(
+      "discard-file",
+      eligibleCount > 1 ? `Discard ${eligibleCount} changes…` : "Discard changes…",
+      mutationsDisabled || eligibleCount === 0,
+      true,
+      eligibleCount === 0 && file.kind === "conflicted" ? "Resolve or abort the merge first" : undefined,
+    ));
+  }
+  items.push(item("copy-path", "Copy path", false), item("open-file-in-vscode", "Open in VSCode", false));
+  return items;
 }
 
 export function mergeCommitRefLabels(

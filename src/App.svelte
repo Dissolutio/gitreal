@@ -14,14 +14,14 @@
   import { PageCache, PAGE_SIZE, ROW_HEIGHT, pageOffsets, visibleRange } from "./lib/virtual";
   import { formatAheadBehind, formatOperationBanner, operationBannerActions } from "./lib/status";
   import { snackbarStore, type JobAction, type JobFinishedEvent, type JobProgressEvent, type JobStartedEvent, type SnackbarEntry } from "./lib/snackbar";
-  import { branchMenuItems, commitMenuItems, mergeCommitRefLabels, refIcon, stashMenuItems, type MenuItem } from "./lib/menus";
+  import { branchMenuItems, commitMenuItems, mergeCommitRefLabels, refIcon, stashMenuItems, worktreeMenuItems, type MenuItem } from "./lib/menus";
   import { safeRefLabel } from "./lib/display";
   import { validateBranchName } from "./lib/refnames";
   import { formatRelativeDate, indexStashes, placeVisibleStashes } from "./lib/stashes";
   import { updateStore, type UpdateSnackbarEntry } from "./lib/update";
   import { createAutoFetchDebouncer, type AutoFetchReason } from "./lib/autoFetch";
   import { beginBackgroundFetch, finishFetch } from "./lib/autoFetchStatus";
-  import { canCommit, groupWorktreeFiles, hasWorktreeChanges, selectFile, summaryTone, worktreeFileCount } from "./lib/worktree";
+  import { canCommit, discardConfirmationText, discardDisabled, groupWorktreeFiles, hasWorktreeChanges, selectFile, shouldConfirmDiscard, summaryTone, worktreeFileCount } from "./lib/worktree";
   import { terminalButtonEmoji, terminalEmojis, terminalSettingChoice, terminalToggleShortcut } from "./lib/terminal";
   import { createLaunchSpinner, type LaunchButton, type LaunchCompletion } from "./lib/launchSpinner";
   import {
@@ -35,7 +35,8 @@
     type ColumnWidths,
   } from "./lib/columns";
 
-  type MenuTarget = { kind: "ref"; ref: RefInfo } | { kind: "commit"; oid: string } | { kind: "stash"; stash: StashInfo } | { kind: "worktree"; file: FileChange; staged: boolean };
+  type MenuTarget = { kind: "ref"; ref: RefInfo } | { kind: "commit"; oid: string } | { kind: "stash"; stash: StashInfo } | { kind: "worktree"; file: FileChange; staged: boolean; paths: string[] };
+  type DiscardConfirmation = { repoId: string; files: FileChange[]; all: boolean; truncated: boolean; dontAskAgain: boolean };
   type PromptState = { kind: "create" | "rename"; x: number; y: number; ref?: RefInfo; oid: string; name: string; checkout: boolean; message: string };
   type ColumnDrag = {
     column: ColumnName;
@@ -80,6 +81,7 @@
   let launchModes = $state<Record<string, "builtin" | "external">>({});
   let externalTerminal = $state<string | null>(null);
   let externalTerminalEmoji = $state<string | null>(null);
+  let confirmDiscardSingle = $state(true);
   let externalTerminalChoices = $state<string[]>([]);
   let externalTerminalSettingsOpen = $state(false);
   let customTerminalOpen = $state(false);
@@ -91,6 +93,7 @@
   let terminalPanelModulePromise: Promise<typeof import("./TerminalPanel.svelte")> | null = null;
   let terminalRequestId = 0;
   let forceConfirmation = $state<{ repoId: string; branch: string; remote: string } | null>(null);
+  let discardConfirmation = $state<DiscardConfirmation | null>(null);
   let contextMenu = $state<{ x: number; y: number; target: MenuTarget } | null>(null);
   let inlinePrompt = $state<PromptState | null>(null);
   let remoteCheckoutPrompt = $state<{ local: RefInfo; remote: RefInfo; x: number; y: number } | null>(null);
@@ -163,6 +166,7 @@
   const worktreeGroups = $derived(groupWorktreeFiles(worktreeStatus));
   const unstagedFiles = $derived(worktreeGroups.unstaged);
   const stagedFiles = $derived(worktreeGroups.staged);
+  const discardableFiles = $derived(unstagedFiles.filter(file => file.kind !== "conflicted"));
   const fileDiffSourceLabel = $derived.by(() => {
     if (!fileDiffSource) return "";
     if (fileDiffSource.kind === "commit") return `Commit ${fileDiffSource.oid.slice(0, 7)}`;
@@ -172,11 +176,17 @@
     if (!contextMenu) return [];
     if (contextMenu.target.kind === "stash") return stashMenuItems(activeRepoRunning, operation !== null);
     if (contextMenu.target.kind === "worktree") {
-      return [
-        { id: contextMenu.target.staged ? "unstage-file" : "stage-file", label: contextMenu.target.staged ? "Unstage" : "Stage", disabled: activeRepoMutationsDisabled },
-        { id: "copy-path", label: "Copy path" },
-        { id: "open-file-in-vscode", label: "Open in VSCode" },
-      ];
+      const discardCount = contextMenu.target.staged
+        ? 0
+        : contextMenu.target.paths.filter(path =>
+          unstagedFiles.some(file => file.path === path && !discardDisabled(file, false)),
+        ).length;
+      return worktreeMenuItems(
+        contextMenu.target.file,
+        contextMenu.target.staged,
+        activeRepoMutationsDisabled,
+        discardCount,
+      );
     }
     if (contextMenu.target.kind === "commit") {
       return commitMenuItems({
@@ -265,6 +275,7 @@
 
   function activateView(tab: RepoTab | undefined) {
     closeFileDiff();
+    discardConfirmation = null;
     amendRequest += 1;
     repository = tab?.repository ?? null;
     refs = tab?.refs ?? [];
@@ -651,6 +662,7 @@
     launchModes = config.launch_modes ?? {};
     externalTerminal = config.external_terminal ?? null;
     externalTerminalEmoji = config.external_terminal_emoji ?? null;
+    confirmDiscardSingle = config.confirm_discard_single;
     columnWidthsPersisted = config.sidebar_width != null || config.details_width != null;
     const defaults = responsiveColumnDefaults(windowWidth);
     applyColumnWidths(clampColumnWidths({
@@ -803,6 +815,48 @@
 
   async function runUnstageAll() {
     await enqueueCustom("unstage", "Unstage all changes", repoId => api.unstageAll(repoId));
+  }
+
+  async function requestDiscard(paths: string[], all = false) {
+    if (!repository || !worktreeStatus || activeRepoMutationsDisabled) return;
+    const requested = new Set(paths);
+    const files = all
+      ? discardableFiles
+      : unstagedFiles.filter(file => requested.has(file.path) && file.kind !== "conflicted");
+    if (!files.length) return;
+    if (!shouldConfirmDiscard(files.length, all, confirmDiscardSingle)) {
+      await enqueueCustom("discard", "Discard 1 file", repoId =>
+        api.discardPaths(repoId, [files[0].path]),
+      );
+      return;
+    }
+    discardConfirmation = {
+      repoId: repository.repo_id,
+      files,
+      all,
+      truncated: all && worktreeStatus.truncated,
+      dontAskAgain: false,
+    };
+  }
+
+  async function confirmDiscardChanges() {
+    const prompt = discardConfirmation;
+    if (!prompt || repository?.repo_id !== prompt.repoId || activeRepoMutationsDisabled) return;
+    discardConfirmation = null;
+    if (!prompt.all && prompt.files.length === 1 && prompt.dontAskAgain) {
+      confirmDiscardSingle = false;
+      void api.setConfirmDiscardSingle(false).catch(failure => {
+        showOperationError(repository!, "config", "Save discard preference", failure);
+      });
+    }
+    const paths = prompt.files.map(file => file.path);
+    const label = prompt.all
+      ? `Discard all ${paths.length} unstaged files`
+      : `Discard ${paths.length} file${paths.length === 1 ? "" : "s"}`;
+    await enqueueCustom("discard", label, repoId => prompt.all
+      ? api.discardAllUnstaged(repoId, paths)
+      : api.discardPaths(repoId, paths),
+    );
   }
 
   function chooseWorktreeFile(files: FileChange[], event: MouseEvent, file: FileChange) {
@@ -1094,6 +1148,12 @@
       runningRepoIds = [...new Set(runningJobs.values())];
     }
     snackbarStore.jobFinished(event, repositoryNameFor(event.repo_id));
+    if (event.kind === "discard" && event.ok && fileDiffSource?.kind === "worktree_unstaged") {
+      const paths = Array.isArray(event.action?.payload?.paths)
+        ? event.action.payload.paths.map(String)
+        : [];
+      if (fileDiffPath && paths.includes(fileDiffPath)) closeFileDiff();
+    }
     const fetchState = finishFetch(
       { fetchingRepoIds: backgroundFetchingRepoIds, warnings: fetchWarnings },
       event,
@@ -1485,6 +1545,13 @@
     remoteCheckoutPrompt = null;
   }
 
+  function showWorktreeContextMenu(event: MouseEvent, file: FileChange, staged: boolean) {
+    const paths = !staged && selectedWorktreeFiles.includes(file.path)
+      ? selectedWorktreeFiles.filter(path => unstagedFiles.some(candidate => candidate.path === path))
+      : [file.path];
+    showContextMenu(event, { kind: "worktree", file, staged, paths });
+  }
+
   function counterpartFor(ref: RefInfo) {
     if (ref.kind === "local") {
       return refs.find(candidate => candidate.kind === "remote" && candidate.name.endsWith(`/${ref.name}`));
@@ -1567,6 +1634,7 @@
     if (target.kind === "worktree") {
       if (id === "stage-file") await runStage([target.file.path]);
       else if (id === "unstage-file") await runUnstage([target.file.path]);
+      else if (id === "discard-file") await requestDiscard(target.paths);
       else if (id === "copy-path") await navigator.clipboard.writeText(target.file.path).catch(() => {});
       else if (id === "open-file-in-vscode") await api.openInVSCode(repository.repo_id).catch(failure => {
         showOperationError(repository!, "open-in-vscode", "Open in VSCode", failure);
@@ -1671,7 +1739,33 @@
   }
 
   async function followUpAction(action: JobAction, entry: SnackbarEntry) {
-    if (action.kind === "push") {
+    if (action.kind === "undo_discard") {
+      const stashes = Array.isArray(action.payload?.stashes)
+        ? action.payload.stashes.filter((stash): stash is string =>
+          typeof stash === "string" && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(stash),
+        )
+        : [];
+      const patches = Array.isArray(action.payload?.patches)
+        ? action.payload.patches.filter((patch): patch is string =>
+          typeof patch === "string" && /^[0-9a-f]{16,64}$/i.test(patch),
+        )
+        : [];
+      const target = tabs.find(tab => tab.repository?.repo_id === entry.repo_id)?.repository;
+      if (!target || (!stashes.length && !patches.length)) {
+        snackbarStore.dismiss(entry.job_id);
+        return;
+      }
+      if (runningRepoIds.includes(target.repo_id) || requestingRepoIds.includes(target.repo_id)) return;
+      snackbarStore.dismiss(entry.job_id);
+      requestingRepoIds = [...new Set([...requestingRepoIds, target.repo_id])];
+      try {
+        await api.undoDiscard(target.repo_id, stashes, patches);
+      } catch (failure) {
+        showOperationError(target, "discard-undo", "Undo discard", failure);
+      } finally {
+        requestingRepoIds = requestingRepoIds.filter(repoId => repoId !== target.repo_id);
+      }
+    } else if (action.kind === "push") {
       const branch = String(action.payload?.branch ?? "");
       const target = tabs.find(tab => tab.repository?.repo_id === entry.repo_id)?.repository;
       if (branch && target) {
@@ -2312,7 +2406,7 @@
       <div class="worktree-panel">
         <div class="worktree-files">
         <section>
-          <div class="paths-heading"><span class="eyebrow">Unstaged Files ({unstagedFiles.length})</span><button disabled={!unstagedFiles.length || activeRepoMutationsDisabled} onclick={() => runStageAll()}>Stage All Changes</button></div>
+          <div class="paths-heading"><span class="eyebrow">Unstaged Files ({unstagedFiles.length})</span><div class="paths-actions"><button disabled={!unstagedFiles.length || activeRepoMutationsDisabled} onclick={() => runStageAll()}>Stage All Changes</button><button class="discard-all" disabled={!discardableFiles.length || activeRepoMutationsDisabled} onclick={() => { void requestDiscard(discardableFiles.map(file => file.path), true); }}>Discard All…</button></div></div>
           {#if unstagedFiles.length}
             <VirtualList items={unstagedFiles} maxHeight={220}>
               {#snippet children(file, index)}
@@ -2330,9 +2424,9 @@
                       void openFileDiff(file.path, { kind: "worktree_unstaged" }, file.old_path);
                     }
                   }}
-                  oncontextmenu={(event) => showContextMenu(event, { kind: "worktree", file, staged: false })}>
+                  oncontextmenu={(event) => showWorktreeContextMenu(event, file, false)}>
                   <span class="file-status" class:added={file.kind === "added" || file.kind === "untracked"} class:deleted={file.kind === "deleted"}>{file.kind.slice(0, 1).toUpperCase()}</span>
-                  <span class="truncate">{safeRefLabel(file.path)}</span><button class="file-action" disabled={activeRepoMutationsDisabled} onclick={(event) => { event.stopPropagation(); void runStage([file.path]); }}>Stage</button>
+                  <span class="truncate">{safeRefLabel(file.path)}</span><button class="file-action" disabled={activeRepoMutationsDisabled} onclick={(event) => { event.stopPropagation(); void runStage([file.path]); }}>Stage</button><button class="file-action discard-action" aria-label="Discard changes" disabled={discardDisabled(file, activeRepoMutationsDisabled)} title={file.kind === "conflicted" ? "Resolve or abort the merge first" : discardDisabled(file, false) ? "This change kind cannot be discarded" : "Discard changes…"} onclick={(event) => { event.stopPropagation(); void requestDiscard([file.path]); }}>🗑 Discard</button>
                 </div>
               {/snippet}
             </VirtualList>
@@ -2357,7 +2451,7 @@
                       void openFileDiff(file.path, { kind: "worktree_staged" }, file.old_path);
                     }
                   }}
-                  oncontextmenu={(event) => showContextMenu(event, { kind: "worktree", file, staged: true })}>
+                  oncontextmenu={(event) => showWorktreeContextMenu(event, file, true)}>
                   <span class="file-status" class:added={file.kind === "added"} class:deleted={file.kind === "deleted"}>{file.kind.slice(0, 1).toUpperCase()}</span>
                   <span class="truncate">{safeRefLabel(file.path)}</span><button class="file-action" disabled={activeRepoMutationsDisabled} onclick={(event) => { event.stopPropagation(); void runUnstage([file.path]); }}>Unstage</button>
                 </div>
@@ -2462,6 +2556,29 @@
         <button disabled={activeRepoMutationsDisabled} onclick={() => { const local = remoteCheckoutPrompt!.local; remoteCheckoutPrompt = null; void enqueueCustom("checkout", `Checkout ${safeRefLabel(local.name)}`, repoId => api.checkoutLocal(repoId, local.name)); }}>Checkout local</button>
         <button disabled={activeRepoMutationsDisabled} onclick={() => { const prompt = remoteCheckoutPrompt!; remoteCheckoutPrompt = null; void enqueueCustom("reset-local-to-remote", `Reset ${safeRefLabel(prompt.local.name)} to ${safeRefLabel(prompt.remote.name)}`, repoId => api.resetLocalToRemote(repoId, prompt.local.name, prompt.remote.name, prompt.local.target!)); }}>Reset local to {safeRefLabel(remoteCheckoutPrompt.remote.name)}</button>
         <button onclick={() => { remoteCheckoutPrompt = null; }}>Cancel</button>
+      </div>
+    </div>
+  {/if}
+  {#if discardConfirmation}
+    <div class="discard-confirm-backdrop">
+      <div class="discard-confirm" role="dialog" aria-modal="true" aria-labelledby="discard-title">
+        <h2 id="discard-title">Confirm discard</h2>
+        <p>{discardConfirmationText(discardConfirmation.files, discardConfirmation.all, discardConfirmation.truncated)}</p>
+        <ul>
+          {#each discardConfirmation.files.slice(0, 5) as file (file.path)}
+            <li>{safeRefLabel(file.path)}</li>
+          {/each}
+          {#if discardConfirmation.files.length > 5}
+            <li>and {discardConfirmation.files.length - 5} more</li>
+          {/if}
+        </ul>
+        {#if !discardConfirmation.all && discardConfirmation.files.length === 1}
+          <label class="discard-confirm-check"><input type="checkbox" bind:checked={discardConfirmation.dontAskAgain} /> Don’t ask again for single files</label>
+        {/if}
+        <div>
+          <button onclick={() => { discardConfirmation = null; }}>Cancel</button>
+          <button class="discard-confirm-action" disabled={activeRepoMutationsDisabled} onclick={() => { void confirmDiscardChanges(); }}>Discard</button>
+        </div>
       </div>
     </div>
   {/if}

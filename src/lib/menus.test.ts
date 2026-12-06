@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { branchMenuItems, commitMenuItems, mergeCommitRefLabels, stashMenuItems } from "./menus";
+import { branchMenuItems, commitMenuItems, mergeCommitRefLabels, stashMenuItems, worktreeMenuItems } from "./menus";
 import type { RefInfo } from "./api";
 
 const ref = (
@@ -32,6 +32,7 @@ describe("branchMenuItems", () => {
       currentBranch: "main",
       hasRemoteCounterpart: true,
     });
+
     expect(items.map(item => item.id)).toEqual([
       "checkout", "create-branch", "rename", "pull", "delete-local", "delete-both",
       "reset-remote", "copy",
@@ -115,6 +116,27 @@ describe("branchMenuItems", () => {
     const items = commitMenuItems({ running: false, currentBranch: "dev", operationInProgress: true });
     expect(items.filter(item => item.id !== "copy-commit").every(item => item.disabled)).toBe(true);
     expect(items.find(item => item.id === "copy-commit")?.disabled).toBe(false);
+  });
+});
+
+describe("worktreeMenuItems", () => {
+  const file = (kind: "modified" | "conflicted" = "modified") => ({
+    path: "file.txt",
+    old_path: null,
+    kind,
+  });
+
+  it("enables discard for unstaged files, disables it while running and blocks conflicts", () => {
+    expect(worktreeMenuItems(file(), false, false).find(item => item.id === "discard-file"))
+      .toMatchObject({ disabled: false, label: "Discard changes…" });
+    expect(worktreeMenuItems(file(), false, true).find(item => item.id === "discard-file")?.disabled).toBe(true);
+    expect(worktreeMenuItems(file("conflicted"), false, false).find(item => item.id === "discard-file"))
+      .toMatchObject({ disabled: true, title: "Resolve or abort the merge first" });
+    expect(worktreeMenuItems(file("conflicted"), false, false, 1).find(item => item.id === "discard-file")?.disabled)
+      .toBe(false);
+    expect(worktreeMenuItems(file(), false, false, 3).find(item => item.id === "discard-file")?.label)
+      .toBe("Discard 3 changes…");
+    expect(worktreeMenuItems(file(), true, false).some(item => item.id === "discard-file")).toBe(false);
   });
 });
 

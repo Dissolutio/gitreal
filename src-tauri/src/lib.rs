@@ -1,6 +1,7 @@
 pub mod cli;
 mod commands;
 pub mod config;
+pub mod github;
 pub mod launch;
 pub mod model;
 pub mod repo;

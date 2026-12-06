@@ -122,6 +122,15 @@ the repository in VSCode, and update checks/install. The built-in terminal
 streams output over a Tauri channel; its output events contain byte data, an
 optional exit status and an optional error.
 
+GitHub operations use the installed `gh` executable only. The frontend checks
+`github_status` and requests repository/owner/template lists only when the
+GitHub dialog opens; repository results are filtered locally and cached in
+memory for ten minutes. Clone/create use a serialized global job lane, while
+publish uses the repository job queue so the normal watcher refreshes refs after
+the push. Commands use fixed argument vectors, non-interactive environment
+variables, credential-redacted errors, bounded process timeouts and child
+reaping. Gitreal never reads or stores a GitHub token.
+
 ### Events
 
 | Event | Payload |

@@ -152,9 +152,13 @@ async fn discard_paths(
 }
 
 #[tauri::command]
-async fn discard_all_unstaged(backend: State<'_, Arc<Backend>>, repo_id: String) -> Result<JobId> {
+async fn discard_all_unstaged(
+    backend: State<'_, Arc<Backend>>,
+    repo_id: String,
+    paths: Vec<String>,
+) -> Result<JobId> {
     let backend = Arc::clone(&backend);
-    blocking(move || backend.discard_all_unstaged(&repo_id)).await
+    blocking(move || backend.discard_all_unstaged(&repo_id, &paths)).await
 }
 
 #[tauri::command]
@@ -162,9 +166,10 @@ async fn undo_discard(
     backend: State<'_, Arc<Backend>>,
     repo_id: String,
     stashes: Vec<String>,
+    patches: Vec<String>,
 ) -> Result<JobId> {
     let backend = Arc::clone(&backend);
-    blocking(move || backend.undo_discard(&repo_id, &stashes)).await
+    blocking(move || backend.undo_discard(&repo_id, &stashes, &patches)).await
 }
 
 #[tauri::command]

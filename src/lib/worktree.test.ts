@@ -46,7 +46,9 @@ describe("worktree helpers", () => {
       "Discard changes (file-0.txt, file-1.txt, file-2.txt, file-3.txt, file-4.txt and 2 more)? Staged changes will be kept. Undo will be offered.",
     );
     expect(discardConfirmationText([file("one.txt")], true)).toContain("Discard all unstaged changes");
+    expect(discardConfirmationText([file("one.txt")], true, true)).toContain("only the shown files will be discarded");
     expect(discardDisabled(file("one.txt"), false)).toBe(false);
+    expect(discardDisabled({ ...file("rename"), kind: "renamed" }, false)).toBe(false);
     expect(discardDisabled({ ...file("conflict"), kind: "conflicted" }, false)).toBe(true);
     expect(discardDisabled(file("one.txt"), true)).toBe(true);
     expect(shouldConfirmDiscard(1, false, true)).toBe(true);

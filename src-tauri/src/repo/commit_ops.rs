@@ -1,6 +1,6 @@
 use crate::{
     model::{BackendError, Result},
-    repo::jobs::{DiscardRequest, JobPrecondition, JobSpec},
+    repo::jobs::{DiscardRequest, JobPrecondition, JobSpec, UndoDiscardRequest},
 };
 use std::path::{Component, Path, PathBuf};
 
@@ -93,11 +93,15 @@ pub fn discard_paths(path: PathBuf, paths: &[String]) -> Result<JobSpec> {
         Vec::new(),
         "Discarded changes",
     );
-    spec.discard = Some(DiscardRequest { paths: Some(paths) });
+    spec.discard = Some(DiscardRequest {
+        paths: Some(paths),
+        all: false,
+    });
     Ok(spec)
 }
 
-pub fn discard_all_unstaged(path: PathBuf) -> JobSpec {
+pub fn discard_all_unstaged(path: PathBuf, paths: &[String]) -> Result<JobSpec> {
+    let paths = validate_paths(paths)?;
     let mut spec = JobSpec::new(
         "discard",
         "Discard all unstaged changes",
@@ -105,33 +109,37 @@ pub fn discard_all_unstaged(path: PathBuf) -> JobSpec {
         Vec::new(),
         "Discarded all unstaged changes",
     );
-    spec.discard = Some(DiscardRequest { paths: None });
-    spec
+    spec.discard = Some(DiscardRequest {
+        paths: Some(paths),
+        all: true,
+    });
+    Ok(spec)
 }
 
-pub fn undo_discard(path: PathBuf, stashes: &[String]) -> Result<JobSpec> {
-    if stashes.is_empty()
-        || stashes.iter().any(|oid| {
-            !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
+pub fn undo_discard(path: PathBuf, stashes: &[String], patches: &[String]) -> Result<JobSpec> {
+    let valid_oid = |oid: &str| {
+        matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    let valid_patch = |patch: &str| {
+        (16..=64).contains(&patch.len()) && patch.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    if (stashes.is_empty() && patches.is_empty())
+        || stashes.iter().any(|oid| !valid_oid(oid))
+        || patches.iter().any(|patch| !valid_patch(patch))
     {
         return Err(BackendError::new("invalid_stash", "Invalid discard backup"));
     }
-    let count = stashes.len();
     let mut spec = JobSpec::new(
         "discard-undo",
         "Undo discard",
         path,
-        vec!["stash".into(), "apply".into(), stashes[0].clone()],
+        Vec::new(),
         "Restored discarded changes",
     );
-    spec.additional_steps.extend(
-        stashes
-            .iter()
-            .skip(1)
-            .map(|oid| vec!["stash".into(), "apply".into(), oid.clone()]),
-    );
-    spec.step_labels = (0..count).map(|_| "Undo discard".into()).collect();
+    spec.undo_discard = Some(UndoDiscardRequest {
+        stashes: stashes.to_vec(),
+        patches: patches.to_vec(),
+    });
     Ok(spec)
 }
 
@@ -526,7 +534,7 @@ mod tests {
             .map(|stash| stash.as_str().unwrap().to_owned())
             .collect::<Vec<_>>();
         assert_eq!(stashes.len(), 2);
-        let undone = run(&path, undo_discard(path.clone(), &stashes).unwrap());
+        let undone = run(&path, undo_discard(path.clone(), &stashes, &[]).unwrap());
         assert!(undone.ok, "{}", undone.message);
         assert_eq!(
             fs::read(path.join("tracked.txt")).unwrap(),
@@ -599,10 +607,13 @@ mod tests {
         );
         fs::create_dir(path.join("nested")).unwrap();
         fs::write(path.join("nested/untracked.txt"), "untracked\n").unwrap();
-        let all = run(&path, discard_all_unstaged(path.clone()));
+        let all_spec =
+            discard_all_unstaged(path.clone(), &["nested/untracked.txt".into()]).unwrap();
+        fs::write(path.join("nested/created-after-confirmation.txt"), "keep\n").unwrap();
+        let all = run(&path, all_spec);
         assert!(all.ok, "{}", all.message);
         assert!(!path.join("nested/untracked.txt").exists());
-        assert!(!path.join("nested").exists());
+        assert!(path.join("nested/created-after-confirmation.txt").exists());
 
         git(&path, &["checkout", "-b", "side"]);
         fs::write(path.join("tracked.txt"), "side\n").unwrap();
@@ -688,6 +699,62 @@ mod tests {
         assert!(!skipped.ok);
         assert!(skipped.message.contains("no longer unstaged"));
         assert!(!path.join("changed.txt").exists());
+    }
+
+    #[test]
+    fn discard_and_undo_preserve_a_staged_rename() {
+        let (_directory, path) = repository();
+        fs::write(path.join("old.txt"), "base\n").unwrap();
+        git(&path, &["add", "old.txt"]);
+        git(
+            &path,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.test",
+                "commit",
+                "-m",
+                "base",
+            ],
+        );
+        git(&path, &["mv", "old.txt", "new.txt"]);
+        git(&path, &["add", "-A"]);
+        fs::write(path.join("new.txt"), "edited after rename\n").unwrap();
+
+        let finished = run(
+            &path,
+            discard_paths(path.clone(), &["new.txt".into()]).unwrap(),
+        );
+        assert!(finished.ok, "{}", finished.message);
+        assert_eq!(fs::read(path.join("new.txt")).unwrap(), b"base\n");
+        assert!(!path.join("old.txt").exists());
+        assert_eq!(
+            String::from_utf8_lossy(
+                &Command::new("git")
+                    .args(["diff", "--cached", "--name-status"])
+                    .current_dir(&path)
+                    .output()
+                    .unwrap()
+                    .stdout
+            )
+            .trim(),
+            "R100\told.txt\tnew.txt"
+        );
+        let patches = finished.action.unwrap().payload["patches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|patch| patch.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(patches.len(), 1);
+        let undone = run(&path, undo_discard(path.clone(), &[], &patches).unwrap());
+        assert!(undone.ok, "{}", undone.message);
+        assert_eq!(
+            fs::read(path.join("new.txt")).unwrap(),
+            b"edited after rename\n"
+        );
+        assert!(!path.join("old.txt").exists());
     }
 
     #[test]

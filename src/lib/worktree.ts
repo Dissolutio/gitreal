@@ -20,15 +20,18 @@ export function discardDisabled(file: FileChange, mutationsDisabled: boolean): b
 }
 
 function matchesDiscardKind(kind: FileChange["kind"]): boolean {
-  return kind === "modified" || kind === "deleted" || kind === "typechange" || kind === "untracked";
+  return kind === "modified" || kind === "deleted" || kind === "renamed" || kind === "typechange" || kind === "untracked";
 }
 
-export function discardConfirmationText(files: FileChange[], all: boolean): string {
+export function discardConfirmationText(files: FileChange[], all: boolean, truncated = false): string {
   const names = files.slice(0, 5).map(file => safeRefLabel(file.path));
   const remaining = files.length - names.length;
   const list = `${names.join(", ")}${remaining > 0 ? ` and ${remaining} more` : ""}`;
   const action = all ? "Discard all unstaged changes" : "Discard changes";
-  return `${action}${list ? ` (${list})` : ""}? Staged changes will be kept. Undo will be offered.`;
+  const limit = truncated
+    ? " Status is limited to 5,000 entries, so only the shown files will be discarded."
+    : "";
+  return `${action}${list ? ` (${list})` : ""}? Staged changes will be kept. Undo will be offered.${limit}`;
 }
 
 export function shouldConfirmDiscard(fileCount: number, all: boolean, confirmSingle: boolean): boolean {

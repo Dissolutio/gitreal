@@ -2,7 +2,8 @@ use crate::model::{JobAction, JobFinished, JobId, JobStarted};
 use crate::repo::reader::EventSink;
 use std::{
     ffi::OsString,
-    io::Read,
+    fs,
+    io::{Read, Write},
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
@@ -16,6 +17,7 @@ use std::{
 
 pub const JOB_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_DISCARD_BACKUP_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct JobSpec {
     pub kind: String,
@@ -29,6 +31,7 @@ pub struct JobSpec {
     pub action_on_failure: Option<JobAction>,
     pub action_on_success: Option<JobAction>,
     pub discard: Option<DiscardRequest>,
+    pub undo_discard: Option<UndoDiscardRequest>,
     pub envs: Vec<(OsString, OsString)>,
     pub success_message: String,
     pub timeout: Duration,
@@ -38,6 +41,12 @@ pub struct JobSpec {
 
 pub struct DiscardRequest {
     pub paths: Option<Vec<String>>,
+    pub all: bool,
+}
+
+pub struct UndoDiscardRequest {
+    pub stashes: Vec<String>,
+    pub patches: Vec<String>,
 }
 
 pub enum JobPrecondition {
@@ -71,6 +80,7 @@ impl JobSpec {
             action_on_failure: None,
             action_on_success: None,
             discard: None,
+            undo_discard: None,
             envs: Vec::new(),
             success_message: success_message.into(),
             timeout: JOB_TIMEOUT,
@@ -184,10 +194,10 @@ impl JobQueue {
                         label: spec.label.clone(),
                         background: spec.background,
                     });
-                    let result = if let Some(discard) = &spec.discard {
-                        run_discard(&spec, discard)
-                    } else {
-                        run_git(&spec)
+                    let result = match (&spec.discard, &spec.undo_discard) {
+                        (Some(discard), _) => run_discard(&spec, discard),
+                        (_, Some(undo)) => run_undo_discard(&spec, undo),
+                        _ => run_git(&spec),
                     };
                     after_job();
                     let (ok, message, stderr_tail, action) = match result {
@@ -560,8 +570,14 @@ fn run_discard(spec: &JobSpec, discard: &DiscardRequest) -> Result<GitOutput, St
             .collect()
     });
     let mut tracked = Vec::new();
+    let mut renamed = Vec::new();
     let mut untracked = Vec::new();
     let mut skipped = Vec::new();
+    if discard.all && status.truncated {
+        skipped.push(
+            "additional changes beyond the 5,000-entry status limit were not included".into(),
+        );
+    }
     for path in requested {
         if status.conflicted.iter().any(|file| file.path == path) {
             skipped.push(format!("{path} (conflicted)"));
@@ -570,6 +586,8 @@ fn run_discard(spec: &JobSpec, discard: &DiscardRequest) -> Result<GitOutput, St
         } else if let Some(file) = status.unstaged.iter().find(|file| file.path == path) {
             if matches!(file.kind.as_str(), "modified" | "deleted" | "typechange") {
                 tracked.push(path);
+            } else if file.kind == "renamed" {
+                renamed.push(path);
             } else {
                 skipped.push(format!("{path} (unsupported change state)"));
             }
@@ -579,9 +597,11 @@ fn run_discard(spec: &JobSpec, discard: &DiscardRequest) -> Result<GitOutput, St
     }
     tracked.sort();
     tracked.dedup();
+    renamed.sort();
+    renamed.dedup();
     untracked.sort();
     untracked.dedup();
-    if tracked.is_empty() && untracked.is_empty() {
+    if tracked.is_empty() && renamed.is_empty() && untracked.is_empty() {
         return Ok(precondition_failure(
             format!("Nothing discarded. Skipped: {}", skipped.join(", ")),
             None,
@@ -591,11 +611,12 @@ fn run_discard(spec: &JobSpec, discard: &DiscardRequest) -> Result<GitOutput, St
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    let count = tracked.len() + untracked.len();
+        .as_nanos();
+    let count = tracked.len() + renamed.len() + untracked.len();
     let noun = if count == 1 { "file" } else { "files" };
     let message = format!("gitreal: discarded {count} {noun} {timestamp}");
     let mut stashes = Vec::new();
+    let mut patches = Vec::new();
     let mut discarded_count = 0;
     let mut discarded_paths = Vec::new();
     if !tracked.is_empty() {
@@ -612,6 +633,25 @@ fn run_discard(spec: &JobSpec, discard: &DiscardRequest) -> Result<GitOutput, St
             ),
             Err(_) => skipped.extend(
                 tracked
+                    .iter()
+                    .map(|path| format!("{path} (Git could not save a backup)")),
+            ),
+        }
+    }
+    if !renamed.is_empty() {
+        match patch_group(spec, &renamed) {
+            Ok(Some(patch)) => {
+                patches.push(patch);
+                discarded_count += renamed.len();
+                discarded_paths.extend(renamed.iter().cloned());
+            }
+            Ok(None) => skipped.extend(
+                renamed
+                    .iter()
+                    .map(|path| format!("{path} (no longer changed)")),
+            ),
+            Err(_) => skipped.extend(
+                renamed
                     .iter()
                     .map(|path| format!("{path} (Git could not save a backup)")),
             ),
@@ -636,7 +676,7 @@ fn run_discard(spec: &JobSpec, discard: &DiscardRequest) -> Result<GitOutput, St
             ),
         }
     }
-    if stashes.is_empty() {
+    if stashes.is_empty() && patches.is_empty() {
         return Ok(precondition_failure(
             format!(
                 "Nothing discarded. Paths changed state before discard: {}",
@@ -665,10 +705,145 @@ fn run_discard(spec: &JobSpec, discard: &DiscardRequest) -> Result<GitOutput, St
         action: Some(JobAction {
             kind: "undo_discard".into(),
             label: "Undo".into(),
-            payload: serde_json::json!({ "stashes": stashes, "paths": discarded_paths }),
+            payload: serde_json::json!({
+                "stashes": stashes,
+                "patches": patches,
+                "paths": discarded_paths
+            }),
         }),
         success_message: Some(success_message),
     })
+}
+
+fn patch_group(spec: &JobSpec, paths: &[String]) -> Result<Option<String>, String> {
+    let mut diff_args = vec![
+        "--literal-pathspecs".into(),
+        "diff".into(),
+        "--binary".into(),
+        "--no-ext-diff".into(),
+        "--no-textconv".into(),
+        "--".into(),
+    ];
+    diff_args.extend(paths.iter().cloned());
+    let diff = run_git_args(
+        &spec.program,
+        &spec.cwd,
+        &diff_args,
+        spec.timeout,
+        &spec.envs,
+    )?;
+    if !diff.success {
+        return Err(diff.stderr_tail);
+    }
+    if diff.stdout.is_empty() {
+        return Ok(None);
+    }
+    let repository = gix::open(&spec.cwd).map_err(|error| error.to_string())?;
+    let backup_dir = repository.git_dir().join("gitreal").join("discarded");
+    fs::create_dir_all(&backup_dir).map_err(|error| error.to_string())?;
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let id = format!(
+        "{timestamp:x}{:x}",
+        NEXT_DISCARD_BACKUP_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let backup_path = backup_dir.join(format!("{id}.patch"));
+    let mut backup = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&backup_path)
+        .map_err(|error| error.to_string())?;
+    backup
+        .write_all(diff.stdout.as_bytes())
+        .map_err(|error| error.to_string())?;
+    let mut restore_args = vec![
+        "--literal-pathspecs".into(),
+        "restore".into(),
+        "--worktree".into(),
+        "--".into(),
+    ];
+    restore_args.extend(paths.iter().cloned());
+    let restore = run_git_args(
+        &spec.program,
+        &spec.cwd,
+        &restore_args,
+        spec.timeout,
+        &spec.envs,
+    )?;
+    if !restore.success {
+        let _ = fs::remove_file(backup_path);
+        return Err(restore.stderr_tail);
+    }
+    Ok(Some(id))
+}
+
+fn run_undo_discard(spec: &JobSpec, undo: &UndoDiscardRequest) -> Result<GitOutput, String> {
+    let mut step = 0;
+    let mut last_output = None;
+    for stash in &undo.stashes {
+        let output = run_git_args(
+            &spec.program,
+            &spec.cwd,
+            &["stash".into(), "apply".into(), stash.clone()],
+            spec.timeout,
+            &spec.envs,
+        )?;
+        if !output.success {
+            return Ok(GitOutput {
+                failed_step: step,
+                action: None,
+                success_message: None,
+                ..output
+            });
+        }
+        last_output = Some(output);
+        step += 1;
+    }
+    if !undo.patches.is_empty() {
+        let repository = gix::open(&spec.cwd).map_err(|error| error.to_string())?;
+        for patch in &undo.patches {
+            let patch_path = repository
+                .git_dir()
+                .join("gitreal")
+                .join("discarded")
+                .join(format!("{patch}.patch"));
+            let output = run_git_args(
+                &spec.program,
+                &spec.cwd,
+                &[
+                    "apply".into(),
+                    "--binary".into(),
+                    "--".into(),
+                    patch_path.to_string_lossy().into_owned(),
+                ],
+                spec.timeout,
+                &spec.envs,
+            )?;
+            if !output.success {
+                return Ok(GitOutput {
+                    failed_step: step,
+                    action: None,
+                    success_message: None,
+                    ..output
+                });
+            }
+            last_output = Some(output);
+            step += 1;
+        }
+    }
+    Ok(last_output.unwrap_or(GitOutput {
+        success: true,
+        exit_code: Some(0),
+        stdout: String::new(),
+        stderr: String::new(),
+        stderr_tail: String::new(),
+        timed_out: false,
+        failed_step: 0,
+        action: None,
+        success_message: None,
+    }))
 }
 
 fn stash_group(

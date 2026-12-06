@@ -35,7 +35,7 @@
   } from "./lib/columns";
 
   type MenuTarget = { kind: "ref"; ref: RefInfo } | { kind: "commit"; oid: string } | { kind: "stash"; stash: StashInfo } | { kind: "worktree"; file: FileChange; staged: boolean; paths: string[] };
-  type DiscardConfirmation = { repoId: string; files: FileChange[]; all: boolean; dontAskAgain: boolean };
+  type DiscardConfirmation = { repoId: string; files: FileChange[]; all: boolean; truncated: boolean; dontAskAgain: boolean };
   type PromptState = { kind: "create" | "rename"; x: number; y: number; ref?: RefInfo; oid: string; name: string; checkout: boolean; message: string };
   type ColumnDrag = {
     column: ColumnName;
@@ -271,6 +271,7 @@
 
   function activateView(tab: RepoTab | undefined) {
     closeFileDiff();
+    discardConfirmation = null;
     amendRequest += 1;
     repository = tab?.repository ?? null;
     refs = tab?.refs ?? [];
@@ -825,6 +826,7 @@
       repoId: repository.repo_id,
       files,
       all,
+      truncated: all && worktreeStatus.truncated,
       dontAskAgain: false,
     };
   }
@@ -844,7 +846,7 @@
       ? `Discard all ${paths.length} unstaged files`
       : `Discard ${paths.length} file${paths.length === 1 ? "" : "s"}`;
     await enqueueCustom("discard", label, repoId => prompt.all
-      ? api.discardAllUnstaged(repoId)
+      ? api.discardAllUnstaged(repoId, paths)
       : api.discardPaths(repoId, paths),
     );
   }
@@ -1729,12 +1731,21 @@
           typeof stash === "string" && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(stash),
         )
         : [];
+      const patches = Array.isArray(action.payload?.patches)
+        ? action.payload.patches.filter((patch): patch is string =>
+          typeof patch === "string" && /^[0-9a-f]{16,64}$/i.test(patch),
+        )
+        : [];
       const target = tabs.find(tab => tab.repository?.repo_id === entry.repo_id)?.repository;
+      if (!target || (!stashes.length && !patches.length)) {
+        snackbarStore.dismiss(entry.job_id);
+        return;
+      }
+      if (runningRepoIds.includes(target.repo_id) || requestingRepoIds.includes(target.repo_id)) return;
       snackbarStore.dismiss(entry.job_id);
-      if (!target || !stashes.length || runningRepoIds.includes(target.repo_id)) return;
       requestingRepoIds = [...new Set([...requestingRepoIds, target.repo_id])];
       try {
-        await api.undoDiscard(target.repo_id, stashes);
+        await api.undoDiscard(target.repo_id, stashes, patches);
       } catch (failure) {
         showOperationError(target, "discard-undo", "Undo discard", failure);
       } finally {
@@ -2512,7 +2523,7 @@
     <div class="discard-confirm-backdrop">
       <div class="discard-confirm" role="dialog" aria-modal="true" aria-labelledby="discard-title">
         <h2 id="discard-title">Confirm discard</h2>
-        <p>{discardConfirmationText(discardConfirmation.files, discardConfirmation.all)}</p>
+        <p>{discardConfirmationText(discardConfirmation.files, discardConfirmation.all, discardConfirmation.truncated)}</p>
         <ul>
           {#each discardConfirmation.files.slice(0, 5) as file (file.path)}
             <li>{safeRefLabel(file.path)}</li>

@@ -495,15 +495,21 @@ impl Backend {
         self.enqueue_job(repo_id, repository, spec)
     }
 
-    pub fn discard_all_unstaged(&self, repo_id: &str) -> Result<JobId> {
+    pub fn discard_all_unstaged(&self, repo_id: &str, paths: &[String]) -> Result<JobId> {
         let repository = self.repository(repo_id)?;
-        let spec = crate::repo::commit_ops::discard_all_unstaged(repository.path.clone());
+        let spec = crate::repo::commit_ops::discard_all_unstaged(repository.path.clone(), paths)?;
         self.enqueue_job(repo_id, repository, spec)
     }
 
-    pub fn undo_discard(&self, repo_id: &str, stashes: &[String]) -> Result<JobId> {
+    pub fn undo_discard(
+        &self,
+        repo_id: &str,
+        stashes: &[String],
+        patches: &[String],
+    ) -> Result<JobId> {
         let repository = self.repository(repo_id)?;
-        let spec = crate::repo::commit_ops::undo_discard(repository.path.clone(), stashes)?;
+        let spec =
+            crate::repo::commit_ops::undo_discard(repository.path.clone(), stashes, patches)?;
         self.enqueue_job(repo_id, repository, spec)
     }
 

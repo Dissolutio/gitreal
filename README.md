@@ -87,8 +87,10 @@ stashes.
 ### Stage, commit and review changes
 
 Choose **WIP** to see staged, unstaged and untracked files. Select a file to
-view its changes, then stage or unstage it. Add a summary and optional
-description to commit; you can also amend the previous commit.
+view its changes, then stage or unstage it. Discard unstaged changes per file
+or use **Discard All**; Gitreal confirms first, keeps staged changes, and offers
+**Undo**. Add a summary and optional description to commit; you can also amend
+the previous commit.
 
 ### Resolve an interrupted merge or rebase
 

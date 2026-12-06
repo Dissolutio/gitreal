@@ -189,10 +189,10 @@ export const api = {
   unstageAll: (repoId: string) => call<string>("unstage_all", { repoId }),
   discardPaths: (repoId: string, paths: string[]) =>
     call<string>("discard_paths", { repoId, paths }),
-  discardAllUnstaged: (repoId: string) =>
-    call<string>("discard_all_unstaged", { repoId }),
-  undoDiscard: (repoId: string, stashes: string[]) =>
-    call<string>("undo_discard", { repoId, stashes }),
+  discardAllUnstaged: (repoId: string, paths: string[]) =>
+    call<string>("discard_all_unstaged", { repoId, paths }),
+  undoDiscard: (repoId: string, stashes: string[], patches: string[]) =>
+    call<string>("undo_discard", { repoId, stashes, patches }),
   commit: (repoId: string, summary: string, description: string, amend: boolean, allowAmendPushed: boolean) =>
     call<string>("commit_changes", {
       repoId,

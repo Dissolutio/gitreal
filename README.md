@@ -114,7 +114,10 @@ it runs in the built-in or an external terminal.
 
 The terminal button opens your chosen external terminal in the repository. Use
 its settings menu to select a terminal (for example, Ghostty) and choose the
-button emoji. **Open in VSCode** opens the repository in VSCode.
+button emoji. **Open in VSCode** opens the repository in VSCode. Gitreal
+resolves your login-shell environment in the background for VSCode, external
+terminals, launches and Git jobs; use **Reload shell environment** in the tray
+menu after changing shell startup settings.
 
 ### Make room for your work
 

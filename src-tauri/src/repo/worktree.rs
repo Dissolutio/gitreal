@@ -13,7 +13,10 @@ pub fn read_worktree_status(path: &Path, is_bare: bool) -> Result<WorktreeStatus
     if is_bare {
         return parse_status(&[]);
     }
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    crate::shell_env::apply_user_env(&mut command);
+    crate::shell_env::apply_git_overrides(&mut command, false);
+    let output = command
         .args([
             "-c",
             "core.fsmonitor=false",
@@ -26,7 +29,6 @@ pub fn read_worktree_status(path: &Path, is_bare: bool) -> Result<WorktreeStatus
         ])
         .current_dir(path)
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .map_err(|error| BackendError::new("worktree_status", error))?;
     if !output.status.success() {

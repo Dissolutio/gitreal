@@ -73,10 +73,13 @@ export async function loadCachedGithubRepos(
 }
 
 export function validateGithubForm(owner: string, name: string, description: string) {
-  const allowed = (value: string) =>
-    value.length > 0 && value.length <= 100 && !value.startsWith("-") && /^[A-Za-z0-9_-]+$/.test(value);
-  return allowed(owner)
-    && allowed(name)
-    && description.length <= 350
+  const validOwner =
+    owner.length > 0 && owner.length <= 39 && !owner.startsWith("-") && /^[A-Za-z0-9-]+$/.test(owner);
+  const validName =
+    name.length > 0 && name.length <= 100 && !name.startsWith("-")
+      && name !== "." && name !== ".." && /^[A-Za-z0-9._-]+$/.test(name);
+  return validOwner
+    && validName
+    && Array.from(description).length <= 350
     && !/[\u0000-\u001f\u007f]/.test(description);
 }

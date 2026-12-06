@@ -6,9 +6,11 @@
   let {
     onAction,
     onUpdateAction,
+    onCancel,
   }: {
     onAction?: (action: JobAction, entry: SnackbarEntry) => void;
     onUpdateAction?: (entry: UpdateSnackbarEntry) => void;
+    onCancel?: (entry: SnackbarEntry) => void;
   } = $props();
   let copied = $state<Record<string, boolean>>({});
 
@@ -73,6 +75,13 @@
       <div class="snackbar-content">
         <strong>{safeRefLabel(toast.message)}</strong>
         <small>{toast.repo_name} · {safeRefLabel(toast.label)}</small>
+        {#if toast.progress !== undefined && toast.ok === null}
+          <progress value={toast.progress} max="100" aria-label="Clone progress"></progress>
+          <small>{toast.progress}%</small>
+        {/if}
+        {#if toast.ok === null && toast.kind.startsWith("github-")}
+          <div class="snackbar-actions"><button onclick={() => onCancel?.(toast)}>Cancel</button></div>
+        {/if}
         {#if toast.ok === true && toast.action}
           <div class="snackbar-actions"><button onclick={() => onAction?.(toast.action!, toast)}>{safeRefLabel(toast.action.label)}</button></div>
         {/if}

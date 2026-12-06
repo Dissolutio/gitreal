@@ -10,9 +10,11 @@ use crate::repo::reader::{Backend, EventSink};
 use crate::terminal::{TerminalManager, TerminalOutput};
 use crate::updater::{self, UpdateInfo, UpdateProgress};
 use std::{
+    collections::HashMap,
     path::Path,
     sync::{
         Arc, Mutex, OnceLock,
+        atomic::AtomicBool,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -26,13 +28,21 @@ use tauri::{
 use tokio::sync::watch;
 
 static GLOBAL_JOB_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static GLOBAL_JOB_CANCELLATIONS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+    OnceLock::new();
 static NEXT_GLOBAL_JOB_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, serde::Serialize)]
+struct JobProgress {
+    job_id: String,
+    percent: u8,
+}
 
 fn global_job<T>(
     app: &AppHandle,
     kind: &str,
     label: &str,
-    work: impl FnOnce() -> Result<T>,
+    work: impl FnOnce(&AtomicBool, &str) -> Result<T>,
 ) -> Result<T> {
     let _guard = GLOBAL_JOB_LOCK
         .get_or_init(|| Mutex::new(()))
@@ -43,6 +53,12 @@ fn global_job<T>(
         NEXT_GLOBAL_JOB_ID.fetch_add(1, Ordering::Relaxed)
     );
     let repo_id = "global".to_owned();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    GLOBAL_JOB_CANCELLATIONS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .map_err(|_| BackendError::new("job_queue", "GitHub job queue is unavailable"))?
+        .insert(job_id.clone(), Arc::clone(&cancelled));
     let _ = app.emit(
         "job-started",
         JobStarted {
@@ -53,7 +69,12 @@ fn global_job<T>(
             background: false,
         },
     );
-    let result = work();
+    let result = work(&cancelled, &job_id);
+    if let Some(jobs) = GLOBAL_JOB_CANCELLATIONS.get()
+        && let Ok(mut jobs) = jobs.lock()
+    {
+        jobs.remove(&job_id);
+    }
     let (ok, message) = match &result {
         Ok(_) => (true, label.to_owned()),
         Err(error) => (false, crate::repo::jobs::redact_credentials(&error.message)),
@@ -73,6 +94,16 @@ fn global_job<T>(
         },
     );
     result
+}
+
+fn emit_job_progress(app: &AppHandle, job_id: &str, percent: u8) {
+    let _ = app.emit(
+        "job-progress",
+        JobProgress {
+            job_id: job_id.to_owned(),
+            percent,
+        },
+    );
 }
 
 #[derive(Default)]
@@ -581,6 +612,28 @@ async fn github_status() -> Result<crate::github::GithubStatus> {
 }
 
 #[tauri::command]
+async fn cancel_github_job(
+    backend: State<'_, Arc<Backend>>,
+    repo_id: String,
+    job_id: String,
+) -> Result<()> {
+    if repo_id == "global" {
+        let jobs = GLOBAL_JOB_CANCELLATIONS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .map_err(|_| BackendError::new("job_queue", "GitHub job queue is unavailable"))?;
+        let cancelled = jobs.get(&job_id).ok_or_else(|| {
+            BackendError::new("job_not_running", "GitHub job is no longer running")
+        })?;
+        cancelled.store(true, Ordering::Release);
+        Ok(())
+    } else {
+        let backend = Arc::clone(&backend);
+        blocking(move || backend.cancel_job(&repo_id, &job_id)).await
+    }
+}
+
+#[tauri::command]
 async fn github_git_protocol() -> Result<String> {
     blocking(|| Ok(crate::github::git_protocol())).await
 }
@@ -684,28 +737,38 @@ async fn clone_github_repository(
 ) -> Result<String> {
     let config = Arc::clone(&config);
     blocking(move || {
-        global_job(&app, "github-clone", "Clone repository", || {
-            if !crate::github::valid_owner_or_repo_name(&directory_name) {
-                return Err(BackendError::new(
-                    "invalid_repo_name",
-                    "Choose a valid repository folder name",
-                ));
-            }
-            let config_values = config.get_config()?;
-            let root = Path::new(&config_values.projects_dir)
-                .canonicalize()
-                .map_err(|error| BackendError::new("projects_dir", error))?;
-            let destination = root.join(&directory_name);
-            if destination.exists() {
-                return Err(BackendError::new(
-                    "destination_exists",
-                    "The destination already exists",
-                ));
-            }
-            crate::github::clone_repository(&url, &destination)?;
-            config.add_known_repo(destination.to_string_lossy().into_owned())?;
-            Ok(destination.to_string_lossy().into_owned())
-        })
+        global_job(
+            &app,
+            "github-clone",
+            "Clone repository",
+            |cancelled, job_id| {
+                if !crate::github::valid_repository_name(&directory_name) {
+                    return Err(BackendError::new(
+                        "invalid_repo_name",
+                        "Choose a valid repository folder name",
+                    ));
+                }
+                let config_values = config.get_config()?;
+                let root = Path::new(&config_values.projects_dir)
+                    .canonicalize()
+                    .map_err(|error| BackendError::new("projects_dir", error))?;
+                let destination = root.join(&directory_name);
+                if destination.exists() {
+                    return Err(BackendError::new(
+                        "destination_exists",
+                        "The destination already exists",
+                    ));
+                }
+                crate::github::clone_repository_with(
+                    &url,
+                    &destination,
+                    Some(cancelled),
+                    |percent| emit_job_progress(&app, job_id, percent),
+                )?;
+                config.add_known_repo(destination.to_string_lossy().into_owned())?;
+                Ok(destination.to_string_lossy().into_owned())
+            },
+        )
     })
     .await
 }
@@ -714,79 +777,73 @@ async fn clone_github_repository(
 async fn create_and_clone_github_repository(
     app: AppHandle,
     config: State<'_, Arc<ConfigManager>>,
-    owner: String,
-    name: String,
-    description: String,
-    private: bool,
-    add_readme: bool,
-    gitignore: Option<String>,
-    license: Option<String>,
+    request: crate::github::GithubCreateRequest,
 ) -> Result<String> {
     let config = Arc::clone(&config);
     blocking(move || {
-        global_job(&app, "github-create", "Create and clone repository", || {
-            let config_values = config.get_config()?;
-            let root = Path::new(&config_values.projects_dir)
-                .canonicalize()
-                .map_err(|error| BackendError::new("projects_dir", error))?;
-            let destination = root.join(&name);
-            if destination.exists() {
-                return Err(BackendError::new(
-                    "destination_exists",
-                    "The destination already exists",
-                ));
-            }
-            crate::github::create_github_repo(
-                &owner,
-                &name,
-                &description,
-                private,
-                add_readme,
-                gitignore.as_deref(),
-                license.as_deref(),
-            )?;
-            let url = if crate::github::git_protocol() == "ssh" {
-                format!("git@github.com:{owner}/{name}.git")
-            } else {
-                format!("https://github.com/{owner}/{name}.git")
-            };
-            if let Err(error) = crate::github::clone_repository(&url, &destination) {
-                return Err(BackendError::new(
-                    "created_clone_failed",
-                    format!(
-                        "The GitHub repository was created, but cloning failed: {}",
-                        crate::repo::jobs::redact_credentials(&error.message)
-                    ),
-                ));
-            }
-            config.add_known_repo(destination.to_string_lossy().into_owned())?;
-            Ok(destination.to_string_lossy().into_owned())
-        })
+        global_job(
+            &app,
+            "github-create",
+            "Create and clone repository",
+            |cancelled, job_id| {
+                let config_values = config.get_config()?;
+                let root = Path::new(&config_values.projects_dir)
+                    .canonicalize()
+                    .map_err(|error| BackendError::new("projects_dir", error))?;
+                if !crate::github::valid_repository_name(&request.directory_name) {
+                    return Err(BackendError::new(
+                        "invalid_repo_name",
+                        "Choose a valid repository folder name",
+                    ));
+                }
+                let destination = root.join(&request.directory_name);
+                if destination.exists() {
+                    return Err(BackendError::new(
+                        "destination_exists",
+                        "The destination already exists",
+                    ));
+                }
+                crate::github::create_github_repo_with(&request, Some(cancelled), |percent| {
+                    emit_job_progress(&app, job_id, percent)
+                })?;
+                let url = if crate::github::git_protocol() == "ssh" {
+                    format!("git@github.com:{}/{}.git", request.owner, request.name)
+                } else {
+                    format!("https://github.com/{}/{}.git", request.owner, request.name)
+                };
+                if let Err(error) = crate::github::clone_repository_with(
+                    &url,
+                    &destination,
+                    Some(cancelled),
+                    |percent| emit_job_progress(&app, job_id, percent),
+                ) {
+                    return Err(BackendError::new(
+                        "created_clone_failed",
+                        format!(
+                            "The GitHub repository was created, but cloning failed: {}",
+                            crate::repo::jobs::redact_credentials(&error.message)
+                        ),
+                    ));
+                }
+                config.add_known_repo(destination.to_string_lossy().into_owned())?;
+                Ok(destination.to_string_lossy().into_owned())
+            },
+        )
     })
     .await
 }
 
 #[tauri::command]
 async fn publish_to_github(
-    app: AppHandle,
     backend: State<'_, Arc<Backend>>,
     repo_id: String,
     owner: String,
     name: String,
     description: String,
     private: bool,
-) -> Result<()> {
+) -> Result<JobId> {
     let backend = Arc::clone(&backend);
-    blocking(move || {
-        let source = backend.repo_path(&repo_id)?;
-        global_job(
-            &app,
-            "github-publish",
-            "Publish repository to GitHub",
-            || crate::github::publish_github_repo(&source, &owner, &name, &description, private),
-        )
-    })
-    .await
+    blocking(move || backend.publish_github(&repo_id, &owner, &name, &description, private)).await
 }
 
 #[tauri::command]
@@ -1713,6 +1770,7 @@ pub fn run() {
             stash_and_checkout,
             get_config,
             github_status,
+            cancel_github_job,
             github_git_protocol,
             github_repositories,
             github_choices,

@@ -4,10 +4,14 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
+    io::Read,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    sync::mpsc,
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const REPO_JSON_FIELDS: &str =
@@ -47,6 +51,19 @@ pub struct GithubChoices {
     pub licenses: Vec<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GithubCreateRequest {
+    pub owner: String,
+    pub name: String,
+    pub description: String,
+    pub private: bool,
+    pub add_readme: bool,
+    pub gitignore: Option<String>,
+    pub license: Option<String>,
+    pub directory_name: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CloneDestination {
     pub path: String,
@@ -62,17 +79,169 @@ pub fn github_environment(command: &mut Command) -> &mut Command {
         .env("GIT_TERMINAL_PROMPT", "0")
 }
 
+fn terminate_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // The child is started in its own process group so cancellation also
+        // stops helper processes such as Git spawned by the GitHub CLI.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+}
+
+fn process_percent(chunk: &[u8]) -> Option<u8> {
+    let text = String::from_utf8_lossy(chunk);
+    if !text.contains("Receiving objects")
+        && !text.contains("Resolving deltas")
+        && !text.contains("Updating files")
+    {
+        return None;
+    }
+    text.split('%')
+        .next()
+        .and_then(|before| before.split_whitespace().last())
+        .and_then(|digits| digits.parse::<u8>().ok())
+        .filter(|percent| *percent <= 100)
+}
+
+fn run_process(
+    program: &str,
+    args: &[String],
+    cancelled: Option<&AtomicBool>,
+    mut progress: impl FnMut(u8),
+) -> Result<Output> {
+    let mut command = Command::new(program);
+    github_environment(&mut command)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(|error| {
+        BackendError::new("process_start", redact_credentials(&error.to_string()))
+    })?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| BackendError::new("process_io", "Could not read process output"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| BackendError::new("process_io", "Could not read process progress"))?;
+    let stdout_reader = thread::spawn(move || {
+        let mut reader = stdout;
+        let mut output = Vec::new();
+        reader.read_to_end(&mut output).map(|_| output)
+    });
+    let (sender, receiver) = mpsc::channel();
+    let stderr_reader = thread::spawn(move || {
+        let mut reader = stderr;
+        let mut buffer = [0u8; 4096];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    if sender.send(buffer[..count].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let mut stderr_tail = Vec::new();
+    let mut was_cancelled = false;
+    let mut timed_out = false;
+    let status = loop {
+        while let Ok(chunk) = receiver.try_recv() {
+            if let Some(percent) = process_percent(&chunk) {
+                progress(percent);
+            }
+            stderr_tail.extend_from_slice(&chunk);
+            if stderr_tail.len() > 32 * 1024 {
+                stderr_tail.drain(..stderr_tail.len() - 32 * 1024);
+            }
+        }
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|error| BackendError::new("process_wait", error))?
+        {
+            break status;
+        }
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            was_cancelled = true;
+            terminate_child(&mut child);
+        } else if started.elapsed() >= Duration::from_secs(5 * 60) {
+            timed_out = true;
+            terminate_child(&mut child);
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    while let Ok(chunk) = receiver.try_recv() {
+        if let Some(percent) = process_percent(&chunk) {
+            progress(percent);
+        }
+        stderr_tail.extend_from_slice(&chunk);
+        if stderr_tail.len() > 32 * 1024 {
+            stderr_tail.drain(..stderr_tail.len() - 32 * 1024);
+        }
+    }
+    let _ = stderr_reader.join();
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| BackendError::new("process_io", "Could not collect process output"))?
+        .map_err(|error| BackendError::new("process_io", error))?;
+    if was_cancelled {
+        return Err(BackendError::new("job_cancelled", "Job cancelled"));
+    }
+    let mut output = Output {
+        status,
+        stdout,
+        stderr: stderr_tail,
+    };
+    if timed_out {
+        output
+            .stderr
+            .extend_from_slice(b"\nProcess timed out after five minutes");
+    }
+    Ok(output)
+}
+
 pub fn valid_owner_or_repo_name(value: &str) -> bool {
+    valid_owner(value) || valid_repository_name(value)
+}
+
+pub fn valid_owner(value: &str) -> bool {
     !value.is_empty()
+        && !value.starts_with('-')
+        && value.len() <= 39
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+pub fn valid_repository_name(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
         && !value.starts_with('-')
         && value.len() <= 100
         && value
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 pub fn valid_description(value: &str) -> bool {
-    value.len() <= 350 && !value.chars().any(char::is_control)
+    value.chars().count() <= 350 && !value.chars().any(char::is_control)
 }
 
 pub fn valid_clone_url(value: &str) -> bool {
@@ -89,11 +258,16 @@ pub fn valid_clone_url(value: &str) -> bool {
                 && url.host_str().is_some()
                 && url.username().is_empty()
                 && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
         });
     }
     if let Some(rest) = value.strip_prefix("ssh://") {
         return url::Url::parse(&format!("ssh://{rest}")).is_ok_and(|url| {
-            url.host_str().is_some() && url.username().is_empty() && url.password().is_none()
+            url.host_str().is_some()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
         });
     }
     if let Some(rest) = value.strip_prefix("git@github.com:") {
@@ -110,6 +284,8 @@ pub fn valid_clone_url(value: &str) -> bool {
             && !path.starts_with('-')
             && path.split('/').all(|part| {
                 !part.is_empty()
+                    && part != "."
+                    && part != ".."
                     && part
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || b"-_.@".contains(&byte))
@@ -124,12 +300,28 @@ fn valid_repo_path(path: &str) -> bool {
     matches!(
         (parts.next(), parts.next(), parts.next()),
         (Some(owner), Some(repo), None)
-            if valid_owner_or_repo_name(owner) && valid_owner_or_repo_name(repo)
+            if valid_owner(owner) && valid_repository_name(repo)
     )
 }
 
 pub fn github_status_argv() -> Vec<&'static str> {
     vec!["auth", "status", "--hostname", "github.com"]
+}
+
+pub fn gh_version_argv() -> Vec<&'static str> {
+    vec!["--version"]
+}
+
+pub fn git_protocol_argv() -> Vec<&'static str> {
+    vec!["config", "get", "git_protocol"]
+}
+
+pub fn gitignore_templates_argv() -> Vec<&'static str> {
+    vec!["api", "gitignore/templates", "--jq", ".[]"]
+}
+
+pub fn licenses_argv() -> Vec<&'static str> {
+    vec!["api", "licenses", "--jq", ".[].key"]
 }
 
 pub fn own_repos_argv() -> Vec<&'static str> {
@@ -245,7 +437,7 @@ pub fn clone_destination(
     repo_name: &str,
     url: &str,
 ) -> Result<CloneDestination> {
-    if !valid_owner_or_repo_name(repo_name) || !valid_clone_url(url) {
+    if !valid_repository_name(repo_name) || !valid_clone_url(url) {
         return Err(BackendError::new(
             "invalid_clone_request",
             "Invalid repository name or URL",
@@ -295,8 +487,10 @@ fn normalize_remote(url: &str) -> String {
 }
 
 pub fn parse_auth_status(output: &str, successful: bool) -> GithubStatus {
-    let mut accounts = Vec::new();
+    let mut github_accounts = Vec::new();
     let mut hosts = Vec::new();
+    let mut current_github_account = None;
+    let mut active_account = None;
     for line in output.lines() {
         if line.contains("Logged in to ") {
             if let Some(host) = line
@@ -307,26 +501,30 @@ pub fn parse_auth_status(output: &str, successful: bool) -> GithubStatus {
                 if !hosts.iter().any(|entry| entry == host) {
                     hosts.push(host.to_owned());
                 }
-            }
-            if let Some(account) = line
-                .split(" account ")
-                .nth(1)
-                .and_then(|part| part.split_whitespace().next())
-            {
-                if !accounts.iter().any(|entry| entry == account) {
-                    accounts.push(account.to_owned());
+                if host == "github.com" {
+                    if let Some(account) = line
+                        .split(" account ")
+                        .nth(1)
+                        .and_then(|part| part.split_whitespace().next())
+                    {
+                        current_github_account = Some(account.to_owned());
+                        if !github_accounts.iter().any(|entry| entry == account) {
+                            github_accounts.push(account.to_owned());
+                        }
+                    }
+                } else {
+                    current_github_account = None;
                 }
             }
+        } else if line.contains("Active account: true") {
+            active_account = current_github_account.clone();
         }
     }
-    let logged_in = successful
-        && accounts
-            .iter()
-            .any(|_| hosts.iter().any(|host| host == "github.com"));
+    let logged_in = successful && !github_accounts.is_empty();
     GithubStatus {
         installed: true,
         logged_in,
-        login: accounts.into_iter().next(),
+        login: active_account.or_else(|| github_accounts.into_iter().next()),
         hosts,
     }
 }
@@ -338,11 +536,15 @@ fn output_text(output: &Output) -> String {
 }
 
 fn run_gh(args: &[String]) -> Result<Output> {
-    let mut command = Command::new("gh");
-    github_environment(&mut command).args(args);
-    command
-        .output()
-        .map_err(|error| BackendError::new("github_cli", redact_credentials(&error.to_string())))
+    run_gh_with(args, None, |_| {})
+}
+
+fn run_gh_with(
+    args: &[String],
+    cancelled: Option<&AtomicBool>,
+    progress: impl FnMut(u8),
+) -> Result<Output> {
+    run_process("gh", args, cancelled, progress)
 }
 
 fn gh_text(args: Vec<String>) -> Result<String> {
@@ -358,8 +560,8 @@ fn gh_text(args: Vec<String>) -> Result<String> {
 
 pub fn github_status() -> GithubStatus {
     let mut version = Command::new("gh");
-    github_environment(&mut version).arg("--version");
-    if version.output().is_err() {
+    github_environment(&mut version).args(gh_version_argv());
+    if !version.output().is_ok_and(|output| output.status.success()) {
         return GithubStatus::default();
     }
     let output = run_gh(
@@ -392,7 +594,7 @@ pub fn list_repositories() -> Result<GithubRepoList> {
     let organizations = orgs
         .lines()
         .map(str::trim)
-        .filter(|org| valid_owner_or_repo_name(org))
+        .filter(|org| valid_owner(org))
         .collect::<Vec<_>>();
     let mut repos = parse_repo_list(&own)?;
     let org_results = thread::scope(|scope| {
@@ -420,10 +622,8 @@ pub fn list_repositories() -> Result<GithubRepoList> {
     });
     org_results?;
     repos.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-    repos.dedup_by(|left, right| {
-        left.name_with_owner
-            .eq_ignore_ascii_case(&right.name_with_owner)
-    });
+    let mut seen = HashSet::new();
+    repos.retain(|repo| seen.insert(repo.name_with_owner.to_ascii_lowercase()));
     Ok(GithubRepoList {
         repos,
         cached_at: SystemTime::now()
@@ -434,6 +634,35 @@ pub fn list_repositories() -> Result<GithubRepoList> {
 }
 
 pub fn get_choices() -> Result<GithubChoices> {
+    let owners = get_owners()?;
+    let gitignore_templates = gh_text(
+        gitignore_templates_argv()
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    )
+    .map(|output| {
+        output
+            .lines()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .collect()
+    })?;
+    let licenses = gh_text(licenses_argv().into_iter().map(str::to_owned).collect())?
+        .lines()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect();
+    Ok(GithubChoices {
+        owners,
+        gitignore_templates,
+        licenses,
+    })
+}
+
+pub fn get_owners() -> Result<Vec<String>> {
     let account = github_status().login.into_iter().collect::<Vec<_>>();
     let orgs = gh_text(
         organizations_argv()
@@ -445,41 +674,12 @@ pub fn get_choices() -> Result<GithubChoices> {
     owners.extend(
         orgs.lines()
             .map(str::trim)
-            .filter(|org| valid_owner_or_repo_name(org))
+            .filter(|org| valid_owner(org))
             .map(str::to_owned),
     );
     owners.sort();
     owners.dedup();
-    let gitignore_templates = gh_text(vec![
-        "api".into(),
-        "gitignore/templates".into(),
-        "--jq".into(),
-        "keys[]".into(),
-    ])
-    .map(|output| {
-        output
-            .lines()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-            .collect()
-    })?;
-    let licenses = gh_text(vec![
-        "api".into(),
-        "licenses".into(),
-        "--jq".into(),
-        ".[].key".into(),
-    ])?
-    .lines()
-    .map(str::trim)
-    .filter(|value| !value.is_empty())
-    .map(str::to_owned)
-    .collect();
-    Ok(GithubChoices {
-        owners,
-        gitignore_templates,
-        licenses,
-    })
+    Ok(owners)
 }
 
 pub fn create_github_repo(
@@ -491,30 +691,55 @@ pub fn create_github_repo(
     gitignore: Option<&str>,
     license: Option<&str>,
 ) -> Result<()> {
-    validate_repo_form(owner, name, description)?;
+    let request = GithubCreateRequest {
+        owner: owner.to_owned(),
+        name: name.to_owned(),
+        description: description.to_owned(),
+        private,
+        add_readme,
+        gitignore: gitignore.map(str::to_owned),
+        license: license.map(str::to_owned),
+        directory_name: name.to_owned(),
+    };
+    create_github_repo_with(&request, None, |_| {})
+}
+
+pub fn create_github_repo_with(
+    request: &GithubCreateRequest,
+    cancelled: Option<&AtomicBool>,
+    progress: impl FnMut(u8),
+) -> Result<()> {
+    validate_repo_form(&request.owner, &request.name, &request.description)?;
     let choices = get_choices()?;
-    if gitignore.is_some_and(|template| {
+    if request.gitignore.as_deref().is_some_and(|template| {
         !choices
             .gitignore_templates
             .iter()
             .any(|entry| entry == template)
-    }) || license.is_some_and(|license| !choices.licenses.iter().any(|entry| entry == license))
-        || !choices.owners.iter().any(|entry| entry == owner)
+    }) || request
+        .license
+        .as_deref()
+        .is_some_and(|license| !choices.licenses.iter().any(|entry| entry == license))
+        || !choices.owners.iter().any(|entry| entry == &request.owner)
     {
         return Err(BackendError::new(
             "invalid_github_choice",
             "Choose an owner, .gitignore template, and license from the available lists",
         ));
     }
-    let output = run_gh(&create_repo_argv(
-        owner,
-        name,
-        description,
-        private,
-        add_readme,
-        gitignore,
-        license,
-    ))?;
+    let output = run_gh_with(
+        &create_repo_argv(
+            &request.owner,
+            &request.name,
+            &request.description,
+            request.private,
+            request.add_readme,
+            request.gitignore.as_deref(),
+            request.license.as_deref(),
+        ),
+        cancelled,
+        progress,
+    )?;
     if !output.status.success() {
         return Err(BackendError::new(
             "github_create",
@@ -531,7 +756,46 @@ pub fn publish_github_repo(
     description: &str,
     private: bool,
 ) -> Result<()> {
+    publish_github_repo_with(source, owner, name, description, private, None, |_| {})
+}
+
+pub fn publish_github_repo_with(
+    source: &Path,
+    owner: &str,
+    name: &str,
+    description: &str,
+    private: bool,
+    cancelled: Option<&AtomicBool>,
+    progress: impl FnMut(u8),
+) -> Result<()> {
+    validate_publish_target(source, owner, name, description)?;
+    let output = run_gh_with(
+        &publish_repo_argv(owner, name, description, private, source),
+        cancelled,
+        progress,
+    )?;
+    if !output.status.success() {
+        return Err(BackendError::new(
+            "github_publish",
+            output_text(&output).trim().to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_publish_target(
+    source: &Path,
+    owner: &str,
+    name: &str,
+    description: &str,
+) -> Result<()> {
     validate_repo_form(owner, name, description)?;
+    if !get_owners()?.iter().any(|entry| entry == owner) {
+        return Err(BackendError::new(
+            "invalid_github_owner",
+            "Choose your account or an organization you belong to",
+        ));
+    }
     let repo = gix::open(source).map_err(|error| BackendError::new("not_repository", error))?;
     if repo.head_id().is_err() {
         return Err(BackendError::new(
@@ -545,27 +809,14 @@ pub fn publish_github_repo(
             "This repository already has a remote",
         ));
     }
-    let output = run_gh(&publish_repo_argv(
-        owner,
-        name,
-        description,
-        private,
-        source,
-    ))?;
-    if !output.status.success() {
-        return Err(BackendError::new(
-            "github_publish",
-            output_text(&output).trim().to_owned(),
-        ));
-    }
     Ok(())
 }
 
 pub fn validate_repo_form(owner: &str, name: &str, description: &str) -> Result<()> {
-    if !valid_owner_or_repo_name(owner) || !valid_owner_or_repo_name(name) {
+    if !valid_owner(owner) || !valid_repository_name(name) {
         return Err(BackendError::new(
             "invalid_repo_name",
-            "Owner and repository name may contain only letters, numbers, hyphens, and underscores",
+            "Owner names allow letters, numbers, and hyphens; repository names also allow dots and underscores",
         ));
     }
     if !valid_description(description) {
@@ -578,46 +829,69 @@ pub fn validate_repo_form(owner: &str, name: &str, description: &str) -> Result<
 }
 
 pub fn clone_repository(url: &str, destination: &Path) -> Result<()> {
+    clone_repository_with(url, destination, None, |_| {})
+}
+
+pub fn clone_repository_with(
+    url: &str,
+    destination: &Path,
+    cancelled: Option<&AtomicBool>,
+    progress: impl FnMut(u8),
+) -> Result<()> {
     if !valid_clone_url(url) {
         return Err(BackendError::new(
             "invalid_clone_url",
             "Enter a valid HTTPS or SSH Git URL",
         ));
     }
-    let created_destination = !destination.exists();
-    let mut command = Command::new("git");
-    github_environment(&mut command)
-        .args(clone_argv(url, destination))
-        .stderr(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null());
-    let output = command
-        .output()
-        .map_err(|error| BackendError::new("git_clone", redact_credentials(&error.to_string())))?;
+    clone_from_validated_url(url, destination, cancelled, progress)
+}
+
+fn clone_from_validated_url(
+    url: &str,
+    destination: &Path,
+    cancelled: Option<&AtomicBool>,
+    progress: impl FnMut(u8),
+) -> Result<()> {
+    std::fs::create_dir(destination).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            BackendError::new("destination_exists", "The destination already exists")
+        } else {
+            BackendError::new("clone_destination", error)
+        }
+    })?;
+    let output = match run_process("git", &clone_argv(url, destination), cancelled, progress) {
+        Ok(output) => output,
+        Err(error) => {
+            remove_created_clone(destination)?;
+            return Err(error);
+        }
+    };
     if output.status.success() {
         return Ok(());
     }
-    if created_destination && destination.exists() {
-        std::fs::remove_dir_all(destination)
-            .map_err(|error| BackendError::new("clone_cleanup", error))?;
-    }
+    remove_created_clone(destination)?;
     Err(BackendError::new(
         "git_clone",
         redact_credentials(&String::from_utf8_lossy(&output.stderr)),
     ))
 }
 
+fn remove_created_clone(destination: &Path) -> Result<()> {
+    std::fs::remove_dir_all(destination).map_err(|error| BackendError::new("clone_cleanup", error))
+}
+
 pub fn git_protocol() -> String {
-    let mut command = Command::new("gh");
-    github_environment(&mut command)
-        .args(["config", "get", "git_protocol"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    command
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .unwrap_or_else(|| "https".into())
+    run_gh(
+        &git_protocol_argv()
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+    )
+    .ok()
+    .filter(|output| output.status.success())
+    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    .unwrap_or_else(|| "https".into())
 }
 
 pub fn clone_url<'a>(repo: &'a GithubRepo, protocol: &str) -> &'a str {
@@ -639,10 +913,15 @@ mod tests {
     #[test]
     fn validates_owner_names_and_descriptions() {
         assert!(valid_owner_or_repo_name("my-org_2"));
+        assert!(valid_owner("my-org"));
+        assert!(!valid_owner("my_org"));
+        assert!(valid_repository_name("my.repo_2"));
+        assert!(!valid_repository_name(".."));
         assert!(!valid_owner_or_repo_name("-owner"));
         assert!(!valid_owner_or_repo_name("owner/name"));
         assert!(!valid_owner_or_repo_name("bad name"));
         assert!(valid_description(&"x".repeat(350)));
+        assert!(valid_description(&"é".repeat(350)));
         assert!(!valid_description(&"x".repeat(351)));
         assert!(!valid_description("bad\nvalue"));
     }
@@ -655,6 +934,7 @@ mod tests {
             "git@github.com:owner/repo.git",
             "https://git.example.test/group/repo.git",
             "ssh://git.example.test/group/repo.git",
+            "ssh://git@git.example.test/group/repo.git",
             "git@example.test:group/repo.git",
         ] {
             assert!(valid_clone_url(url), "{url}");
@@ -725,6 +1005,44 @@ mod tests {
             github_status_argv(),
             ["auth", "status", "--hostname", "github.com"]
         );
+        assert_eq!(gh_version_argv(), ["--version"]);
+        assert_eq!(git_protocol_argv(), ["config", "get", "git_protocol"]);
+        assert_eq!(
+            own_repos_argv(),
+            [
+                "repo",
+                "list",
+                "--limit",
+                "1000",
+                "--json",
+                REPO_JSON_FIELDS
+            ]
+        );
+        assert_eq!(
+            org_repos_argv("my-org"),
+            [
+                "repo",
+                "list",
+                "my-org",
+                "--limit",
+                "1000",
+                "--json",
+                REPO_JSON_FIELDS
+            ]
+        );
+        assert_eq!(
+            organizations_argv(),
+            ["api", "user/orgs", "--jq", ".[].login"]
+        );
+        assert_eq!(
+            gitignore_templates_argv(),
+            ["api", "gitignore/templates", "--jq", ".[]"]
+        );
+        assert_eq!(licenses_argv(), ["api", "licenses", "--jq", ".[].key"]);
+        assert_eq!(
+            create_repo_argv("me", "repo", "", false, false, None, None),
+            ["repo", "create", "me/repo", "--public", "--clone=false"]
+        );
     }
 
     #[test]
@@ -735,6 +1053,14 @@ mod tests {
         assert_eq!(status.login.as_deref(), Some("alice"));
         assert_eq!(status.hosts, ["github.com"]);
         assert!(!parse_auth_status("You are not logged into any GitHub hosts", false).logged_in);
+    }
+
+    #[test]
+    fn account_is_selected_only_from_github_com() {
+        let output = "Logged in to enterprise.example account enterprise-user (keyring)\nLogged in to github.com account first-user (keyring)\n  - Active account: false\nLogged in to github.com account active-user (keyring)\n  - Active account: true";
+        let status = parse_auth_status(output, true);
+        assert_eq!(status.login.as_deref(), Some("active-user"));
+        assert_eq!(status.hosts, ["enterprise.example", "github.com"]);
     }
 
     #[test]
@@ -760,5 +1086,216 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair == ["auth", "token"])
         );
+    }
+
+    #[test]
+    fn local_bare_repository_clone_succeeds() {
+        let temp = tempfile::tempdir().unwrap();
+        let bare = temp.path().join("remote.git");
+        let destination = temp.path().join("clone");
+        assert!(
+            Command::new("git")
+                .args(["init", "--bare", bare.to_str().unwrap()])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        clone_from_validated_url(bare.to_str().unwrap(), &destination, None, |_| {}).unwrap();
+        assert!(destination.join(".git").exists());
+    }
+
+    #[test]
+    fn clone_preserves_an_existing_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("existing");
+        std::fs::create_dir(&destination).unwrap();
+        let marker = destination.join("keep.txt");
+        std::fs::write(&marker, "keep").unwrap();
+
+        let error =
+            clone_repository("https://github.com/owner/repo.git", &destination).unwrap_err();
+
+        assert_eq!(error.code, "destination_exists");
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "keep");
+    }
+
+    #[test]
+    fn clone_destination_recognizes_same_remote_and_suggests_suffix() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("projects");
+        std::fs::create_dir(&root).unwrap();
+        let existing = root.join("repo");
+        std::fs::create_dir(&existing).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", existing.to_str().unwrap()])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-C",
+                    existing.to_str().unwrap(),
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/me/repo.git",
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let same = clone_destination(&root, "repo", "https://github.com/me/repo").unwrap();
+        assert!(same.exists && same.same_repo);
+        let different = clone_destination(&root, "repo", "https://github.com/other/repo").unwrap();
+        assert_eq!(Path::new(&different.path), root.join("repo-2"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_gh_cli_lists_creates_and_publishes_without_requesting_tokens() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let fake_bin = temp.path().join("bin");
+        std::fs::create_dir(&fake_bin).unwrap();
+        let gh = fake_bin.join("gh");
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+printf '<%s>' "$@" >> "$FAKE_GH_TRACE"
+printf '\n' >> "$FAKE_GH_TRACE"
+if [ "$1" = auth ] && [ "$2" = token ]; then
+  echo "FAKE_TOKEN"
+  exit 97
+fi
+if [ "$GH_PROMPT_DISABLED" != 1 ] || [ "$GH_NO_UPDATE_NOTIFIER" != 1 ] || [ "$NO_COLOR" != 1 ] || [ "$GIT_TERMINAL_PROMPT" != 0 ]; then
+  echo "required non-interactive environment missing" >&2
+  exit 98
+fi
+if [ "$1" = --version ]; then echo "gh version test"; exit 0; fi
+if [ "$1" = auth ] && [ "$2" = status ]; then
+  printf 'Logged in to github.com account alice (keyring)\n'
+  exit 0
+fi
+if [ "$1" = repo ] && [ "$2" = list ]; then
+  if [ "$3" = org-one ]; then
+    printf '[{"nameWithOwner":"org-one/project","description":"Org project","isPrivate":false,"isFork":false,"isArchived":false,"updatedAt":"2025-02-01T00:00:00Z","url":"https://github.com/org-one/project","sshUrl":"git@github.com:org-one/project.git"}]\n'
+  else
+    printf '[{"nameWithOwner":"alice/project","description":"My project","isPrivate":true,"isFork":false,"isArchived":false,"updatedAt":"2025-01-01T00:00:00Z","url":"https://github.com/alice/project","sshUrl":"git@github.com:alice/project.git"}]\n'
+  fi
+  exit 0
+fi
+if [ "$1" = api ] && [ "$2" = user/orgs ]; then echo org-one; exit 0; fi
+if [ "$1" = api ] && [ "$2" = gitignore/templates ]; then echo Rust; exit 0; fi
+if [ "$1" = api ] && [ "$2" = licenses ]; then echo mit; exit 0; fi
+if [ "$1" = config ] && [ "$2" = get ]; then echo https; exit 0; fi
+if [ "$1" = repo ] && [ "$2" = create ]; then exit 0; fi
+echo "unexpected gh arguments" >&2
+exit 2
+"#,
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&gh).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&gh, permissions).unwrap();
+        let trace = temp.path().join("trace");
+        let path = std::env::join_paths(std::iter::once(fake_bin.clone()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "github::tests::fake_gh_cli_child_flow",
+                "--nocapture",
+            ])
+            .env("PATH", path)
+            .env("FAKE_GH_TRACE", &trace)
+            .env("FAKE_GH_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let trace = std::fs::read_to_string(trace).unwrap();
+        assert!(!trace.contains("<auth><token>"));
+        assert!(trace.contains("<repo><list><org-one>"));
+        assert!(trace.contains("<--source>"));
+        assert!(trace.contains("<--push>"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_gh_cli_child_flow() {
+        if std::env::var_os("FAKE_GH_CHILD").is_none() {
+            return;
+        }
+        let repos = list_repositories().unwrap();
+        assert_eq!(repos.repos.len(), 2);
+        assert_eq!(repos.repos[0].name_with_owner, "org-one/project");
+        let choices = get_choices().unwrap();
+        assert!(choices.owners.contains(&"alice".into()));
+        assert!(choices.owners.contains(&"org-one".into()));
+        assert_eq!(choices.gitignore_templates, ["Rust"]);
+        assert_eq!(choices.licenses, ["mit"]);
+        create_github_repo(
+            "org-one",
+            "new-repo",
+            "description",
+            true,
+            true,
+            Some("Rust"),
+            Some("mit"),
+        )
+        .unwrap();
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("publish-source");
+        std::fs::create_dir(&repo).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", repo.to_str().unwrap()])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(repo.join("README.md"), "publish test").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-C", repo.to_str().unwrap(), "add", "README.md"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-C",
+                    repo.to_str().unwrap(),
+                    "-c",
+                    "user.name=Gitreal Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "-m",
+                    "test",
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        publish_github_repo(&repo, "org-one", "published", "", false).unwrap();
     }
 }

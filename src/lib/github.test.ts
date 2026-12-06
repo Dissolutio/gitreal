@@ -62,6 +62,8 @@ describe("GitHub repository helpers", () => {
     expect(validateGithubForm("alice", "bad/repo", "")).toBe(false);
     expect(validateGithubForm("alice", "repo", "bad\ntext")).toBe(false);
     expect(validateGithubForm("alice", "repo", "x".repeat(351))).toBe(false);
+    expect(validateGithubForm("alice", "repo", "😀".repeat(350))).toBe(true);
+    expect(validateGithubForm("alice", "repo", "😀".repeat(351))).toBe(false);
   });
 
   it("uses the ten-minute cache unless explicitly refreshed", async () => {

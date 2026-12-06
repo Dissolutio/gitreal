@@ -72,12 +72,18 @@ impl JobSpec {
             program: OsString::from("git"),
         }
     }
+
+    pub fn with_program(mut self, program: impl Into<OsString>) -> Self {
+        self.program = program.into();
+        self
+    }
 }
 
 enum QueueMessage {
     Run {
         id: JobId,
         spec: JobSpec,
+        cancelled: Arc<AtomicBool>,
         after_job: Box<dyn FnOnce() + Send>,
     },
 }
@@ -85,6 +91,7 @@ enum QueueMessage {
 pub struct JobQueue {
     sender: mpsc::Sender<QueueMessage>,
     cancelled: Arc<AtomicBool>,
+    cancellations: Arc<std::sync::Mutex<std::collections::HashMap<JobId, Arc<AtomicBool>>>>,
     pending: Arc<std::sync::atomic::AtomicUsize>,
     pending_fetches: Arc<std::sync::atomic::AtomicUsize>,
     pending_history_operations: Arc<std::sync::atomic::AtomicUsize>,
@@ -131,6 +138,8 @@ impl JobQueue {
         let (sender, receiver) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
+        let cancellations = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let worker_cancellations = Arc::clone(&cancellations);
         let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let worker_pending = Arc::clone(&pending);
         let pending_fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -145,6 +154,7 @@ impl JobQueue {
                 while let Ok(QueueMessage::Run {
                     id,
                     spec,
+                    cancelled: job_cancelled,
                     after_job,
                 }) = receiver.recv()
                 {
@@ -157,8 +167,11 @@ impl JobQueue {
                         is_history_operation: is_operation_in_progress(&spec.kind),
                     };
                     if worker_cancelled.load(Ordering::Acquire) {
+                        if let Ok(mut jobs) = worker_cancellations.lock() {
+                            jobs.remove(&id);
+                        }
                         event_sink.job_finished(JobFinished {
-                            job_id: id,
+                            job_id: id.clone(),
                             repo_id: worker_repo_id.clone(),
                             kind: spec.kind,
                             label: spec.label,
@@ -178,7 +191,7 @@ impl JobQueue {
                         label: spec.label.clone(),
                         background: spec.background,
                     });
-                    let result = run_git(&spec);
+                    let result = run_git(&spec, &job_cancelled);
                     after_job();
                     let (ok, message, stderr_tail, action) = match result {
                         Ok(output) if output.success => {
@@ -263,8 +276,11 @@ impl JobQueue {
                     };
                     let message = redact_credentials(&message);
                     let stderr_tail = redact_credentials(&stderr_tail);
+                    if let Ok(mut jobs) = worker_cancellations.lock() {
+                        jobs.remove(&id);
+                    }
                     event_sink.job_finished(JobFinished {
-                        job_id: id,
+                        job_id: id.clone(),
                         repo_id: worker_repo_id.clone(),
                         kind: spec.kind,
                         label: spec.label,
@@ -280,6 +296,7 @@ impl JobQueue {
         Self {
             sender,
             cancelled,
+            cancellations,
             pending,
             pending_fetches,
             pending_history_operations,
@@ -293,6 +310,14 @@ impl JobQueue {
         after_job: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<JobId> {
         let id = format!("job-{}", NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed));
+        let job_cancelled = Arc::new(AtomicBool::new(false));
+        if let Ok(mut jobs) = self.cancellations.lock() {
+            jobs.insert(id.clone(), Arc::clone(&job_cancelled));
+        } else {
+            return Err(std::io::Error::other(
+                "Git job cancellation state unavailable",
+            ));
+        }
         self.pending.fetch_add(1, Ordering::AcqRel);
         let is_fetch = spec.kind == "fetch";
         if is_fetch {
@@ -308,9 +333,13 @@ impl JobQueue {
             .send(QueueMessage::Run {
                 id: id.clone(),
                 spec,
+                cancelled: job_cancelled,
                 after_job: Box::new(after_job),
             })
             .map_err(|error| {
+                if let Ok(mut jobs) = self.cancellations.lock() {
+                    jobs.remove(&id);
+                }
                 self.pending.fetch_sub(1, Ordering::AcqRel);
                 if is_fetch {
                     self.pending_fetches.fetch_sub(1, Ordering::AcqRel);
@@ -340,6 +369,17 @@ impl JobQueue {
     pub fn cancel_queued(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
+
+    pub fn cancel_job(&self, job_id: &str) -> bool {
+        let Ok(jobs) = self.cancellations.lock() else {
+            return false;
+        };
+        let Some(cancelled) = jobs.get(job_id) else {
+            return false;
+        };
+        cancelled.store(true, Ordering::Release);
+        true
+    }
 }
 
 struct GitOutput {
@@ -352,7 +392,7 @@ struct GitOutput {
     failed_step: usize,
 }
 
-fn run_git(spec: &JobSpec) -> Result<GitOutput, String> {
+fn run_git(spec: &JobSpec, cancelled: &AtomicBool) -> Result<GitOutput, String> {
     for precondition in &spec.preconditions {
         let metadata_failure = match precondition {
             JobPrecondition::NoOperation => crate::repo::history_ops::detect_operation(&spec.cwd)
@@ -376,7 +416,14 @@ fn run_git(spec: &JobSpec) -> Result<GitOutput, String> {
                 "HEAD".into(),
                 upstream.clone(),
             ];
-            let result = run_git_args(&spec.program, &spec.cwd, &args, spec.timeout, &spec.envs)?;
+            let result = run_git_args(
+                &spec.program,
+                &spec.cwd,
+                &args,
+                spec.timeout,
+                &spec.envs,
+                Some(cancelled),
+            )?;
             if result.success {
                 return Ok(precondition_failure(
                     format!(
@@ -424,7 +471,14 @@ fn run_git(spec: &JobSpec) -> Result<GitOutput, String> {
             | JobPrecondition::OperationIs { .. }
             | JobPrecondition::HeadNotPushed { .. } => continue,
         };
-        let result = run_git_args(&spec.program, &spec.cwd, &args, spec.timeout, &spec.envs)?;
+        let result = run_git_args(
+            &spec.program,
+            &spec.cwd,
+            &args,
+            spec.timeout,
+            &spec.envs,
+            Some(cancelled),
+        )?;
         let actual = if matches!(precondition, JobPrecondition::WorkingTreeClean) {
             result.stdout.trim_end()
         } else {
@@ -458,7 +512,14 @@ fn run_git(spec: &JobSpec) -> Result<GitOutput, String> {
     steps.extend(spec.additional_steps.iter().cloned());
     let mut last_output = None;
     for (index, args) in steps.iter().enumerate() {
-        let output = run_git_args(&spec.program, &spec.cwd, args, spec.timeout, &spec.envs)?;
+        let output = run_git_args(
+            &spec.program,
+            &spec.cwd,
+            args,
+            spec.timeout,
+            &spec.envs,
+            Some(cancelled),
+        )?;
         if !output.success {
             let mut output = output;
             if index > 0 {
@@ -469,6 +530,7 @@ fn run_git(spec: &JobSpec) -> Result<GitOutput, String> {
                         rollback_args,
                         spec.timeout,
                         &spec.envs,
+                        Some(cancelled),
                     ) {
                         Ok(rollback) if rollback.success => {}
                         Ok(rollback) => {
@@ -576,18 +638,25 @@ fn is_operation_in_progress(kind: &str) -> bool {
 
 fn conflicted_file_count(spec: &JobSpec) -> usize {
     let args = ["diff", "--name-only", "--diff-filter=U", "-z"].map(str::to_owned);
-    run_git_args(&spec.program, &spec.cwd, &args, spec.timeout, &spec.envs)
-        .ok()
-        .filter(|output| output.success)
-        .map(|output| {
-            output
-                .stdout
-                .as_bytes()
-                .split(|byte| *byte == 0)
-                .filter(|path| !path.is_empty())
-                .count()
-        })
-        .unwrap_or(0)
+    run_git_args(
+        &spec.program,
+        &spec.cwd,
+        &args,
+        spec.timeout,
+        &spec.envs,
+        None,
+    )
+    .ok()
+    .filter(|output| output.success)
+    .map(|output| {
+        output
+            .stdout
+            .as_bytes()
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .count()
+    })
+    .unwrap_or(0)
 }
 
 fn run_git_args(
@@ -596,6 +665,7 @@ fn run_git_args(
     args: &[String],
     timeout: Duration,
     envs: &[(OsString, OsString)],
+    cancelled: Option<&AtomicBool>,
 ) -> Result<GitOutput, String> {
     let mut command = Command::new(program);
     command
@@ -641,12 +711,19 @@ fn run_git_args(
 
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
+    let mut was_cancelled = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+            Ok(None)
+                if Instant::now() < deadline
+                    && !cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) =>
+            {
+                thread::sleep(Duration::from_millis(25))
+            }
             Ok(None) => {
-                timed_out = true;
+                was_cancelled = cancelled.is_some_and(|flag| flag.load(Ordering::Acquire));
+                timed_out = !was_cancelled;
                 terminate_child(&mut child);
                 break child
                     .wait()
@@ -661,7 +738,7 @@ fn run_git_args(
 
     let mut captured_stdout = None;
     let mut captured_stderr = None;
-    let output_deadline = if timed_out {
+    let output_deadline = if timed_out || was_cancelled {
         Instant::now() + Duration::from_millis(250)
     } else {
         deadline
@@ -695,6 +772,11 @@ fn run_git_args(
     let captured_stdout = captured_stdout.unwrap_or_default();
     let stderr = captured_stderr.unwrap_or_default();
     let stderr = String::from_utf8_lossy(&stderr).into_owned();
+    let stderr = if was_cancelled {
+        format!("Job cancelled\n{stderr}")
+    } else {
+        stderr
+    };
     let stderr_tail = stderr
         .lines()
         .rev()
@@ -705,7 +787,7 @@ fn run_git_args(
         .collect::<Vec<_>>()
         .join("\n");
     Ok(GitOutput {
-        success: status.success() && !timed_out,
+        success: status.success() && !timed_out && !was_cancelled,
         exit_code: status.code(),
         stdout: String::from_utf8_lossy(&captured_stdout).into_owned(),
         stderr,
@@ -949,6 +1031,22 @@ mod tests {
     fn timeout_failure_is_reported() {
         let spec = JobSpec::new("fetch", "Fetch", PathBuf::new(), vec![], "Fetched");
         assert_eq!(friendly_failure(&spec, "", true), "Git operation timed out");
+    }
+
+    #[test]
+    fn individual_running_jobs_can_be_cancelled_and_reaped() {
+        let (sink, receiver) = sink();
+        let queue = JobQueue::new("repo-test".into(), sink);
+        let job_id = queue.enqueue(slow_spec("5"), || {}).unwrap();
+        match receiver.recv_timeout(Duration::from_secs(2)).unwrap() {
+            RecordedJobEvent::Started(event) => assert_eq!(event.job_id, job_id),
+            RecordedJobEvent::Finished(_) => panic!("job finished before it started"),
+        }
+        assert!(queue.cancel_job(&job_id));
+        let finished = receive_finished(&receiver);
+        assert!(!finished.ok);
+        assert!(finished.message.contains("cancelled"));
+        assert!(!queue.cancel_job(&job_id));
     }
 
     #[test]

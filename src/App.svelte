@@ -8,12 +8,12 @@
   import Snackbar from "./Snackbar.svelte";
   import GithubDialog from "./GithubDialog.svelte";
   import ContextMenu from "./ContextMenu.svelte";
-  import { api, desktop, nativeError, onExternalLaunchExited, onJobFinished, onJobStarted, onOpenPath, onRepoChanged, onRepoError, onUpdateError, onUpdateFound, onUpdateProgress, onUpdateWaitingForPassword, onWindowVisibility, onWorktreeChanged, type AppConfig, type CommitDetail, type FileChange, type FileDiff, type FileDiffSource, type GraphRow, type KnownRepo, type NativeError, type OperationInfo, type RefInfo, type Repository, type StashInfo, type WorktreeStatus } from "./lib/api";
+  import { api, desktop, nativeError, onExternalLaunchExited, onJobFinished, onJobProgress, onJobStarted, onOpenPath, onRepoChanged, onRepoError, onUpdateError, onUpdateFound, onUpdateProgress, onUpdateWaitingForPassword, onWindowVisibility, onWorktreeChanged, type AppConfig, type CommitDetail, type FileChange, type FileDiff, type FileDiffSource, type GraphRow, type KnownRepo, type NativeError, type OperationInfo, type RefInfo, type Repository, type StashInfo, type WorktreeStatus } from "./lib/api";
   import { editLaunch, launchClick, resetLaunch, type LaunchPopover } from "./lib/launch";
   import { closeTab, createTab, cycleTabs, MAX_TABS, openTab, restoreTabs, type RepoTab } from "./lib/tabs";
   import { PageCache, PAGE_SIZE, ROW_HEIGHT, pageOffsets, visibleRange } from "./lib/virtual";
   import { formatAheadBehind, formatOperationBanner, operationBannerActions } from "./lib/status";
-  import { snackbarStore, type JobAction, type JobFinishedEvent, type JobStartedEvent, type SnackbarEntry } from "./lib/snackbar";
+  import { snackbarStore, type JobAction, type JobFinishedEvent, type JobProgressEvent, type JobStartedEvent, type SnackbarEntry } from "./lib/snackbar";
   import { branchMenuItems, commitMenuItems, mergeCommitRefLabels, refIcon, stashMenuItems, type MenuItem } from "./lib/menus";
   import { safeRefLabel } from "./lib/display";
   import { validateBranchName } from "./lib/refnames";
@@ -55,6 +55,7 @@
   let activeTab = $derived(tabs.find(tab => tab.path === activePath) ?? null);
   let repository = $state<Repository | null>(null);
   let refs = $state<RefInfo[]>([]);
+  let hasRemotes = $state(false);
   let stashes = $state<StashInfo[]>([]);
   let worktreeStatus = $state<WorktreeStatus | null>(null);
   let draftSummary = $state("");
@@ -267,6 +268,7 @@
     amendRequest += 1;
     repository = tab?.repository ?? null;
     refs = tab?.refs ?? [];
+    hasRemotes = tab?.hasRemotes ?? false;
     stashes = tab?.stashes ?? [];
     worktreeStatus = tab?.worktreeStatus ?? tab?.repository?.worktree_status ?? null;
     draftSummary = tab?.draftSummary ?? "";
@@ -514,6 +516,7 @@
       }
       opened = null;
       tab.refs = loaded.refs;
+      tab.hasRemotes = loaded.has_remotes;
       tab.stashes = loaded.stashes;
       tab.generation = loaded.generation;
       tab.eventGeneration = loaded.generation;
@@ -538,6 +541,7 @@
         if (activePath === openingPath || activePath === tab.path) {
           repository = null;
           refs = [];
+          hasRemotes = false;
           stashes = [];
           opening = false;
         }
@@ -955,6 +959,7 @@
       const result = await api.refs(repoId);
       if (token !== epoch || repository?.repo_id !== repoId) return;
       refs = result.refs;
+      hasRemotes = result.has_remotes;
       stashes = result.stashes;
       operation = result.operation;
       conflictedFiles = result.conflicted_files;
@@ -966,6 +971,7 @@
       const tab = tabs.find(item => item.repository?.repo_id === repoId);
       if (tab) {
         tab.refs = result.refs;
+        tab.hasRemotes = result.has_remotes;
         tab.stashes = result.stashes;
         tab.staleGeneration = 0;
       }
@@ -1108,6 +1114,10 @@
         }
       }
     }
+  }
+
+  function updateJobProgress(event: JobProgressEvent) {
+    snackbarStore.jobProgress(event);
   }
 
   function showOperationError(repo: Repository, kind: string, label: string, failure: unknown) {
@@ -1798,6 +1808,7 @@
     });
     let unlistenJobStarted: (() => void) | undefined;
     let unlistenJobFinished: (() => void) | undefined;
+    let unlistenJobProgress: (() => void) | undefined;
     let unlistenUpdateFound: (() => void) | undefined;
     let unlistenUpdateProgress: (() => void) | undefined;
     let unlistenUpdateWaitingForPassword: (() => void) | undefined;
@@ -1821,6 +1832,10 @@
     void onJobFinished(finishJob).then(unlisten => {
       if (disposed) unlisten();
       else unlistenJobFinished = unlisten;
+    }).catch(failure => { error = nativeError(failure); });
+    void onJobProgress(updateJobProgress).then(unlisten => {
+      if (disposed) unlisten();
+      else unlistenJobProgress = unlisten;
     }).catch(failure => { error = nativeError(failure); });
     void onExternalLaunchExited(reportExternalLaunchExit).then(unlisten => {
       if (disposed) unlisten();
@@ -1888,6 +1903,7 @@
       autoFetchDebouncer.cancel();
       unlistenJobStarted?.();
       unlistenJobFinished?.();
+      unlistenJobProgress?.();
       unlistenUpdateFound?.();
       unlistenUpdateProgress?.();
       unlistenUpdateWaitingForPassword?.();
@@ -1918,7 +1934,7 @@
 >
   <header class="topbar">
     <div class="brand"><span class="brand-mark">⑂</span> gitreal<span class="brand-caption">REPOSITORY EXPLORER</span></div>
-    {#if repository && !refs.some(ref => ref.kind === "remote")}
+    {#if repository && !hasRemotes}
       <button class="publish-github-button" onclick={() => { githubDialogMode = "publish"; }}>Publish to GitHub…</button>
     {/if}
     {#if activeRepoRunning}<div class="job-indicator"><span class="snackbar-spinner"></span> Git operation running</div>{/if}
@@ -2411,7 +2427,11 @@
       />
     </div>
   {/if}
-  <Snackbar onAction={followUpAction} onUpdateAction={handleUpdateAction} />
+  <Snackbar
+    onAction={followUpAction}
+    onUpdateAction={handleUpdateAction}
+    onCancel={(entry) => { void api.cancelGithubJob(entry.repo_id, entry.job_id).catch(failure => { error = nativeError(failure); }); }}
+  />
   {#if githubDialogMode}
     <GithubDialog
       mode={githubDialogMode}
@@ -2420,6 +2440,7 @@
       {projectsDir}
       onOpen={(path) => { void openTabPath(path, true); }}
       onClose={() => { githubDialogMode = null; }}
+      onCommitPanel={() => { githubDialogMode = null; selectWip(); }}
       onProjectsDirChange={(path) => { projectsDir = path; }}
     />
   {/if}

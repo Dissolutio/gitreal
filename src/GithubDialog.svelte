@@ -4,6 +4,7 @@
   import { fuzzyFilterGithubRepos, loadCachedGithubRepos, knownRepoForGithubRepo, validateGithubForm } from "./lib/github";
   import { nativeError } from "./lib/api";
   import { safeRefLabel } from "./lib/display";
+  import VirtualList from "./VirtualList.svelte";
 
   type Mode = "clone" | "create" | "publish";
   let {
@@ -13,6 +14,7 @@
     projectsDir,
     onOpen,
     onClose,
+    onCommitPanel,
     onProjectsDirChange,
   }: {
     mode: Mode;
@@ -21,6 +23,7 @@
     projectsDir: string;
     onOpen: (path: string) => void;
     onClose: () => void;
+    onCommitPanel: () => void;
     onProjectsDirChange: (path: string) => void;
   } = $props();
 
@@ -32,9 +35,9 @@
   let search = $state("");
   let selectedRepo = $state<GithubRepo | null>(null);
   let cloneUrl = $state("");
-  let projectFolder = $state(projectsDir);
+  let projectFolder = $state("");
   let owner = $state("");
-  let name = $state(mode === "publish" && repository ? repository.name : "");
+  let name = $state("");
   let description = $state("");
   let privateRepo = $state(true);
   let addReadme = $state(true);
@@ -44,8 +47,9 @@
   let busy = $state(false);
   let loading = $state(false);
   let error = $state("");
+  let errorCode = $state("");
   let createdClone = $state<{ url: string; name: string } | null>(null);
-  let listElement: HTMLDivElement;
+  let listElement = $state<HTMLDivElement>();
 
   let filteredRepos = $derived(fuzzyFilterGithubRepos(repoList?.repos ?? [], search, showArchived));
   let canSubmit = $derived(
@@ -58,12 +62,22 @@
   const setupHint = "Install `gh` (see README) and run `gh auth login`.";
 
   onMount(() => {
+    projectFolder = projectsDir;
+    name = mode === "publish" && repository ? repository.name : "";
     void loadDialogData();
   });
+
+  function dialogKeydown(event: KeyboardEvent) {
+    if (event.key === "Escape" && !busy) {
+      event.preventDefault();
+      onClose();
+    }
+  }
 
   async function loadDialogData(refresh = false) {
     loading = true;
     error = "";
+    errorCode = "";
     try {
       status = await api.githubStatus();
       if (mode === "clone") {
@@ -75,7 +89,10 @@
           ]);
         }
       } else if (status.logged_in) {
-        choices = await api.githubChoices();
+        [choices, protocol] = await Promise.all([
+          api.githubChoices(),
+          api.githubGitProtocol(),
+        ]);
         owner = choices.owners.includes(status.login ?? "") ? status.login ?? "" : choices.owners[0] ?? "";
       }
     } catch (failure) {
@@ -92,21 +109,29 @@
 
   function nameFromUrl(value: string) {
     const tail = value.split(/[/:]/).filter(Boolean).at(-1)?.replace(/\.git$/i, "") ?? "";
-    return /^[A-Za-z0-9_-]{1,100}$/.test(tail) ? tail : "repository";
+    return /^[A-Za-z0-9._-]{1,100}$/.test(tail) && tail !== "." && tail !== ".." ? tail : "repository";
   }
 
   async function prepareProjectsFolder() {
     await api.setProjectsDir(projectFolder);
     onProjectsDirChange(projectFolder);
-    const confirmed = window.confirm(`Create the projects folder if it does not exist?\n\n${projectFolder}`);
-    await api.ensureProjectsDir(confirmed);
+    try {
+      await api.ensureProjectsDir(false);
+      return true;
+    } catch (failure) {
+      if (nativeError(failure).code !== "confirmation_required") throw failure;
+      if (!window.confirm(`Create the projects folder?\n\n${projectFolder}`)) return false;
+      await api.ensureProjectsDir(true);
+      return true;
+    }
   }
 
   async function clone(url: string, dirName: string) {
     busy = true;
     error = "";
+    errorCode = "";
     try {
-      await prepareProjectsFolder();
+      if (!await prepareProjectsFolder()) return;
       const destination = await api.githubCloneDestination(dirName, url);
       if (destination.same_repo) {
         onOpen(destination.path);
@@ -114,11 +139,15 @@
         return;
       }
       const destinationName = destination.path.split(/[\\/]/).at(-1) ?? dirName;
+      if (destinationName !== dirName
+        && !window.confirm(`That folder already exists. Clone into ${destinationName} instead?`)) return;
       const path = await api.cloneGithubRepository(url, destinationName);
       onOpen(path);
       onClose();
     } catch (failure) {
-      error = nativeError(failure).message;
+      const native = nativeError(failure);
+      error = native.message;
+      errorCode = native.code;
     } finally {
       busy = false;
     }
@@ -147,8 +176,21 @@
     busy = true;
     error = "";
     createdClone = null;
+    let cloneDirectoryName = name;
     try {
-      await prepareProjectsFolder();
+      if (!await prepareProjectsFolder()) return;
+      const url = protocol === "ssh"
+        ? `git@github.com:${owner}/${name}.git`
+        : `https://github.com/${owner}/${name}.git`;
+      const destination = await api.githubCloneDestination(name, url);
+      if (destination.same_repo) {
+        onOpen(destination.path);
+        onClose();
+        return;
+      }
+      cloneDirectoryName = destination.path.split(/[\\/]/).at(-1) ?? name;
+      if (cloneDirectoryName !== name
+        && !window.confirm(`That folder already exists. Clone into ${cloneDirectoryName} instead?`)) return;
       const path = await api.createAndCloneGithubRepository(
         owner,
         name,
@@ -157,18 +199,20 @@
         addReadme,
         gitignore || null,
         license || null,
+        cloneDirectoryName,
       );
       onOpen(path);
       onClose();
     } catch (failure) {
       const native = nativeError(failure);
       error = native.message;
+      errorCode = native.code;
       if (native.code === "created_clone_failed") {
         createdClone = {
           url: protocol === "ssh"
             ? `git@github.com:${owner}/${name}.git`
             : `https://github.com/${owner}/${name}.git`,
-          name,
+          name: cloneDirectoryName,
         };
       }
     } finally {
@@ -178,16 +222,20 @@
 
   function onListKeydown(event: KeyboardEvent) {
     if (!["ArrowDown", "ArrowUp"].includes(event.key)) return;
-    const buttons = [...(listElement?.querySelectorAll<HTMLButtonElement>("button.repo-result") ?? [])];
-    if (!buttons.length) return;
+    if (!filteredRepos.length || !listElement) return;
     event.preventDefault();
-    const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    const active = document.activeElement as HTMLButtonElement;
+    const current = Number(active.dataset.index ?? -1);
     const next = event.key === "ArrowDown"
-      ? (current + 1) % buttons.length
-      : (current <= 0 ? buttons.length - 1 : current - 1);
-    buttons[next].focus();
+      ? (current + 1) % filteredRepos.length
+      : (current <= 0 ? filteredRepos.length - 1 : current - 1);
+    const scroll = listElement.querySelector<HTMLElement>(".virtual-list");
+    if (scroll) scroll.scrollTop = next * 36;
+    requestAnimationFrame(() => listElement?.querySelector<HTMLButtonElement>(`[data-index="${next}"]`)?.focus());
   }
 </script>
+
+<svelte:window onkeydown={dialogKeydown} />
 
 <div class="github-dialog-backdrop" role="presentation" onclick={(event) => {
   if (event.target === event.currentTarget && !busy) onClose();
@@ -217,22 +265,23 @@
             <span>Filter repositories</span>
             <input bind:value={search} placeholder="Owner, name, or description" aria-label="Filter GitHub repositories" onkeydown={onListKeydown} />
           </label>
-          <button class="github-refresh" aria-label="Refresh repositories" title="Refresh repository list" disabled={loading} onclick={() => { void loadDialogData(true); }}>↻</button>
+          <button type="button" class="github-refresh" aria-label="Refresh repositories" title="Refresh repository list" disabled={loading} onclick={() => { void loadDialogData(true); }}>↻</button>
         </div>
         <label class="github-toggle"><input type="checkbox" bind:checked={showArchived} /> Show archived repositories</label>
-        <div class="github-repo-list" bind:this={listElement} onkeydown={onListKeydown}>
-          {#each filteredRepos as repo (repo.nameWithOwner)}
+        <div class="github-repo-list" role="listbox" aria-label="GitHub repositories" tabindex="0" bind:this={listElement} onkeydown={onListKeydown}>
+          <VirtualList items={filteredRepos} maxHeight={230}>
+            {#snippet children(repo, index)}
             {@const existing = knownRepoForGithubRepo(repo, knownRepos, remoteUrls)}
-            <button class="repo-result" title={safeRefLabel(repo.description ?? repo.nameWithOwner)} onclick={() => {
+            <button type="button" class="repo-result" data-index={index} title={safeRefLabel(repo.description ?? repo.nameWithOwner)} onclick={() => {
               if (existing) { onOpen(existing.path); onClose(); }
               else chooseRepo(repo);
-            }}>
+            }} role="option" aria-selected={selectedRepo?.nameWithOwner === repo.nameWithOwner}>
               <span><strong>{safeRefLabel(repo.nameWithOwner)}</strong><small>{safeRefLabel(repo.description ?? (repo.isPrivate ? "Private repository" : "Public repository"))}</small></span>
               <span class:repo-selected={selectedRepo?.nameWithOwner === repo.nameWithOwner} class="repo-result-action">{existing ? "Open" : selectedRepo?.nameWithOwner === repo.nameWithOwner ? "Selected" : "Clone"}</span>
             </button>
-          {:else}
-            <p class="github-empty">{loading ? "Loading repositories…" : "No matching repositories."}</p>
-          {/each}
+            {/snippet}
+          </VirtualList>
+          {#if filteredRepos.length === 0}<p class="github-empty">{loading ? "Loading repositories…" : "No matching repositories."}</p>{/if}
         </div>
       {/if}
       <label class="github-field">
@@ -252,7 +301,7 @@
       </label>
       <label class="github-field">
         <span>Description</span>
-        <textarea bind:value={description} maxlength="350" rows="2" aria-label="Description"></textarea>
+        <textarea bind:value={description} maxlength="700" rows="2" aria-label="Description"></textarea>
       </label>
       <label class="github-field">
         <span>Visibility</span>
@@ -275,7 +324,12 @@
       {/if}
     {/if}
 
-    {#if error}<p class="github-error" role="alert">{safeRefLabel(error)}</p>{/if}
+    {#if error}
+      <p class="github-error" role="alert">{safeRefLabel(error)}</p>
+      {#if errorCode === "no_commits"}
+        <button type="button" class="github-secondary" onclick={onCommitPanel}>Open commit panel</button>
+      {/if}
+    {/if}
     {#if createdClone}
       <button type="button" class="github-secondary" disabled={busy} onclick={() => { void clone(createdClone!.url, createdClone!.name); }}>Retry clone</button>
     {/if}
@@ -295,6 +349,11 @@
     padding: 24px; background: #070b10b8; backdrop-filter: blur(4px);
   }
   .github-dialog {
+    --panel: #1a1e27;
+    --text: #c5cbd7;
+    --background: #12151c;
+    --hover: #ffffff08;
+    --accent: var(--mint);
     width: min(620px, 100%); max-height: min(820px, 92vh); overflow: auto;
     border: 1px solid var(--border); border-radius: 12px; padding: 22px;
     color: var(--text); background: var(--panel); box-shadow: 0 24px 80px #0009;
@@ -312,8 +371,9 @@
   .github-repo-controls .github-field { flex: 1; }
   .github-refresh { height: 36px; width: 38px; margin-bottom: 12px; }
   .github-toggle { display: flex; align-items: center; gap: 8px; margin: 8px 0 10px; color: var(--muted); font-size: 12px; }
-  .github-repo-list { max-height: 230px; overflow-y: auto; margin: 6px 0 12px; border: 1px solid var(--border); border-radius: 7px; }
-  .repo-result { width: 100%; display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 9px 11px; border: 0; border-bottom: 1px solid var(--border); color: var(--text); background: transparent; text-align: left; cursor: pointer; }
+  .github-repo-list { max-height: 230px; overflow: hidden; margin: 6px 0 12px; border: 1px solid var(--border); border-radius: 7px; }
+  .github-repo-list :global(.virtual-list) { max-height: 230px; }
+  .repo-result { width: 100%; height: 36px; display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 3px 11px; border: 0; border-bottom: 1px solid var(--border); color: var(--text); background: transparent; text-align: left; cursor: pointer; }
   .repo-result:hover, .repo-result:focus { background: var(--hover); outline: none; }
   .repo-result strong, .repo-result small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .repo-result small { max-width: 430px; margin-top: 3px; color: var(--muted); font-size: 11px; }

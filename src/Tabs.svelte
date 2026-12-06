@@ -29,11 +29,17 @@
   }: Props = $props();
   let pickerOpen = $state(false);
   let filter = $state("");
+  let pickerFilter = $state<HTMLInputElement>();
   const filteredRepos = $derived(knownRepos.filter(repo =>
     `${repo.name} ${repo.path}`.toLowerCase().includes(filter.toLowerCase()),
   ));
 
   function keydown(event: KeyboardEvent) {
+    if (pickerOpen && event.key === "Escape") {
+      event.preventDefault();
+      pickerOpen = false;
+      return;
+    }
     if (pickerOpen && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
       const buttons = [...document.querySelectorAll<HTMLButtonElement>(".repo-picker-item, .repo-picker-action")];
       if (buttons.length) {
@@ -56,11 +62,12 @@
     } else if (event.key.toLowerCase() === "t") {
       event.preventDefault();
       pickerOpen = true;
-    } else if (event.key === "Escape" && pickerOpen) {
-      event.preventDefault();
-      pickerOpen = false;
     }
   }
+
+  $effect(() => {
+    if (pickerOpen) requestAnimationFrame(() => pickerFilter?.focus());
+  });
 
   function openFolder() {
     pickerOpen = false;
@@ -122,7 +129,7 @@
           <button aria-label="Close picker" onclick={() => { pickerOpen = false; }}>×</button>
         </div>
         <label class="repo-picker-filter"><span aria-hidden="true">⌕</span>
-          <input aria-label="Filter known repositories" placeholder="Filter repositories…" bind:value={filter} />
+          <input bind:this={pickerFilter} aria-label="Filter known repositories" placeholder="Filter repositories…" bind:value={filter} />
         </label>
         <div class="repo-picker-list">
           {#each filteredRepos as repo (repo.path)}

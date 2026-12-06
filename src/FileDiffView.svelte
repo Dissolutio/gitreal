@@ -8,22 +8,25 @@
 
   let {
     diff,
+    path,
+    oldPath,
+    sourceLabel,
     loading,
     error,
     onClose,
-    onToggleWiden,
-    detailsWidened = false,
     onShowAnyway,
   }: {
     diff: FileDiff | null;
+    path: string;
+    oldPath: string | null;
+    sourceLabel: string;
     loading: boolean;
     error: string | null;
     onClose: () => void;
-    onToggleWiden?: () => void;
-    detailsWidened?: boolean;
     onShowAnyway: () => void;
   } = $props();
 
+  let root: HTMLElement;
   let viewport = $state<HTMLDivElement>();
   let scrollTop = $state(0);
   let viewportHeight = $state(300);
@@ -62,10 +65,8 @@
   }
 
   function onKeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      onClose();
-    } else if (event.key.toLowerCase() === "n" || event.key.toLowerCase() === "p") {
+    if (!(event.target instanceof Node) || !root?.contains(event.target)) return;
+    if (event.key.toLowerCase() === "n" || event.key.toLowerCase() === "p") {
       if (event.target instanceof HTMLElement && event.target.closest("input, textarea, select, [contenteditable=true]")) return;
       event.preventDefault();
       jumpToChange(event.key.toLowerCase() === "n" ? 1 : -1);
@@ -75,13 +76,14 @@
 
 <svelte:window onkeydown={onKeydown} />
 
-<section class="file-diff-view" aria-label="Combined file diff">
+<section bind:this={root} class="file-diff-view" aria-label="Combined file diff">
   <header class="file-diff-header">
     <div class="file-diff-heading">
-      <strong title={diff ? safeRefLabel(diff.path) : ""}>
-        {#if diff?.old_path}{safeRefLabel(diff.old_path)} → {/if}{safeRefLabel(diff?.path ?? "File diff")}
+      <strong title={safeRefLabel(oldPath ? `${oldPath} → ${path}` : path)}>
+        {#if oldPath}{safeRefLabel(oldPath)} → {/if}{safeRefLabel(path)}
       </strong>
       {#if diff}<span class="file-diff-stats">+{diff.stats.added} −{diff.stats.removed}</span>{/if}
+      <span class="file-diff-source">{safeRefLabel(sourceLabel)}</span>
       <button class="file-diff-close" aria-label="Close file diff" onclick={onClose}>×</button>
     </div>
     {#if diff && !diff.binary && !diff.too_large}
@@ -90,11 +92,6 @@
           <button class:active={mode === "full_file"} onclick={() => { mode = "full_file"; }}>Full file</button>
           <button class:active={mode === "changes_only"} onclick={() => { mode = "changes_only"; }}>Changes only</button>
         </div>
-        {#if onToggleWiden}
-          <button class="file-diff-widen" aria-pressed={detailsWidened} onclick={onToggleWiden}>
-            {detailsWidened ? "⤡ Restore" : "⤢ Widen"}
-          </button>
-        {/if}
         <button onclick={() => { expandAll = !expandAll; expandedRegions = new Set(); }}>
           {expandAll ? "Collapse all" : "Expand all"}
         </button>
@@ -120,7 +117,7 @@
       <button onclick={onShowAnyway}>Show anyway</button>
     </div>
   {:else if diff}
-    <div class="file-diff-viewport" class:wrap bind:this={viewport} onscroll={onScroll} aria-label="File contents">
+    <div class="file-diff-viewport" class:wrap bind:this={viewport} onscroll={onScroll} aria-label="File contents" tabindex="-1">
       <div class="file-diff-spacer" style:height="{rows.length * ROW_HEIGHT}px">
         {#each visibleRows as row, offset (`${start + offset}:${row.kind === "line" ? row.index : row.key}`)}
           {@const rowIndex = start + offset}

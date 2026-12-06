@@ -88,12 +88,18 @@ impl JobSpec {
             program: OsString::from("git"),
         }
     }
+
+    pub fn with_program(mut self, program: impl Into<OsString>) -> Self {
+        self.program = program.into();
+        self
+    }
 }
 
 enum QueueMessage {
     Run {
         id: JobId,
         spec: JobSpec,
+        cancelled: Arc<AtomicBool>,
         after_job: Box<dyn FnOnce() + Send>,
     },
 }
@@ -101,6 +107,7 @@ enum QueueMessage {
 pub struct JobQueue {
     sender: mpsc::Sender<QueueMessage>,
     cancelled: Arc<AtomicBool>,
+    cancellations: Arc<std::sync::Mutex<std::collections::HashMap<JobId, Arc<AtomicBool>>>>,
     pending: Arc<std::sync::atomic::AtomicUsize>,
     pending_fetches: Arc<std::sync::atomic::AtomicUsize>,
     pending_history_operations: Arc<std::sync::atomic::AtomicUsize>,
@@ -144,9 +151,34 @@ impl JobQueue {
         event_sink: Arc<dyn EventSink>,
         all_pending: Arc<std::sync::atomic::AtomicUsize>,
     ) -> Self {
+        Self::new_with_environment(repo_id, event_sink, all_pending, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_user_environment(
+        repo_id: String,
+        event_sink: Arc<dyn EventSink>,
+        user_environment: crate::shell_env::UserEnvironment,
+    ) -> Self {
+        Self::new_with_environment(
+            repo_id,
+            event_sink,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Some(user_environment),
+        )
+    }
+
+    fn new_with_environment(
+        repo_id: String,
+        event_sink: Arc<dyn EventSink>,
+        all_pending: Arc<std::sync::atomic::AtomicUsize>,
+        user_environment: Option<crate::shell_env::UserEnvironment>,
+    ) -> Self {
         let (sender, receiver) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
+        let cancellations = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let worker_cancellations = Arc::clone(&cancellations);
         let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let worker_pending = Arc::clone(&pending);
         let pending_fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -161,6 +193,7 @@ impl JobQueue {
                 while let Ok(QueueMessage::Run {
                     id,
                     spec,
+                    cancelled: job_cancelled,
                     after_job,
                 }) = receiver.recv()
                 {
@@ -173,8 +206,11 @@ impl JobQueue {
                         is_history_operation: is_operation_in_progress(&spec.kind),
                     };
                     if worker_cancelled.load(Ordering::Acquire) {
+                        if let Ok(mut jobs) = worker_cancellations.lock() {
+                            jobs.remove(&id);
+                        }
                         event_sink.job_finished(JobFinished {
-                            job_id: id,
+                            job_id: id.clone(),
                             repo_id: worker_repo_id.clone(),
                             kind: spec.kind,
                             label: spec.label,
@@ -195,9 +231,13 @@ impl JobQueue {
                         background: spec.background,
                     });
                     let result = match (&spec.discard, &spec.undo_discard) {
-                        (Some(discard), _) => run_discard(&spec, discard),
-                        (_, Some(undo)) => run_undo_discard(&spec, undo),
-                        _ => run_git(&spec),
+                        (Some(discard), _) => {
+                            run_discard(&spec, discard, user_environment.as_ref(), &job_cancelled)
+                        }
+                        (_, Some(undo)) => {
+                            run_undo_discard(&spec, undo, user_environment.as_ref(), &job_cancelled)
+                        }
+                        _ => run_git(&spec, user_environment.as_ref(), &job_cancelled),
                     };
                     after_job();
                     let (ok, message, stderr_tail, action) = match result {
@@ -225,7 +265,7 @@ impl JobQueue {
                             let diagnostic = format!("{}\n{}", output.stdout, output.stderr);
                             let stderr_tail = output_tail(&diagnostic);
                             let conflicts = if is_history_operation(&spec.kind) {
-                                conflicted_file_count(&spec)
+                                conflicted_file_count(&spec, user_environment.as_ref())
                             } else {
                                 0
                             };
@@ -285,8 +325,11 @@ impl JobQueue {
                     };
                     let message = redact_credentials(&message);
                     let stderr_tail = redact_credentials(&stderr_tail);
+                    if let Ok(mut jobs) = worker_cancellations.lock() {
+                        jobs.remove(&id);
+                    }
                     event_sink.job_finished(JobFinished {
-                        job_id: id,
+                        job_id: id.clone(),
                         repo_id: worker_repo_id.clone(),
                         kind: spec.kind,
                         label: spec.label,
@@ -302,6 +345,7 @@ impl JobQueue {
         Self {
             sender,
             cancelled,
+            cancellations,
             pending,
             pending_fetches,
             pending_history_operations,
@@ -315,6 +359,14 @@ impl JobQueue {
         after_job: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<JobId> {
         let id = format!("job-{}", NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed));
+        let job_cancelled = Arc::new(AtomicBool::new(false));
+        if let Ok(mut jobs) = self.cancellations.lock() {
+            jobs.insert(id.clone(), Arc::clone(&job_cancelled));
+        } else {
+            return Err(std::io::Error::other(
+                "Git job cancellation state unavailable",
+            ));
+        }
         self.pending.fetch_add(1, Ordering::AcqRel);
         let is_fetch = spec.kind == "fetch";
         if is_fetch {
@@ -330,9 +382,13 @@ impl JobQueue {
             .send(QueueMessage::Run {
                 id: id.clone(),
                 spec,
+                cancelled: job_cancelled,
                 after_job: Box::new(after_job),
             })
             .map_err(|error| {
+                if let Ok(mut jobs) = self.cancellations.lock() {
+                    jobs.remove(&id);
+                }
                 self.pending.fetch_sub(1, Ordering::AcqRel);
                 if is_fetch {
                     self.pending_fetches.fetch_sub(1, Ordering::AcqRel);
@@ -362,6 +418,17 @@ impl JobQueue {
     pub fn cancel_queued(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
+
+    pub fn cancel_job(&self, job_id: &str) -> bool {
+        let Ok(jobs) = self.cancellations.lock() else {
+            return false;
+        };
+        let Some(cancelled) = jobs.get(job_id) else {
+            return false;
+        };
+        cancelled.store(true, Ordering::Release);
+        true
+    }
 }
 
 struct GitOutput {
@@ -376,7 +443,11 @@ struct GitOutput {
     success_message: Option<String>,
 }
 
-fn run_git(spec: &JobSpec) -> Result<GitOutput, String> {
+fn run_git(
+    spec: &JobSpec,
+    user_environment: Option<&crate::shell_env::UserEnvironment>,
+    cancelled: &AtomicBool,
+) -> Result<GitOutput, String> {
     for precondition in &spec.preconditions {
         let metadata_failure = match precondition {
             JobPrecondition::NoOperation => crate::repo::history_ops::detect_operation(&spec.cwd)
@@ -400,7 +471,15 @@ fn run_git(spec: &JobSpec) -> Result<GitOutput, String> {
                 "HEAD".into(),
                 upstream.clone(),
             ];
-            let result = run_git_args(&spec.program, &spec.cwd, &args, spec.timeout, &spec.envs)?;
+            let result = run_git_args(
+                &spec.program,
+                &spec.cwd,
+                &args,
+                spec.timeout,
+                &spec.envs,
+                user_environment,
+                Some(cancelled),
+            )?;
             if result.success {
                 return Ok(precondition_failure(
                     format!(
@@ -448,7 +527,15 @@ fn run_git(spec: &JobSpec) -> Result<GitOutput, String> {
             | JobPrecondition::OperationIs { .. }
             | JobPrecondition::HeadNotPushed { .. } => continue,
         };
-        let result = run_git_args(&spec.program, &spec.cwd, &args, spec.timeout, &spec.envs)?;
+        let result = run_git_args(
+            &spec.program,
+            &spec.cwd,
+            &args,
+            spec.timeout,
+            &spec.envs,
+            user_environment,
+            Some(cancelled),
+        )?;
         let actual = if matches!(precondition, JobPrecondition::WorkingTreeClean) {
             result.stdout.trim_end()
         } else {
@@ -482,7 +569,15 @@ fn run_git(spec: &JobSpec) -> Result<GitOutput, String> {
     steps.extend(spec.additional_steps.iter().cloned());
     let mut last_output = None;
     for (index, args) in steps.iter().enumerate() {
-        let output = run_git_args(&spec.program, &spec.cwd, args, spec.timeout, &spec.envs)?;
+        let output = run_git_args(
+            &spec.program,
+            &spec.cwd,
+            args,
+            spec.timeout,
+            &spec.envs,
+            user_environment,
+            Some(cancelled),
+        )?;
         if !output.success {
             let mut output = output;
             if index > 0 {
@@ -493,6 +588,8 @@ fn run_git(spec: &JobSpec) -> Result<GitOutput, String> {
                         rollback_args,
                         spec.timeout,
                         &spec.envs,
+                        user_environment,
+                        Some(cancelled),
                     ) {
                         Ok(rollback) if rollback.success => {}
                         Ok(rollback) => {
@@ -558,7 +655,12 @@ fn run_git(spec: &JobSpec) -> Result<GitOutput, String> {
     }))
 }
 
-fn run_discard(spec: &JobSpec, discard: &DiscardRequest) -> Result<GitOutput, String> {
+fn run_discard(
+    spec: &JobSpec,
+    discard: &DiscardRequest,
+    user_environment: Option<&crate::shell_env::UserEnvironment>,
+    cancelled: &AtomicBool,
+) -> Result<GitOutput, String> {
     let status = crate::repo::worktree::read_worktree_status(&spec.cwd, false)
         .map_err(|error| error.message)?;
     let requested = discard.paths.clone().unwrap_or_else(|| {
@@ -620,7 +722,14 @@ fn run_discard(spec: &JobSpec, discard: &DiscardRequest) -> Result<GitOutput, St
     let mut discarded_count = 0;
     let mut discarded_paths = Vec::new();
     if !tracked.is_empty() {
-        match stash_group(spec, &tracked, &["--keep-index"], &message) {
+        match stash_group(
+            spec,
+            &tracked,
+            &["--keep-index"],
+            &message,
+            user_environment,
+            cancelled,
+        ) {
             Ok(Some(oid)) => {
                 stashes.push(oid);
                 discarded_count += tracked.len();
@@ -639,7 +748,7 @@ fn run_discard(spec: &JobSpec, discard: &DiscardRequest) -> Result<GitOutput, St
         }
     }
     if !renamed.is_empty() {
-        match patch_group(spec, &renamed) {
+        match patch_group(spec, &renamed, user_environment, cancelled) {
             Ok(Some(patch)) => {
                 patches.push(patch);
                 discarded_count += renamed.len();
@@ -658,7 +767,14 @@ fn run_discard(spec: &JobSpec, discard: &DiscardRequest) -> Result<GitOutput, St
         }
     }
     if !untracked.is_empty() {
-        match stash_group(spec, &untracked, &["--include-untracked"], &message) {
+        match stash_group(
+            spec,
+            &untracked,
+            &["--include-untracked"],
+            &message,
+            user_environment,
+            cancelled,
+        ) {
             Ok(Some(oid)) => {
                 stashes.push(oid);
                 discarded_count += untracked.len();
@@ -715,7 +831,12 @@ fn run_discard(spec: &JobSpec, discard: &DiscardRequest) -> Result<GitOutput, St
     })
 }
 
-fn patch_group(spec: &JobSpec, paths: &[String]) -> Result<Option<String>, String> {
+fn patch_group(
+    spec: &JobSpec,
+    paths: &[String],
+    user_environment: Option<&crate::shell_env::UserEnvironment>,
+    cancelled: &AtomicBool,
+) -> Result<Option<String>, String> {
     let mut diff_args = vec![
         "--literal-pathspecs".into(),
         "diff".into(),
@@ -731,6 +852,8 @@ fn patch_group(spec: &JobSpec, paths: &[String]) -> Result<Option<String>, Strin
         &diff_args,
         spec.timeout,
         &spec.envs,
+        user_environment,
+        Some(cancelled),
     )?;
     if !diff.success {
         return Err(diff.stderr_tail);
@@ -771,6 +894,8 @@ fn patch_group(spec: &JobSpec, paths: &[String]) -> Result<Option<String>, Strin
         &restore_args,
         spec.timeout,
         &spec.envs,
+        user_environment,
+        Some(cancelled),
     )?;
     if !restore.success {
         let _ = fs::remove_file(backup_path);
@@ -779,7 +904,12 @@ fn patch_group(spec: &JobSpec, paths: &[String]) -> Result<Option<String>, Strin
     Ok(Some(id))
 }
 
-fn run_undo_discard(spec: &JobSpec, undo: &UndoDiscardRequest) -> Result<GitOutput, String> {
+fn run_undo_discard(
+    spec: &JobSpec,
+    undo: &UndoDiscardRequest,
+    user_environment: Option<&crate::shell_env::UserEnvironment>,
+    cancelled: &AtomicBool,
+) -> Result<GitOutput, String> {
     let mut step = 0;
     let mut last_output = None;
     for stash in &undo.stashes {
@@ -789,6 +919,8 @@ fn run_undo_discard(spec: &JobSpec, undo: &UndoDiscardRequest) -> Result<GitOutp
             &["stash".into(), "apply".into(), stash.clone()],
             spec.timeout,
             &spec.envs,
+            user_environment,
+            Some(cancelled),
         )?;
         if !output.success {
             return Ok(GitOutput {
@@ -820,6 +952,8 @@ fn run_undo_discard(spec: &JobSpec, undo: &UndoDiscardRequest) -> Result<GitOutp
                 ],
                 spec.timeout,
                 &spec.envs,
+                user_environment,
+                Some(cancelled),
             )?;
             if !output.success {
                 return Ok(GitOutput {
@@ -851,6 +985,8 @@ fn stash_group(
     paths: &[String],
     options: &[&str],
     message: &str,
+    user_environment: Option<&crate::shell_env::UserEnvironment>,
+    cancelled: &AtomicBool,
 ) -> Result<Option<String>, String> {
     let previous_output = run_git_args(
         &spec.program,
@@ -858,6 +994,8 @@ fn stash_group(
         &["rev-parse".into(), "--verify".into(), "refs/stash".into()],
         spec.timeout,
         &spec.envs,
+        user_environment,
+        Some(cancelled),
     )?;
     let previous = previous_output
         .success
@@ -866,7 +1004,15 @@ fn stash_group(
     args.extend(options.iter().map(|option| (*option).to_owned()));
     args.extend(["-m".into(), message.into(), "--".into()]);
     args.extend(paths.iter().cloned());
-    let result = run_git_args(&spec.program, &spec.cwd, &args, spec.timeout, &spec.envs)?;
+    let result = run_git_args(
+        &spec.program,
+        &spec.cwd,
+        &args,
+        spec.timeout,
+        &spec.envs,
+        user_environment,
+        Some(cancelled),
+    )?;
     if !result.success {
         return Err(result.stderr_tail);
     }
@@ -876,6 +1022,8 @@ fn stash_group(
         &["rev-parse".into(), "--verify".into(), "refs/stash".into()],
         spec.timeout,
         &spec.envs,
+        user_environment,
+        Some(cancelled),
     )?;
     if !current.success {
         return Ok(None);
@@ -930,20 +1078,31 @@ fn is_operation_in_progress(kind: &str) -> bool {
     )
 }
 
-fn conflicted_file_count(spec: &JobSpec) -> usize {
+fn conflicted_file_count(
+    spec: &JobSpec,
+    user_environment: Option<&crate::shell_env::UserEnvironment>,
+) -> usize {
     let args = ["diff", "--name-only", "--diff-filter=U", "-z"].map(str::to_owned);
-    run_git_args(&spec.program, &spec.cwd, &args, spec.timeout, &spec.envs)
-        .ok()
-        .filter(|output| output.success)
-        .map(|output| {
-            output
-                .stdout
-                .as_bytes()
-                .split(|byte| *byte == 0)
-                .filter(|path| !path.is_empty())
-                .count()
-        })
-        .unwrap_or(0)
+    run_git_args(
+        &spec.program,
+        &spec.cwd,
+        &args,
+        spec.timeout,
+        &spec.envs,
+        user_environment,
+        None,
+    )
+    .ok()
+    .filter(|output| output.success)
+    .map(|output| {
+        output
+            .stdout
+            .as_bytes()
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .count()
+    })
+    .unwrap_or(0)
 }
 
 fn run_git_args(
@@ -952,17 +1111,27 @@ fn run_git_args(
     args: &[String],
     timeout: Duration,
     envs: &[(OsString, OsString)],
+    user_environment: Option<&crate::shell_env::UserEnvironment>,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<GitOutput, String> {
     let mut command = Command::new(program);
+    if let Some(user_environment) = user_environment {
+        crate::shell_env::apply_user_env_from(&mut command, user_environment);
+    } else {
+        crate::shell_env::apply_user_env(&mut command);
+    }
     command
         .args(args)
         .current_dir(cwd)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("GIT_ASKPASS")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command.envs(envs.iter().cloned());
+    crate::shell_env::apply_git_overrides(
+        &mut command,
+        envs.iter()
+            .any(|(key, value)| key == "GIT_EDITOR" && value == "true"),
+    );
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -997,12 +1166,19 @@ fn run_git_args(
 
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
+    let mut was_cancelled = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+            Ok(None)
+                if Instant::now() < deadline
+                    && !cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) =>
+            {
+                thread::sleep(Duration::from_millis(25))
+            }
             Ok(None) => {
-                timed_out = true;
+                was_cancelled = cancelled.is_some_and(|flag| flag.load(Ordering::Acquire));
+                timed_out = !was_cancelled;
                 terminate_child(&mut child);
                 break child
                     .wait()
@@ -1017,7 +1193,7 @@ fn run_git_args(
 
     let mut captured_stdout = None;
     let mut captured_stderr = None;
-    let output_deadline = if timed_out {
+    let output_deadline = if timed_out || was_cancelled {
         Instant::now() + Duration::from_millis(250)
     } else {
         deadline
@@ -1051,6 +1227,11 @@ fn run_git_args(
     let captured_stdout = captured_stdout.unwrap_or_default();
     let stderr = captured_stderr.unwrap_or_default();
     let stderr = String::from_utf8_lossy(&stderr).into_owned();
+    let stderr = if was_cancelled {
+        format!("Job cancelled\n{stderr}")
+    } else {
+        stderr
+    };
     let stderr_tail = stderr
         .lines()
         .rev()
@@ -1061,7 +1242,7 @@ fn run_git_args(
         .collect::<Vec<_>>()
         .join("\n");
     Ok(GitOutput {
-        success: status.success() && !timed_out,
+        success: status.success() && !timed_out && !was_cancelled,
         exit_code: status.code(),
         stdout: String::from_utf8_lossy(&captured_stdout).into_owned(),
         stderr,
@@ -1239,7 +1420,11 @@ fn friendly_failure(spec: &JobSpec, stderr: &str, timed_out: bool) -> String {
 mod tests {
     use super::*;
     use crate::model::{JobFinished, JobStarted, RepoChanged, RepoError};
-    use std::sync::mpsc::{self, Receiver};
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        sync::mpsc::{self, Receiver},
+    };
 
     enum RecordedJobEvent {
         Started(JobStarted),
@@ -1287,6 +1472,88 @@ mod tests {
     }
 
     #[test]
+    fn commit_hook_uses_the_resolved_shell_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("repo");
+        fs::create_dir(&path).unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(&path)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "user.name", "Shell Environment Test"]);
+        git(&["config", "user.email", "shell-env@example.invalid"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        fs::write(path.join("tracked.txt"), "content").unwrap();
+        git(&["add", "tracked.txt"]);
+
+        let fake_bin = directory.path().join("fake-bin");
+        fs::create_dir(&fake_bin).unwrap();
+        let marker = directory.path().join("hook-ran");
+        let command = fake_bin.join("shell-only-command");
+        fs::write(
+            &command,
+            format!(
+                "#!/bin/sh\n[ \"$FOO\" = bar ] || exit 1\nprintf ran > '{}'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
+        let hook = path.join(".git/hooks/pre-commit");
+        fs::write(&hook, "#!/bin/sh\nshell-only-command\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let base = [(OsString::from("PATH"), std::env::var_os("PATH").unwrap())]
+            .into_iter()
+            .collect();
+        let shell_dir = tempfile::tempdir().unwrap();
+        let shell = shell_dir.path().join("test-shell");
+        fs::write(
+            &shell,
+            format!(
+                "#!/bin/bash\nprintf 'startup noise\\n'\nexport PATH=\"{}:$PATH\" FOO=bar\nexec /bin/bash --noprofile --norc -c \"$4\"\n",
+                fake_bin.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).unwrap();
+        let resolved =
+            crate::shell_env::resolve_environment(shell.as_os_str(), &base, Duration::from_secs(2))
+                .unwrap();
+        let user_environment = crate::shell_env::UserEnvironment::from_map(resolved);
+
+        let (sink, receiver) = sink();
+        let queue =
+            JobQueue::new_with_user_environment("shell-env-hook".into(), sink, user_environment);
+        queue
+            .enqueue(
+                JobSpec::new(
+                    "commit",
+                    "Commit",
+                    path,
+                    vec!["commit".into(), "-m".into(), "test hook".into()],
+                    "Committed",
+                ),
+                || {},
+            )
+            .unwrap();
+        let finished = receive_finished(&receiver);
+        assert!(finished.ok, "{}", finished.message);
+        assert_eq!(fs::read_to_string(marker).unwrap(), "ran");
+    }
+
+    #[test]
     fn failure_messages_are_friendly_for_common_git_errors() {
         let spec = JobSpec::new("pull", "Pull main", PathBuf::new(), vec![], "Pulled main");
         assert_eq!(
@@ -1307,6 +1574,22 @@ mod tests {
     fn timeout_failure_is_reported() {
         let spec = JobSpec::new("fetch", "Fetch", PathBuf::new(), vec![], "Fetched");
         assert_eq!(friendly_failure(&spec, "", true), "Git operation timed out");
+    }
+
+    #[test]
+    fn individual_running_jobs_can_be_cancelled_and_reaped() {
+        let (sink, receiver) = sink();
+        let queue = JobQueue::new("repo-test".into(), sink);
+        let job_id = queue.enqueue(slow_spec("5"), || {}).unwrap();
+        match receiver.recv_timeout(Duration::from_secs(2)).unwrap() {
+            RecordedJobEvent::Started(event) => assert_eq!(event.job_id, job_id),
+            RecordedJobEvent::Finished(_) => panic!("job finished before it started"),
+        }
+        assert!(queue.cancel_job(&job_id));
+        let finished = receive_finished(&receiver);
+        assert!(!finished.ok);
+        assert!(finished.message.contains("cancelled"));
+        assert!(!queue.cancel_job(&job_id));
     }
 
     #[test]

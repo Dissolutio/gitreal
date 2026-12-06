@@ -355,6 +355,56 @@ impl Backend {
         self.enqueue_job(repo_id, repository, spec)
     }
 
+    pub fn publish_github(
+        &self,
+        repo_id: &str,
+        owner: &str,
+        name: &str,
+        description: &str,
+        private: bool,
+    ) -> Result<JobId> {
+        let repository = self.repository(repo_id)?;
+        crate::github::validate_publish_target(&repository.path, owner, name, description)?;
+        let args =
+            crate::github::publish_repo_argv(owner, name, description, private, &repository.path);
+        let mut spec = JobSpec::new(
+            "github-publish",
+            "Publish repository to GitHub",
+            repository.path.clone(),
+            args,
+            "Published repository to GitHub",
+        )
+        .with_program("gh");
+        spec.envs = [
+            ("GH_PROMPT_DISABLED", "1"),
+            ("GH_NO_UPDATE_NOTIFIER", "1"),
+            ("NO_COLOR", "1"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect();
+        self.enqueue_job(repo_id, repository, spec)
+    }
+
+    pub fn cancel_job(&self, repo_id: &str, job_id: &str) -> Result<()> {
+        let queues = self
+            .job_queues
+            .lock()
+            .map_err(|_| BackendError::new("internal_error", "Git job queue unavailable"))?;
+        if queues
+            .get(repo_id)
+            .is_some_and(|queue| queue.cancel_job(job_id))
+        {
+            Ok(())
+        } else {
+            Err(BackendError::new(
+                "job_not_running",
+                "Git operation is no longer running",
+            ))
+        }
+    }
+
     pub fn push_remote(&self, repo_id: &str, branch: &str) -> Result<String> {
         let repository = self.repository(repo_id)?;
         let refs = repository
@@ -813,6 +863,12 @@ impl Backend {
             .map_err(|_| BackendError::new("internal_error", "Repository state unavailable"))?;
         Ok(RefsResponse {
             refs: state.refs.clone(),
+            has_remotes: gix::open(&repository.path)
+                .map_err(BackendError::git)?
+                .remote_names()
+                .iter()
+                .next()
+                .is_some(),
             stashes: state.stashes.clone(),
             operation: state.operation.clone(),
             conflicted_files: state.conflicted_files,

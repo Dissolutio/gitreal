@@ -83,6 +83,7 @@ pub struct GraphPage {
 #[derive(Debug, Serialize)]
 pub struct RefsResponse {
     pub refs: Vec<RefInfo>,
+    pub has_remotes: bool,
     pub stashes: Vec<StashInfo>,
     pub operation: Option<OperationInfo>,
     pub conflicted_files: usize,

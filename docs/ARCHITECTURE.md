@@ -27,6 +27,16 @@ repository. Commits run hooks normally and set `GIT_EDITOR=true`. After a job,
 Gitreal refreshes state and notifies the frontend; it does not update the UI
 optimistically. Blocking repository work stays off the async runtime.
 
+Gitreal resolves the user's interactive login-shell environment once in a
+background thread and keeps it in memory for spawned Git tools, VSCode,
+external terminals and external launches. Resolution output is marker-delimited
+to ignore shell startup noise; failures use Gitreal's captured environment.
+Children wait at most two seconds for an in-progress resolution. The tray can
+reload the environment after shell configuration changes. AppImage-specific
+launcher variables and bundled library paths are removed from child
+environments. The built-in terminal continues to start its configured login
+shell independently.
+
 ## Native API
 
 The frontend invokes the Rust commands registered in
@@ -115,6 +125,15 @@ launch-command suggestions, the built-in terminal, external terminals, opening
 the repository in VSCode, and update checks/install. The built-in terminal
 streams output over a Tauri channel; its output events contain byte data, an
 optional exit status and an optional error.
+
+GitHub operations use the installed `gh` executable only. The frontend checks
+`github_status` and requests repository/owner/template lists only when the
+GitHub dialog opens; repository results are filtered locally and cached in
+memory for ten minutes. Clone/create use a serialized global job lane, while
+publish uses the repository job queue so the normal watcher refreshes refs after
+the push. Commands use fixed argument vectors, non-interactive environment
+variables, credential-redacted errors, bounded process timeouts and child
+reaping. Gitreal never reads or stores a GitHub token.
 
 ### Events
 

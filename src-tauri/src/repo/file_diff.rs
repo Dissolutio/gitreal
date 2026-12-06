@@ -468,10 +468,12 @@ mod tests {
     }
 
     fn git(path: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
+        let mut command = Command::new("git");
+        crate::shell_env::apply_user_env(&mut command);
+        crate::shell_env::apply_git_overrides(&mut command, false);
+        let output = command
             .args(args)
             .current_dir(path)
-            .env("GIT_TERMINAL_PROMPT", "0")
             .output()
             .expect("git command should run");
         assert!(

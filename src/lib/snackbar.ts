@@ -12,6 +12,7 @@ export interface JobFinishedEvent extends JobStartedEvent {
   stderr_tail: string;
   action?: JobAction | null;
 }
+export interface JobProgressEvent { job_id: string; percent: number }
 
 export interface JobAction {
   kind: string;
@@ -25,6 +26,7 @@ export interface SnackbarEntry extends JobStartedEvent {
   message: string;
   stderr_tail: string;
   details_open: boolean;
+  progress?: number;
   action?: JobAction | null;
 }
 
@@ -108,6 +110,12 @@ export function createSnackbarStore() {
     },
     failed(event: JobFinishedEvent, repoName: string) {
       this.jobFinished(event, repoName);
+    },
+    jobProgress(event: JobProgressEvent) {
+      entries = entries.map(entry => entry.job_id === event.job_id
+        ? { ...entry, progress: Math.max(0, Math.min(100, event.percent)) }
+        : entry);
+      publish();
     },
     dismiss,
     toggleDetails(jobId: string) {

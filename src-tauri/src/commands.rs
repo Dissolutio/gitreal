@@ -1072,7 +1072,7 @@ async fn open_external_terminal(
 
 #[tauri::command]
 async fn get_external_terminals() -> Vec<String> {
-    crate::launch::detected_terminals(std::env::var_os("PATH").as_deref())
+    crate::launch::detected_terminals(crate::shell_env::user_path().as_deref())
 }
 
 #[tauri::command]
@@ -1409,6 +1409,14 @@ fn populate_tray_menu(
     menu.append(&toggle)?;
     let show = MenuItem::with_id(app, "show", "Show", true, None::<&str>)?;
     menu.append(&show)?;
+    let reload_shell_env = MenuItem::with_id(
+        app,
+        "reload-shell-env",
+        "Reload shell environment",
+        true,
+        None::<&str>,
+    )?;
+    menu.append(&reload_shell_env)?;
     let check_updates = MenuItem::with_id(
         app,
         "check-updates",
@@ -1509,6 +1517,7 @@ fn initialize_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             match id {
                 "toggle" => toggle_window(app),
                 "show" => show_window(app),
+                "reload-shell-env" => crate::shell_env::reload(),
                 "quit" => app.exit(0),
                 "check-updates" => {
                     let app = app.clone();
@@ -1682,6 +1691,7 @@ pub fn run() {
             },
         ))
         .setup(move |app| {
+            crate::shell_env::initialize();
             app.manage(Arc::new(Backend::with_event_sink(Arc::new(
                 TauriEventSink(app.handle().clone()),
             ))));

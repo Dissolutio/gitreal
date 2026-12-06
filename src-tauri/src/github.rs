@@ -72,6 +72,10 @@ pub struct CloneDestination {
 }
 
 pub fn github_environment(command: &mut Command) -> &mut Command {
+    // Use the user's login-shell environment (gh and git may live on a PATH
+    // that only the shell's startup files add), then apply Gitreal's
+    // non-interactive overrides on top so nothing can prompt.
+    crate::shell_env::apply_user_env(command);
     command
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")

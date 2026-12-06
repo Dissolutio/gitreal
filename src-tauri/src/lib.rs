@@ -5,6 +5,7 @@ pub mod github;
 pub mod launch;
 pub mod model;
 pub mod repo;
+pub mod shell_env;
 pub mod terminal;
 pub mod updater;
 

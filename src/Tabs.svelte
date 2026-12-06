@@ -11,6 +11,7 @@
     onClose: (path: string) => void;
     onOpenKnown: (path: string) => void;
     onOpenFolder: () => void;
+    onOpenGithub: (mode: "clone" | "create") => void;
     onCycle: (direction: 1 | -1) => void;
   }
 
@@ -23,6 +24,7 @@
     onClose,
     onOpenKnown,
     onOpenFolder,
+    onOpenGithub,
     onCycle,
   }: Props = $props();
   let pickerOpen = $state(false);
@@ -32,6 +34,18 @@
   ));
 
   function keydown(event: KeyboardEvent) {
+    if (pickerOpen && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+      const buttons = [...document.querySelectorAll<HTMLButtonElement>(".repo-picker-item, .repo-picker-action")];
+      if (buttons.length) {
+        event.preventDefault();
+        const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+        const next = event.key === "ArrowDown"
+          ? (index + 1) % buttons.length
+          : (index <= 0 ? buttons.length - 1 : index - 1);
+        buttons[next].focus();
+      }
+      return;
+    }
     if (!event.ctrlKey || event.altKey || event.isComposing) return;
     if (event.key === "Tab") {
       event.preventDefault();
@@ -121,7 +135,11 @@
             <p class="repo-picker-empty">{knownRepos.length ? "No matching repositories" : "No known repositories yet"}</p>
           {/each}
         </div>
-        <button class="repo-picker-folder" onclick={openFolder}><span aria-hidden="true">▱</span> Open folder…</button>
+        <div class="repo-picker-actions">
+          <button class="repo-picker-folder repo-picker-action" onclick={openFolder}><span aria-hidden="true">▱</span> Open folder…</button>
+          <button class="repo-picker-folder repo-picker-action" onclick={() => { pickerOpen = false; filter = ""; onOpenGithub("clone"); }}>↓ &nbsp; Clone repository…</button>
+          <button class="repo-picker-folder repo-picker-action" onclick={() => { pickerOpen = false; filter = ""; onOpenGithub("create"); }}>＋ &nbsp; New GitHub repository…</button>
+        </div>
       </dialog>
     </div>
   {/if}

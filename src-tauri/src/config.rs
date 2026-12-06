@@ -100,6 +100,8 @@ pub struct OpenTab {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct AppConfig {
     pub version: u32,
+    #[serde(default = "default_projects_dir")]
+    pub projects_dir: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_tab: Option<String>,
     #[serde(default)]
@@ -135,6 +137,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             version: CONFIG_VERSION,
+            projects_dir: default_projects_dir(),
             active_tab: None,
             start_at_login: false,
             check_for_updates: true,
@@ -162,6 +165,21 @@ impl ConfigManager {
     pub fn get_config(&self) -> Result<AppConfig> {
         let _guard = self.lock()?;
         load_config(&config_path()?)
+    }
+
+    pub fn set_projects_dir(&self, projects_dir: String) -> Result<()> {
+        let projects_dir = expand_home(&projects_dir)?;
+        if !projects_dir.is_absolute() {
+            return Err(BackendError::new(
+                "invalid_projects_dir",
+                "Projects folder must be an absolute path",
+            ));
+        }
+        let _guard = self.lock()?;
+        let path = config_path()?;
+        let mut config = load_config(&path)?;
+        config.projects_dir = projects_dir.to_string_lossy().into_owned();
+        save_config(&path, &config)
     }
 
     pub fn set_open_tabs(&self, paths: Vec<String>, active: Option<String>) -> Result<()> {
@@ -403,6 +421,29 @@ fn autostart_path_from(
     Ok(config_dir
         .join("autostart")
         .join(profile.autostart_filename()))
+}
+
+fn default_projects_dir() -> String {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("code")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn expand_home(path: &str) -> Result<PathBuf> {
+    if path == "~" || path.starts_with("~/") {
+        let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
+            BackendError::new("invalid_projects_dir", "Home folder is unavailable")
+        })?;
+        return Ok(if path == "~" {
+            home
+        } else {
+            home.join(path.trim_start_matches("~/"))
+        });
+    }
+    Ok(PathBuf::from(path))
 }
 
 fn autostart_executable() -> Result<PathBuf> {
@@ -661,6 +702,7 @@ mod tests {
         let path = directory.path().join("config.toml");
         let config = AppConfig {
             version: CONFIG_VERSION,
+            projects_dir: "/home/test/code".into(),
             active_tab: Some("/repo/one".into()),
             start_at_login: true,
             check_for_updates: true,

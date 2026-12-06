@@ -6,6 +6,7 @@
   import VirtualList from "./VirtualList.svelte";
   import FileDiffView from "./FileDiffView.svelte";
   import Snackbar from "./Snackbar.svelte";
+  import GithubDialog from "./GithubDialog.svelte";
   import ContextMenu from "./ContextMenu.svelte";
   import { api, desktop, nativeError, onExternalLaunchExited, onJobFinished, onJobStarted, onOpenPath, onRepoChanged, onRepoError, onUpdateError, onUpdateFound, onUpdateProgress, onUpdateWaitingForPassword, onWindowVisibility, onWorktreeChanged, type AppConfig, type CommitDetail, type FileChange, type FileDiff, type FileDiffSource, type GraphRow, type KnownRepo, type NativeError, type OperationInfo, type RefInfo, type Repository, type StashInfo, type WorktreeStatus } from "./lib/api";
   import { editLaunch, launchClick, resetLaunch, type LaunchPopover } from "./lib/launch";
@@ -48,6 +49,8 @@
   let tabs = $state<RepoTab[]>([]);
   let activePath = $state<string | null>(null);
   let knownRepos = $state<KnownRepo[]>([]);
+  let projectsDir = $state("");
+  let githubDialogMode = $state<"clone" | "create" | "publish" | null>(null);
   let launchCommands = $state<Record<string, string>>({});
   let activeTab = $derived(tabs.find(tab => tab.path === activePath) ?? null);
   let repository = $state<Repository | null>(null);
@@ -639,6 +642,7 @@
 
   function applyConfig(config: AppConfig) {
     knownRepos = config.repos;
+    projectsDir = config.projects_dir;
     launchCommands = config.launch_commands ?? {};
     launchModes = config.launch_modes ?? {};
     externalTerminal = config.external_terminal ?? null;
@@ -1914,6 +1918,9 @@
 >
   <header class="topbar">
     <div class="brand"><span class="brand-mark">⑂</span> gitreal<span class="brand-caption">REPOSITORY EXPLORER</span></div>
+    {#if repository && !refs.some(ref => ref.kind === "remote")}
+      <button class="publish-github-button" onclick={() => { githubDialogMode = "publish"; }}>Publish to GitHub…</button>
+    {/if}
     {#if activeRepoRunning}<div class="job-indicator"><span class="snackbar-spinner"></span> Git operation running</div>{/if}
   </header>
 
@@ -1926,6 +1933,7 @@
     onClose={closeRepositoryTab}
     onOpenKnown={(path) => openTabPath(path, true)}
     onOpenFolder={chooseRepository}
+    onOpenGithub={(mode) => { githubDialogMode = mode; }}
     onCycle={cycleTabsInOrder}
   />
 
@@ -2404,6 +2412,17 @@
     </div>
   {/if}
   <Snackbar onAction={followUpAction} onUpdateAction={handleUpdateAction} />
+  {#if githubDialogMode}
+    <GithubDialog
+      mode={githubDialogMode}
+      {knownRepos}
+      {repository}
+      {projectsDir}
+      onOpen={(path) => { void openTabPath(path, true); }}
+      onClose={() => { githubDialogMode = null; }}
+      onProjectsDirChange={(path) => { projectsDir = path; }}
+    />
+  {/if}
   {#if contextMenu}
     <ContextMenu x={contextMenu.x} y={contextMenu.y} items={contextItems} onSelect={selectContextMenuItem} onClose={() => { contextMenu = null; }} />
   {/if}

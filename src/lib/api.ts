@@ -12,6 +12,7 @@ export interface AppConfig {
   start_at_login: boolean;
   check_for_updates: boolean;
   auto_fetch: boolean;
+  confirm_discard_single: boolean;
   auto_fetch_interval_minutes: number;
   launch_commands?: Record<string, string>;
   launch_modes?: Record<string, "builtin" | "external">;
@@ -186,6 +187,12 @@ export const api = {
   unstagePaths: (repoId: string, paths: string[]) =>
     call<string>("unstage_paths", { repoId, paths }),
   unstageAll: (repoId: string) => call<string>("unstage_all", { repoId }),
+  discardPaths: (repoId: string, paths: string[]) =>
+    call<string>("discard_paths", { repoId, paths }),
+  discardAllUnstaged: (repoId: string) =>
+    call<string>("discard_all_unstaged", { repoId }),
+  undoDiscard: (repoId: string, stashes: string[]) =>
+    call<string>("undo_discard", { repoId, stashes }),
   commit: (repoId: string, summary: string, description: string, amend: boolean, allowAmendPushed: boolean) =>
     call<string>("commit_changes", {
       repoId,
@@ -205,6 +212,8 @@ export const api = {
   requestAutoFetch: (repoId: string, reason: "tab_activated" | "window_focused") =>
     call<string | null>("request_auto_fetch", { repoId, reason }),
   setAutoFetch: (enabled: boolean) => call<null>("set_auto_fetch", { enabled }),
+  setConfirmDiscardSingle: (enabled: boolean) =>
+    call<null>("set_confirm_discard_single", { enabled }),
   setAutoFetchIntervalMinutes: (minutes: number) =>
     call<null>("set_auto_fetch_interval_minutes", { minutes }),
   pull: (repoId: string) => call<string>("pull", { repoId }),

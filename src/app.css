@@ -57,6 +57,15 @@
 .force-confirm>div{display:flex;justify-content:flex-end;gap:6px;margin-top:12px}
 .force-confirm button{padding:5px 8px;border:1px solid #414a59;font-size:9px}
 .force-confirm .force-confirm-action{background:#713c43;border-color:#a45861;color:#ffe8eb}
+.discard-confirm-backdrop{position:fixed;inset:0;z-index:40;display:grid;place-items:center;padding:16px;background:#0009}
+.discard-confirm{width:min(420px,calc(100vw - 32px));padding:16px;background:#202632;border:1px solid #596477;border-radius:7px;box-shadow:0 12px 40px #000b;color:#dce4ef}
+.discard-confirm h2{margin:0 0 10px;font-size:14px}
+.discard-confirm p{font-size:11px;line-height:1.6;color:#e3e9f2;overflow-wrap:anywhere}
+.discard-confirm ul{max-height:150px;overflow:auto;padding-left:22px;color:#aab6c9;font:10px/1.7 "JetBrains Mono",monospace;overflow-wrap:anywhere}
+.discard-confirm-check{display:flex;align-items:center;gap:7px;margin:12px 0;font-size:10px;color:#b9c5d6}
+.discard-confirm>div{display:flex;justify-content:flex-end;gap:7px;margin-top:14px}
+.discard-confirm button{padding:6px 10px;border:1px solid #414a59;font-size:10px}
+.discard-confirm .discard-confirm-action,.discard-all{color:#ffd4d8;border-color:#87545c;background:#57343b}
 .job-indicator .snackbar-spinner{width:12px;height:12px;border-width:2px}
 .snackbars{position:fixed;z-index:20;right:18px;bottom:18px;display:flex;flex-direction:column;gap:9px;width:min(380px,calc(100vw - 32px));pointer-events:none}
 .snackbar{pointer-events:auto;display:flex;gap:10px;align-items:flex-start;padding:12px;background:#202632;border:1px solid #3c4656;border-radius:7px;box-shadow:0 8px 32px #0008;color:#dce4ef}
@@ -103,5 +112,5 @@
 .wip-row:hover,.wip-row.selected{background:#293a3d}.wip-label{padding-left:12px;color:#83d9bb;font-family:"JetBrains Mono",monospace;font-size:10px}
 .wip-graph{position:relative;padding-left:14px;color:#8ee0c3;font-size:11px}.wip-dots{position:absolute;left:16px;top:18px;height:36px;border-left:1px dashed #73bda5}
 .worktree-panel{padding:16px 18px;overflow:auto;min-height:0}.worktree-panel section{margin-bottom:20px}.worktree-panel .paths-heading .eyebrow{font-size:8px}.worktree-panel .paths-heading button{font-size:8px;color:#98d9c2;text-decoration:underline}
-.worktree-file{display:flex;align-items:center;gap:8px;width:100%;height:36px;padding:0 6px;text-align:left;border-radius:3px;color:#aab6c9;font-size:10px}.worktree-file:hover,.worktree-file.selected{background:#252e3a}.worktree-file .file-status{width:16px;height:16px}.worktree-file .truncate{flex:1;min-width:0}.file-action{opacity:0;color:#98d9c2;font-size:8px;text-decoration:underline}.worktree-file:hover .file-action,.worktree-file:focus-within .file-action{opacity:1}.worktree-truncated{font-size:9px;color:#d9b66f;margin:6px 0 16px}
+.worktree-file{display:flex;align-items:center;gap:8px;width:100%;height:36px;padding:0 6px;text-align:left;border-radius:3px;color:#aab6c9;font-size:10px}.worktree-file:hover,.worktree-file.selected{background:#252e3a}.worktree-file .file-status{width:16px;height:16px}.worktree-file .truncate{flex:1;min-width:0}.file-action{opacity:0;color:#98d9c2;font-size:8px;text-decoration:underline}.worktree-file:hover .file-action,.worktree-file:focus-within .file-action{opacity:1}.worktree-file .discard-action{color:#e6a9b0}.file-action:disabled{opacity:.45}.paths-actions{display:flex;gap:5px}.paths-actions .discard-all{color:#e6a9b0}.worktree-truncated{font-size:9px;color:#d9b66f;margin:6px 0 16px}
 .commit-form{display:grid;gap:9px;padding-top:16px;border-top:1px solid var(--border)}.commit-form .eyebrow{font-size:8px}.commit-form input:not([type=checkbox]),.commit-form textarea{width:100%;padding:8px;background:#141820;border:1px solid #394353;border-radius:3px;color:#e0e7f2;font:10px "DM Sans",sans-serif}.commit-form textarea{min-height:82px;resize:vertical;line-height:1.6}.commit-form input.warning,.commit-form small.warning{color:#e9c16d;border-color:#967738}.commit-form input.error,.commit-form small.error{color:#ee929d;border-color:#9c4a58}.commit-form small{text-align:right;font:8px "JetBrains Mono",monospace;color:#75839a}.amend-option{display:flex;align-items:center;gap:7px;color:#a7b3c7;font-size:9px}.commit-button{padding:9px;background:#315b4e;border:1px solid #4b8e73;border-radius:4px;color:#d0f0e2;font-size:10px}.commit-button:disabled{opacity:.45}

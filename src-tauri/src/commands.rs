@@ -142,6 +142,32 @@ async fn unstage_paths(
 }
 
 #[tauri::command]
+async fn discard_paths(
+    backend: State<'_, Arc<Backend>>,
+    repo_id: String,
+    paths: Vec<String>,
+) -> Result<JobId> {
+    let backend = Arc::clone(&backend);
+    blocking(move || backend.discard_paths(&repo_id, &paths)).await
+}
+
+#[tauri::command]
+async fn discard_all_unstaged(backend: State<'_, Arc<Backend>>, repo_id: String) -> Result<JobId> {
+    let backend = Arc::clone(&backend);
+    blocking(move || backend.discard_all_unstaged(&repo_id)).await
+}
+
+#[tauri::command]
+async fn undo_discard(
+    backend: State<'_, Arc<Backend>>,
+    repo_id: String,
+    stashes: Vec<String>,
+) -> Result<JobId> {
+    let backend = Arc::clone(&backend);
+    blocking(move || backend.undo_discard(&repo_id, &stashes)).await
+}
+
+#[tauri::command]
 async fn unstage_all(backend: State<'_, Arc<Backend>>, repo_id: String) -> Result<JobId> {
     let backend = Arc::clone(&backend);
     blocking(move || backend.unstage_all(&repo_id)).await
@@ -970,6 +996,15 @@ async fn set_auto_fetch(
 }
 
 #[tauri::command]
+async fn set_confirm_discard_single(
+    config: State<'_, Arc<ConfigManager>>,
+    enabled: bool,
+) -> Result<()> {
+    let manager = Arc::clone(&config);
+    blocking(move || manager.set_confirm_discard_single(enabled)).await
+}
+
+#[tauri::command]
 async fn set_auto_fetch_interval_minutes(
     config: State<'_, Arc<ConfigManager>>,
     minutes: u32,
@@ -1410,6 +1445,9 @@ pub fn run() {
             stage_all,
             unstage_paths,
             unstage_all,
+            discard_paths,
+            discard_all_unstaged,
+            undo_discard,
             commit_changes,
             get_graph_page,
             get_commit_detail,
@@ -1460,6 +1498,7 @@ pub fn run() {
             set_start_at_login,
             set_check_for_updates,
             set_auto_fetch,
+            set_confirm_discard_single,
             set_auto_fetch_interval_minutes,
             get_window_visibility,
             quit_app

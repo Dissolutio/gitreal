@@ -1,4 +1,5 @@
 import type { FileChange, WorktreeStatus } from "./api";
+import { safeRefLabel } from "./display";
 
 export function worktreeFileCount(status: WorktreeStatus | null): number {
   if (!status) return 0;
@@ -12,6 +13,26 @@ export function worktreeFileCount(status: WorktreeStatus | null): number {
 
 export function hasWorktreeChanges(status: WorktreeStatus | null): boolean {
   return worktreeFileCount(status) > 0;
+}
+
+export function discardDisabled(file: FileChange, mutationsDisabled: boolean): boolean {
+  return mutationsDisabled || !matchesDiscardKind(file.kind);
+}
+
+function matchesDiscardKind(kind: FileChange["kind"]): boolean {
+  return kind === "modified" || kind === "deleted" || kind === "typechange" || kind === "untracked";
+}
+
+export function discardConfirmationText(files: FileChange[], all: boolean): string {
+  const names = files.slice(0, 5).map(file => safeRefLabel(file.path));
+  const remaining = files.length - names.length;
+  const list = `${names.join(", ")}${remaining > 0 ? ` and ${remaining} more` : ""}`;
+  const action = all ? "Discard all unstaged changes" : "Discard changes";
+  return `${action}${list ? ` (${list})` : ""}? Staged changes will be kept. Undo will be offered.`;
+}
+
+export function shouldConfirmDiscard(fileCount: number, all: boolean, confirmSingle: boolean): boolean {
+  return all || fileCount !== 1 || confirmSingle;
 }
 
 export function sortedFiles(files: FileChange[]): FileChange[] {

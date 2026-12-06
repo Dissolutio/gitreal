@@ -28,11 +28,16 @@ pub struct JobSpec {
     pub preconditions: Vec<JobPrecondition>,
     pub action_on_failure: Option<JobAction>,
     pub action_on_success: Option<JobAction>,
+    pub discard: Option<DiscardRequest>,
     pub envs: Vec<(OsString, OsString)>,
     pub success_message: String,
     pub timeout: Duration,
     pub background: bool,
     program: OsString,
+}
+
+pub struct DiscardRequest {
+    pub paths: Option<Vec<String>>,
 }
 
 pub enum JobPrecondition {
@@ -65,6 +70,7 @@ impl JobSpec {
             preconditions: Vec::new(),
             action_on_failure: None,
             action_on_success: None,
+            discard: None,
             envs: Vec::new(),
             success_message: success_message.into(),
             timeout: JOB_TIMEOUT,
@@ -178,11 +184,17 @@ impl JobQueue {
                         label: spec.label.clone(),
                         background: spec.background,
                     });
-                    let result = run_git(&spec);
+                    let result = if let Some(discard) = &spec.discard {
+                        run_discard(&spec, discard)
+                    } else {
+                        run_git(&spec)
+                    };
                     after_job();
                     let (ok, message, stderr_tail, action) = match result {
                         Ok(output) if output.success => {
-                            let message = if spec.kind == "commit" {
+                            let message = if let Some(message) = output.success_message {
+                                message
+                            } else if spec.kind == "commit" {
                                 let hash = output.stdout.trim();
                                 if hash.is_empty() {
                                     "Committed changes".to_owned()
@@ -196,7 +208,7 @@ impl JobQueue {
                                 true,
                                 message,
                                 output.stderr_tail,
-                                spec.action_on_success.clone(),
+                                output.action.or_else(|| spec.action_on_success.clone()),
                             )
                         }
                         Ok(output) => {
@@ -350,6 +362,8 @@ struct GitOutput {
     stderr_tail: String,
     timed_out: bool,
     failed_step: usize,
+    action: Option<JobAction>,
+    success_message: Option<String>,
 }
 
 fn run_git(spec: &JobSpec) -> Result<GitOutput, String> {
@@ -514,6 +528,8 @@ fn run_git(spec: &JobSpec) -> Result<GitOutput, String> {
             }
             return Ok(GitOutput {
                 failed_step: index,
+                action: None,
+                success_message: None,
                 ..output
             });
         }
@@ -527,7 +543,170 @@ fn run_git(spec: &JobSpec) -> Result<GitOutput, String> {
         stderr_tail: String::new(),
         timed_out: false,
         failed_step: 0,
+        action: None,
+        success_message: None,
     }))
+}
+
+fn run_discard(spec: &JobSpec, discard: &DiscardRequest) -> Result<GitOutput, String> {
+    let status = crate::repo::worktree::read_worktree_status(&spec.cwd, false)
+        .map_err(|error| error.message)?;
+    let requested = discard.paths.clone().unwrap_or_else(|| {
+        status
+            .unstaged
+            .iter()
+            .chain(status.untracked.iter())
+            .map(|file| file.path.clone())
+            .collect()
+    });
+    let mut tracked = Vec::new();
+    let mut untracked = Vec::new();
+    let mut skipped = Vec::new();
+    for path in requested {
+        if status.conflicted.iter().any(|file| file.path == path) {
+            skipped.push(format!("{path} (conflicted)"));
+        } else if status.untracked.iter().any(|file| file.path == path) {
+            untracked.push(path);
+        } else if let Some(file) = status.unstaged.iter().find(|file| file.path == path) {
+            if matches!(file.kind.as_str(), "modified" | "deleted" | "typechange") {
+                tracked.push(path);
+            } else {
+                skipped.push(format!("{path} (unsupported change state)"));
+            }
+        } else {
+            skipped.push(format!("{path} (no longer unstaged)"));
+        }
+    }
+    tracked.sort();
+    tracked.dedup();
+    untracked.sort();
+    untracked.dedup();
+    if tracked.is_empty() && untracked.is_empty() {
+        return Ok(precondition_failure(
+            format!("Nothing discarded. Skipped: {}", skipped.join(", ")),
+            None,
+        ));
+    }
+
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let count = tracked.len() + untracked.len();
+    let noun = if count == 1 { "file" } else { "files" };
+    let message = format!("gitreal: discarded {count} {noun} {timestamp}");
+    let mut stashes = Vec::new();
+    let mut discarded_count = 0;
+    let mut discarded_paths = Vec::new();
+    if !tracked.is_empty() {
+        match stash_group(spec, &tracked, &["--keep-index"], &message) {
+            Ok(Some(oid)) => {
+                stashes.push(oid);
+                discarded_count += tracked.len();
+                discarded_paths.extend(tracked.iter().cloned());
+            }
+            Ok(None) => skipped.extend(
+                tracked
+                    .iter()
+                    .map(|path| format!("{path} (no longer changed)")),
+            ),
+            Err(_) => skipped.extend(
+                tracked
+                    .iter()
+                    .map(|path| format!("{path} (Git could not save a backup)")),
+            ),
+        }
+    }
+    if !untracked.is_empty() {
+        match stash_group(spec, &untracked, &["--include-untracked"], &message) {
+            Ok(Some(oid)) => {
+                stashes.push(oid);
+                discarded_count += untracked.len();
+                discarded_paths.extend(untracked.iter().cloned());
+            }
+            Ok(None) => skipped.extend(
+                untracked
+                    .iter()
+                    .map(|path| format!("{path} (no longer untracked)")),
+            ),
+            Err(_) => skipped.extend(
+                untracked
+                    .iter()
+                    .map(|path| format!("{path} (Git could not save a backup)")),
+            ),
+        }
+    }
+    if stashes.is_empty() {
+        return Ok(precondition_failure(
+            format!(
+                "Nothing discarded. Paths changed state before discard: {}",
+                skipped.join(", ")
+            ),
+            None,
+        ));
+    }
+    let discarded_noun = if discarded_count == 1 {
+        "file"
+    } else {
+        "files"
+    };
+    let mut success_message = format!("Discarded {discarded_count} {discarded_noun}");
+    if !skipped.is_empty() {
+        success_message.push_str(&format!(". Skipped: {}", skipped.join(", ")));
+    }
+    Ok(GitOutput {
+        success: true,
+        exit_code: Some(0),
+        stdout: String::new(),
+        stderr: String::new(),
+        stderr_tail: String::new(),
+        timed_out: false,
+        failed_step: 0,
+        action: Some(JobAction {
+            kind: "undo_discard".into(),
+            label: "Undo".into(),
+            payload: serde_json::json!({ "stashes": stashes, "paths": discarded_paths }),
+        }),
+        success_message: Some(success_message),
+    })
+}
+
+fn stash_group(
+    spec: &JobSpec,
+    paths: &[String],
+    options: &[&str],
+    message: &str,
+) -> Result<Option<String>, String> {
+    let previous_output = run_git_args(
+        &spec.program,
+        &spec.cwd,
+        &["rev-parse".into(), "--verify".into(), "refs/stash".into()],
+        spec.timeout,
+        &spec.envs,
+    )?;
+    let previous = previous_output
+        .success
+        .then(|| previous_output.stdout.trim().to_owned());
+    let mut args = vec!["--literal-pathspecs".into(), "stash".into(), "push".into()];
+    args.extend(options.iter().map(|option| (*option).to_owned()));
+    args.extend(["-m".into(), message.into(), "--".into()]);
+    args.extend(paths.iter().cloned());
+    let result = run_git_args(&spec.program, &spec.cwd, &args, spec.timeout, &spec.envs)?;
+    if !result.success {
+        return Err(result.stderr_tail);
+    }
+    let current = run_git_args(
+        &spec.program,
+        &spec.cwd,
+        &["rev-parse".into(), "--verify".into(), "refs/stash".into()],
+        spec.timeout,
+        &spec.envs,
+    )?;
+    if !current.success {
+        return Ok(None);
+    }
+    let oid = current.stdout.trim().to_owned();
+    Ok((Some(oid.clone()) != previous).then_some(oid))
 }
 
 fn precondition_failure(message: String, exit_code: Option<i32>) -> GitOutput {
@@ -539,6 +718,8 @@ fn precondition_failure(message: String, exit_code: Option<i32>) -> GitOutput {
         stdout: String::new(),
         timed_out: false,
         failed_step: 0,
+        action: None,
+        success_message: None,
     }
 }
 
@@ -712,6 +893,8 @@ fn run_git_args(
         stderr_tail,
         timed_out,
         failed_step: 0,
+        action: None,
+        success_message: None,
     })
 }
 

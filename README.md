@@ -185,13 +185,19 @@ corepack prepare pnpm@10.34.9 --activate
 git clone https://github.com/Dissolutio/gitreal.git
 cd gitreal
 pnpm install
-pnpm tauri dev
+pnpm tauri:dev
 ```
 
-The separate `pnpm tauri:dev` identity has not been added yet. If you have the
-installed app open, quit Gitreal from its tray menu before starting the
-development build; otherwise the single-instance handoff sends the request to
-the installed app and the development process exits.
+`pnpm tauri:dev` starts **Gitreal Dev**: a development build with its own app
+identity (window title "Gitreal (dev)"), so it runs next to an installed
+Gitreal instead of handing off to it. It keeps its settings separately in
+`~/.config/gitreal-dev/config.toml`, so experiments don't touch your real tabs
+or preferences. The command keeps running while the app is open (it rebuilds
+when you change code); stop it with Ctrl+C or by quitting the app.
+
+Plain `pnpm tauri dev` uses the installed app's identity. If Gitreal is already
+running, the development build hands its request to that window and exits
+immediately; quit Gitreal from the tray first if you use it.
 
 ### Checks
 

@@ -490,7 +490,7 @@ fn normalize_remote(url: &str) -> String {
     url.trim().trim_end_matches(".git").to_ascii_lowercase()
 }
 
-pub fn parse_auth_status(output: &str, successful: bool) -> GithubStatus {
+pub fn parse_auth_status(output: &str, _exit_success: bool) -> GithubStatus {
     let mut github_accounts = Vec::new();
     let mut hosts = Vec::new();
     let mut current_github_account = None;
@@ -506,9 +506,13 @@ pub fn parse_auth_status(output: &str, successful: bool) -> GithubStatus {
                     hosts.push(host.to_owned());
                 }
                 if host == "github.com" {
+                    // gh >= 2.40 prints "Logged in to github.com account NAME (keyring)";
+                    // older releases (e.g. Ubuntu 22.04's 2.4.0) print
+                    // "Logged in to github.com as NAME (/path/hosts.yml)".
                     if let Some(account) = line
                         .split(" account ")
                         .nth(1)
+                        .or_else(|| line.split(" as ").nth(1))
                         .and_then(|part| part.split_whitespace().next())
                     {
                         current_github_account = Some(account.to_owned());
@@ -524,7 +528,11 @@ pub fn parse_auth_status(output: &str, successful: bool) -> GithubStatus {
             active_account = current_github_account.clone();
         }
     }
-    let logged_in = successful && !github_accounts.is_empty();
+    // `gh auth status` exits non-zero when *any* stored account has a problem
+    // (for example an expired token for a second account), even though a
+    // working github.com login exists. A successful "Logged in to github.com"
+    // line is the signal that matters.
+    let logged_in = !github_accounts.is_empty();
     GithubStatus {
         installed: true,
         logged_in,
@@ -1057,6 +1065,24 @@ mod tests {
         assert_eq!(status.login.as_deref(), Some("alice"));
         assert_eq!(status.hosts, ["github.com"]);
         assert!(!parse_auth_status("You are not logged into any GitHub hosts", false).logged_in);
+    }
+
+    #[test]
+    fn parses_legacy_auth_status_format() {
+        let output = "github.com\n  ✓ Logged in to github.com as Dissolutio (/home/me/.config/gh/hosts.yml)\n  ✓ Git operations for github.com configured to use https protocol.\n  ✓ Token: *******************";
+        let status = parse_auth_status(output, true);
+        assert!(status.logged_in);
+        assert_eq!(status.login.as_deref(), Some("Dissolutio"));
+    }
+
+    #[test]
+    fn working_login_counts_even_when_another_account_fails() {
+        let output = "github.com\n  ✓ Logged in to github.com account good (keyring)\n  - Active account: true\n  X Failed to log in to github.com account stale (keyring)\n  - The token in keyring is invalid.";
+        let status = parse_auth_status(output, false);
+        assert!(status.logged_in);
+        assert_eq!(status.login.as_deref(), Some("good"));
+        let only_failed = "github.com\n  X Failed to log in to github.com account stale (keyring)";
+        assert!(!parse_auth_status(only_failed, false).logged_in);
     }
 
     #[test]

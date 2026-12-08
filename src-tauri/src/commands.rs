@@ -1422,6 +1422,8 @@ fn handle_cli_action(app: &AppHandle, action: CliAction, cwd: &Path) {
         CliAction::Open(path) => open_requested_path(app, path.as_deref(), cwd),
         CliAction::Toggle => toggle_window(app),
         CliAction::Hidden => {}
+        // Answered by `run` before the app is built.
+        CliAction::Help | CliAction::Version => {}
     }
 }
 
@@ -1712,11 +1714,23 @@ fn start_update_scheduler(app: AppHandle, mut enabled: watch::Receiver<bool>) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let argv = std::env::args().collect::<Vec<_>>();
+    let context = tauri::generate_context!();
+    // Answer and exit here, before GTK starts and before the single-instance
+    // plugin can forward the arguments to a running app.
     let startup_action = match cli::parse_argv(&argv) {
+        Ok(CliAction::Help) => {
+            println!("{}", cli::usage());
+            std::process::exit(0);
+        }
+        Ok(CliAction::Version) => {
+            // The Tauri config version, which is the release version.
+            println!("gitreal {}", context.package_info().version);
+            std::process::exit(0);
+        }
         Ok(action) => action,
         Err(error) => {
-            eprintln!("gitreal: {}", error.message);
-            CliAction::Show
+            eprintln!("gitreal: {}\n{}", error.message, cli::usage());
+            std::process::exit(2);
         }
     };
     let startup_cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
@@ -1854,7 +1868,7 @@ pub fn run() {
             get_window_visibility,
             quit_app
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building Gitreal")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit)

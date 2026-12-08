@@ -57,6 +57,19 @@ install the package.
 
 ## Using Gitreal
 
+### Command line
+
+| Command | What it does |
+| --- | --- |
+| `gitreal` | Show the window. |
+| `gitreal open [PATH]` | Open the repository containing `PATH` (default: current directory) in a tab. |
+| `gitreal --toggle` | Show or hide the window, for a keyboard shortcut. |
+| `gitreal --hidden` | Start in the tray (used by autostart). |
+| `gitreal --help`, `-h` | Print usage and exit. |
+| `gitreal --version`, `-V` | Print the version and exit. |
+
+Unknown or extra arguments print an error and exit with code 2.
+
 ### Open repositories and switch tabs
 
 Use the **+** button to choose a repository, or run `gitreal open .` from its

@@ -7,6 +7,21 @@ pub enum CliAction {
     Open(Option<PathBuf>),
     Toggle,
     Hidden,
+    Help,
+    Version,
+}
+
+pub fn usage() -> &'static str {
+    "Usage: gitreal [OPTION]
+       gitreal open [PATH]
+
+  gitreal              Show the window
+  gitreal open [PATH]  Open the repository containing PATH (default: current
+                       directory) in a tab
+  --toggle             Show or hide the window, for a keyboard shortcut
+  --hidden             Start in the tray, used by autostart
+  -h, --help           Print this help and exit
+  -V, --version        Print the version and exit"
 }
 
 pub fn parse_args(args: &[String]) -> Result<CliAction> {
@@ -14,6 +29,8 @@ pub fn parse_args(args: &[String]) -> Result<CliAction> {
         [] => Ok(CliAction::Show),
         [command] if command == "--toggle" => Ok(CliAction::Toggle),
         [command] if command == "--hidden" => Ok(CliAction::Hidden),
+        [command] if command == "--help" || command == "-h" => Ok(CliAction::Help),
+        [command] if command == "--version" || command == "-V" => Ok(CliAction::Version),
         [command] if command == "open" => Ok(CliAction::Open(None)),
         [command, path] if command == "open" => Ok(CliAction::Open(Some(PathBuf::from(path)))),
         [argument] if argument.starts_with('-') => Err(BackendError::new(
@@ -22,21 +39,15 @@ pub fn parse_args(args: &[String]) -> Result<CliAction> {
         )),
         _ => Err(BackendError::new(
             "invalid_arguments",
-            "Usage: gitreal [--toggle|--hidden|open [PATH]]",
+            format!("Invalid arguments: {}", args.join(" ")),
         )),
     }
 }
 
+/// Parses a full argv. The first element is the program name, whatever it is
+/// called (a symlink or renamed binary included).
 pub fn parse_argv(argv: &[String]) -> Result<CliAction> {
-    let args = argv
-        .first()
-        .filter(|argument| {
-            Path::new(argument)
-                .file_name()
-                .is_some_and(|name| name == "gitreal" || name == "gitreal.exe")
-        })
-        .map_or(argv, |_| &argv[1..]);
-    parse_args(args)
+    parse_args(argv.get(1..).unwrap_or_default())
 }
 
 pub fn resolve_path(path: Option<&Path>, cwd: &Path) -> PathBuf {
@@ -102,6 +113,43 @@ mod tests {
             parse_args(&strings(&["--hidden"])).unwrap(),
             CliAction::Hidden
         );
+    }
+
+    #[test]
+    fn parses_help_and_version_only_as_the_single_argument() {
+        for (flag, action) in [
+            ("-h", CliAction::Help),
+            ("--help", CliAction::Help),
+            ("-V", CliAction::Version),
+            ("--version", CliAction::Version),
+        ] {
+            assert_eq!(parse_args(&strings(&[flag])).unwrap(), action);
+            assert!(parse_args(&strings(&[flag, "extra"])).is_err());
+        }
+    }
+
+    #[test]
+    fn usage_mentions_every_option() {
+        for option in [
+            "open [PATH]",
+            "--toggle",
+            "--hidden",
+            "-h, --help",
+            "-V, --version",
+        ] {
+            assert!(usage().contains(option), "usage is missing {option}");
+        }
+    }
+
+    #[test]
+    fn program_name_is_skipped_whatever_it_is_called() {
+        for program in ["gitreal", "/usr/local/bin/gr"] {
+            assert_eq!(parse_argv(&strings(&[program])).unwrap(), CliAction::Show);
+            assert_eq!(
+                parse_argv(&strings(&[program, "--toggle"])).unwrap(),
+                CliAction::Toggle
+            );
+        }
     }
 
     #[test]

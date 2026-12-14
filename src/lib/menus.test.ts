@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { branchMenuItems, commitMenuItems, hiddenLabelItems, mergeCommitRefLabels, splitRowLabels, stashMenuItems, worktreeMenuItems } from "./menus";
+import { branchMenuItems, commitMenuItems, hiddenLabelItems, labelIcons, mergeCommitRefLabels, splitRowLabels, stashMenuItems, worktreeMenuItems } from "./menus";
 import type { RefInfo } from "./api";
 
 const ref = (
@@ -196,10 +196,29 @@ describe("mergeCommitRefLabels", () => {
     ]);
   });
 
-  it("puts HEAD ahead of branches", () => {
-    const head: RefInfo = { ...ref("HEAD", "head", "abc", true), full_name: "HEAD" };
+  const head: RefInfo = { ...ref("HEAD", "head", "abc", true), full_name: "HEAD" };
+
+  it("marks the current branch instead of showing HEAD when attached", () => {
+    const refs = [
+      head,
+      ref("alpha", "local", "abc"),
+      ref("dev", "local", "abc", true),
+      ref("origin/dev", "remote", "abc"),
+    ];
+    const labels = mergeCommitRefLabels(refs.map(item => item.name), refs);
+    expect(labels.map(label => [label.name, label.currentBranch, labelIcons(label)])).toEqual([
+      ["dev", true, ["✓", "☁"]],
+      ["alpha", false, ["⑂"]],
+    ]);
+    expect(labels[0].kinds).toEqual(["local", "remote"]);
+  });
+
+  it("keeps a HEAD label first when detached", () => {
     const labels = mergeCommitRefLabels(["alpha", "HEAD"], [ref("alpha", "local", "abc"), head]);
-    expect(labels.map(label => label.name)).toEqual(["HEAD", "alpha"]);
+    expect(labels.map(label => [label.name, label.currentBranch, labelIcons(label)])).toEqual([
+      ["HEAD", false, ["●"]],
+      ["alpha", false, ["⑂"]],
+    ]);
   });
 
   it("hides exactly the labels after the first two", () => {

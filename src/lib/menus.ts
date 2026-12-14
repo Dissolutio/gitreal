@@ -30,6 +30,8 @@ export interface CommitRefLabel {
   fullNames: string[];
   kinds: Array<"local" | "remote" | "tag" | "head">;
   refs: RefInfo[];
+  /** The checked-out branch; false for a detached `HEAD` label. */
+  currentBranch: boolean;
 }
 
 const item = (
@@ -143,19 +145,24 @@ export function splitRowLabels(labels: CommitRefLabel[]): { shown: CommitRefLabe
   return { shown: labels.slice(0, MAX_ROW_LABELS), hidden: labels.slice(MAX_ROW_LABELS) };
 }
 
+export function labelIcons(label: CommitRefLabel): string[] {
+  return label.kinds.map(kind => kind === "local" && label.currentBranch ? "✓" : refIcon(kind));
+}
+
 /** One popup entry per hidden label; `id` is the index into `labels`. */
 export function hiddenLabelItems(labels: CommitRefLabel[]): MenuItem[] {
   return labels.map((label, index) => ({
     id: String(index),
     label: label.name,
-    icon: label.kinds.map(refIcon).join(" "),
+    icon: labelIcons(label).join(" "),
     title: label.fullNames.join(", "),
   }));
 }
 
 /**
  * Combines matching local and remote branches, ordered HEAD/current branch,
- * other local branches, remote-only branches, then tags.
+ * other local branches, remote-only branches, then tags. `HEAD` gets its own
+ * label only when detached; otherwise the current branch is marked instead.
  */
 export function mergeCommitRefLabels(
   labels: string[],
@@ -171,6 +178,7 @@ export function mergeCommitRefLabels(
   for (const label of resolved) {
     if (consumed.has(label.name)) continue;
     const ref = label.ref;
+    if (ref?.kind === "head" && resolved.some(other => other.ref?.kind === "local" && other.ref.is_head)) continue;
     const match = ref?.kind === "local"
       ? resolved.find(candidate =>
         candidate.ref?.kind === "remote" &&
@@ -190,6 +198,7 @@ export function mergeCommitRefLabels(
       fullNames: refsForLabel.map(value => safeRefLabel(value.full_name)),
       kinds: refsForLabel.map(value => value.kind),
       refs: refsForLabel,
+      currentBranch: ref?.kind === "local" && ref.is_head,
     });
   }
   return merged;

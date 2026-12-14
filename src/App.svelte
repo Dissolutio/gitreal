@@ -14,7 +14,7 @@
   import { PageCache, PAGE_SIZE, ROW_HEIGHT, pageOffsets, visibleRange } from "./lib/virtual";
   import { formatAheadBehind, formatOperationBanner, operationBannerActions } from "./lib/status";
   import { snackbarStore, type JobAction, type JobFinishedEvent, type JobProgressEvent, type JobStartedEvent, type SnackbarEntry } from "./lib/snackbar";
-  import { branchMenuItems, commitMenuItems, hiddenLabelItems, mergeCommitRefLabels, refIcon, splitRowLabels, stashMenuItems, worktreeMenuItems, type CommitRefLabel, type MenuItem } from "./lib/menus";
+  import { branchMenuItems, commitMenuItems, hiddenLabelItems, labelIcons, mergeCommitRefLabels, refIcon, splitRowLabels, stashMenuItems, worktreeMenuItems, type CommitRefLabel, type MenuItem } from "./lib/menus";
   import { safeRefLabel } from "./lib/display";
   import { validateBranchName } from "./lib/refnames";
   import { formatRelativeDate, indexStashes, placeVisibleStashes } from "./lib/stashes";
@@ -2373,7 +2373,7 @@
               onclick={() => { if (row) void selectCommit(row.commit_id); }}
               oncontextmenu={(event) => { if (row) showContextMenu(event, { kind: "commit", oid: row.commit_id }); }}>
               <span class="row-refs">{#if row}{@const labels = splitRowLabels(mergeCommitRefLabels(row.ref_labels, refs))}{#each labels.shown as label}
-                <span class="ref-badge" class:current={label.refs.some(ref => ref.is_head)} role="button" tabindex="0" aria-label={`Checkout ${label.name}`} title={label.fullNames.join(", ")}
+                <span class="ref-badge" class:current={label.refs.some(ref => ref.is_head)} role="button" tabindex="0" aria-label={label.currentBranch ? `${label.name}, current branch` : `Checkout ${label.name}`} title={`${label.fullNames.join(", ")}${label.currentBranch ? " (current branch)" : ""}`}
                   onkeydown={(event) => {
                     if (event.key === "Enter" || event.key === " ") {
                       event.preventDefault();
@@ -2384,7 +2384,7 @@
                   }}
                   ondblclick={(event) => { event.stopPropagation(); const ref = label.refs[0]; if (ref) doubleClickRef(event, ref); }}
                   oncontextmenu={(event) => { const ref = label.refs[0]; if (ref) showContextMenu(event, { kind: "ref", ref }); }}>
-                  {#each label.kinds as kind}<span class="ref-icon" aria-hidden="true">{kind === "remote" ? "☁" : kind === "tag" ? "◆" : kind === "local" ? "⑂" : "●"}</span>{/each}
+                  {#each labelIcons(label) as icon}<span class="ref-icon" aria-hidden="true">{icon}</span>{/each}
                   <span>{label.name}</span>
                 </span>
               {/each}{#if labels.hidden.length}

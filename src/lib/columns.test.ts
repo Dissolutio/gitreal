@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   clampColumnWidths,
   clampDetailsWidth,
+  clampRefsWidth,
   clampSidebarWidth,
   keyboardColumnStep,
+  refsWidthForKey,
   resetColumnWidth,
   responsiveColumnDefaults,
 } from "./columns";
@@ -30,6 +32,21 @@ describe("resizable columns", () => {
   it("uses the keyboard step sizes", () => {
     expect(keyboardColumnStep(false)).toBe(16);
     expect(keyboardColumnStep(true)).toBe(64);
+  });
+
+  it("clamps the reference column and rounds it to whole pixels", () => {
+    expect(clampRefsWidth(20)).toBe(110);
+    expect(clampRefsWidth(900)).toBe(420);
+    expect(clampRefsWidth(200.6)).toBe(201);
+  });
+
+  it("maps keys to reference column widths", () => {
+    expect(refsWidthForKey("ArrowRight", false, 156)).toBe(172);
+    expect(refsWidthForKey("ArrowLeft", false, 156)).toBe(140);
+    expect(refsWidthForKey("ArrowLeft", false, 112)).toBe(110);
+    expect(refsWidthForKey("ArrowRight", true, 400)).toBe(420);
+    expect(refsWidthForKey("Home", false, 300)).toBe(156);
+    expect(refsWidthForKey("Enter", false, 300)).toBeNull();
   });
 
   it("resets to the responsive default for the current window width", () => {

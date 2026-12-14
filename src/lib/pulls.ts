@@ -13,9 +13,25 @@ export const PULL_GROUPS = [
 ] as const;
 export type PullGroup = (typeof PULL_GROUPS)[number]["id"];
 
+/** Runs were approved here, but their checks may not be listed yet. */
+export interface Approval { sha: string; at: number; checks: string }
+export type Approvals = Record<string, Approval>;
+const STARTING_MS = 2 * 60_000;
+
+export function approvalOf(pull: PullRequest, now: number): Approval {
+  return { sha: pull.head_sha, at: now, checks: JSON.stringify(pull.checks) };
+}
+
+export function isStarting(pull: PullRequest, approvals: Approvals, now: number): boolean {
+  const approval = approvals[pull.id];
+  return !!approval && approval.sha === pull.head_sha && now - approval.at < STARTING_MS
+    && approval.checks === JSON.stringify(pull.checks);
+}
+
 /** The first reason that applies, in the order someone would have to act on it. */
-export function pullGroup(pull: PullRequest): PullGroup {
+export function pullGroup(pull: PullRequest, starting = false): PullGroup {
   if (pull.draft) return "draft";
+  if (starting) return "waiting";
   if (pull.approval_run_ids.length) return "approval";
   if (pull.checks.failed) return "failing";
   if (pull.checks.pending) return "waiting";
@@ -25,11 +41,19 @@ export function pullGroup(pull: PullRequest): PullGroup {
   return pull.mergeable === "MERGEABLE" ? "ready" : "other";
 }
 
-export function groupPulls(pulls: PullRequest[]): Record<PullGroup, PullRequest[]> {
+/** CI is running, or about to, so the list is worth reading again soon. */
+export function awaitsCi(pull: PullRequest, approvals: Approvals, now: number): boolean {
+  return pullGroup(pull, isStarting(pull, approvals, now)) === "waiting"
+    || isStarting(pull, approvals, now)
+    // Approved here: follow the runs whatever else applies to it.
+    || (approvals[pull.id]?.sha === pull.head_sha && pull.checks.pending > 0);
+}
+
+export function groupPulls(pulls: PullRequest[], approvals: Approvals = {}, now = 0): Record<PullGroup, PullRequest[]> {
   const groups: Record<PullGroup, PullRequest[]> = {
     ready: [], waiting: [], failing: [], approval: [], review: [], draft: [], other: [],
   };
-  for (const pull of pulls) groups[pullGroup(pull)].push(pull);
+  for (const pull of pulls) groups[pullGroup(pull, isStarting(pull, approvals, now))].push(pull);
   return groups;
 }
 
@@ -99,7 +123,10 @@ export function pullMenuItems(pull: PullRequest, local: LocalGithubRepo | undefi
   const blocked = pull.fork
     ? "The branch is in a fork, not in this repository"
     : local ? undefined : "Open or clone the repository in Gitreal first";
-  return [
+  const items: MenuItem[] = [];
+  if (canMerge(pull)) items.push({ id: "merge", label: "Merge…" });
+  if (canApprove(pull)) items.push({ id: "approve", label: "Approve and run…" });
+  items.push(
     { id: "open", label: "Open on GitHub" },
     { id: "review", label: "Review on GitHub" },
     { id: "gitreal", label: local ? "Open in Gitreal" : "Clone to open in Gitreal…", title: local?.path },
@@ -109,7 +136,60 @@ export function pullMenuItems(pull: PullRequest, local: LocalGithubRepo | undefi
       disabled: !!blocked,
       title: blocked ?? `Fetch ${local?.remote}, then check out ${safeRefLabel(pull.head)}`,
     },
-  ];
+  );
+  if (pull.can_close) items.push({ id: "close", label: "Close PR…", danger: true });
+  return items;
+}
+
+/** GitHub has the last word, for example on required reviews and checks. */
+export function canMerge(pull: PullRequest): boolean {
+  return pull.can_write && !pull.draft && pull.mergeable === "MERGEABLE" && pull.merge_methods.length > 0;
+}
+
+export function canApprove(pull: PullRequest): boolean {
+  return pull.can_write && pull.approval_run_ids.length > 0;
+}
+
+export function mainAction(pull: PullRequest, group: PullGroup): "merge" | "approve" | "open" {
+  if (group === "ready" && canMerge(pull)) return "merge";
+  if (group === "approval" && canApprove(pull)) return "approve";
+  return "open";
+}
+
+export function authorNote(pull: PullRequest, viewer: string | null): string {
+  if (!pull.author) return "Opened by a deleted account, not by you";
+  const name = authorName(pull.author);
+  if (pull.author_is_bot) return `Opened by ${name}, which is a bot`;
+  return pull.author === viewer ? "Opened by you" : `Opened by ${name}, not by you`;
+}
+
+/** `**` matches across `/` (and `**\/` also nothing); `*` stays within one part. */
+export function globToRegExp(pattern: string): RegExp {
+  const source = pattern
+    .replace(/(\*\*\/)+/g, "**/")
+    .split(/(\*\*\/|\*\*|\*)/)
+    .map(part => {
+      if (part === "**/") return "(?:.*/)?";
+      if (part === "**") return ".*";
+      if (part === "*") return "[^/]*";
+      return part.replace(/[\\^$.+?()[\]{}|]/g, "\\$&");
+    })
+    .join("");
+  return new RegExp(`^${source}$`, "s");
+}
+
+export interface RiskyFiles { red: string[]; amber: string[] }
+
+/** Sorts changed files by the first level that matches; red wins over amber. */
+export function riskyFiles(files: string[], red: string[], amber: string[]): RiskyFiles {
+  const redGlobs = red.map(globToRegExp);
+  const amberGlobs = amber.map(globToRegExp);
+  const found: RiskyFiles = { red: [], amber: [] };
+  for (const file of files) {
+    if (redGlobs.some(glob => glob.test(file))) found.red.push(file);
+    else if (amberGlobs.some(glob => glob.test(file))) found.amber.push(file);
+  }
+  return found;
 }
 
 export function updatedLabel(updatedAt: number, now: number): string {

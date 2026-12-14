@@ -16,6 +16,7 @@
      "additions": 120,
      "deletions": 7,
      "author": {
+      "__typename": "Bot",
       "login": "copilot-swe-agent"
      },
      "headRefName": "copilot/fix-widgets",
@@ -24,7 +25,11 @@
      "isCrossRepository": false,
      "repository": {
       "nameWithOwner": "octo-dev/widgets",
-      "url": "https://github.com/octo-dev/widgets"
+      "url": "https://github.com/octo-dev/widgets",
+      "viewerPermission": "ADMIN",
+      "mergeCommitAllowed": true,
+      "squashMergeAllowed": true,
+      "rebaseMergeAllowed": true
      },
      "labels": {
       "nodes": [
@@ -73,7 +78,8 @@
         }
        }
       ]
-     }
+     },
+     "viewerCanClose": true
     },
     {
      "id": "PR_test102",
@@ -85,6 +91,7 @@
      "additions": 10,
      "deletions": 2,
      "author": {
+      "__typename": "User",
       "login": "octo-dev"
      },
      "headRefName": "feat/gadgets",
@@ -93,7 +100,11 @@
      "isCrossRepository": false,
      "repository": {
       "nameWithOwner": "octo-dev/widgets",
-      "url": "https://github.com/octo-dev/widgets"
+      "url": "https://github.com/octo-dev/widgets",
+      "viewerPermission": "ADMIN",
+      "mergeCommitAllowed": true,
+      "squashMergeAllowed": true,
+      "rebaseMergeAllowed": true
      },
      "labels": {
       "nodes": []
@@ -160,7 +171,8 @@
         }
        }
       ]
-     }
+     },
+     "viewerCanClose": true
     },
     {
      "id": "PR_test104",
@@ -172,6 +184,7 @@
      "additions": 10,
      "deletions": 2,
      "author": {
+      "__typename": "User",
       "login": "octo-dev"
      },
      "headRefName": "wip/parser",
@@ -180,7 +193,11 @@
      "isCrossRepository": false,
      "repository": {
       "nameWithOwner": "octo-dev/widgets",
-      "url": "https://github.com/octo-dev/widgets"
+      "url": "https://github.com/octo-dev/widgets",
+      "viewerPermission": "ADMIN",
+      "mergeCommitAllowed": true,
+      "squashMergeAllowed": true,
+      "rebaseMergeAllowed": true
      },
      "labels": {
       "nodes": []
@@ -195,7 +212,8 @@
         }
        }
       ]
-     }
+     },
+     "viewerCanClose": true
     }
    ]
   },
@@ -218,7 +236,11 @@
      "isCrossRepository": true,
      "repository": {
       "nameWithOwner": "octo-org/docs",
-      "url": "https://github.com/octo-org/docs"
+      "url": "https://github.com/octo-org/docs",
+      "viewerPermission": "READ",
+      "mergeCommitAllowed": false,
+      "squashMergeAllowed": true,
+      "rebaseMergeAllowed": false
      },
      "labels": {
       "nodes": []
@@ -285,7 +307,8 @@
         }
        }
       ]
-     }
+     },
+     "viewerCanClose": false
     },
     null
    ]
@@ -303,6 +326,7 @@
      "additions": 120,
      "deletions": 7,
      "author": {
+      "__typename": "Bot",
       "login": "copilot-swe-agent"
      },
      "headRefName": "copilot/fix-widgets",
@@ -311,7 +335,11 @@
      "isCrossRepository": false,
      "repository": {
       "nameWithOwner": "octo-dev/widgets",
-      "url": "https://github.com/octo-dev/widgets"
+      "url": "https://github.com/octo-dev/widgets",
+      "viewerPermission": "ADMIN",
+      "mergeCommitAllowed": true,
+      "squashMergeAllowed": true,
+      "rebaseMergeAllowed": true
      },
      "labels": {
       "nodes": [
@@ -360,7 +388,8 @@
         }
        }
       ]
-     }
+     },
+     "viewerCanClose": true
     }
    ]
   },
@@ -377,6 +406,7 @@
      "additions": 10,
      "deletions": 2,
      "author": {
+      "__typename": "Bot",
       "login": "dependabot"
      },
      "headRefName": "dependabot/left-pad",
@@ -385,7 +415,11 @@
      "isCrossRepository": false,
      "repository": {
       "nameWithOwner": "octo-dev/gizmos",
-      "url": "https://github.com/octo-dev/gizmos"
+      "url": "https://github.com/octo-dev/gizmos",
+      "viewerPermission": "ADMIN",
+      "mergeCommitAllowed": true,
+      "squashMergeAllowed": true,
+      "rebaseMergeAllowed": true
      },
      "labels": {
       "nodes": []
@@ -400,7 +434,8 @@
         }
        }
       ]
-     }
+     },
+     "viewerCanClose": true
     },
     {
      "id": "PR_test101",
@@ -412,6 +447,7 @@
      "additions": 120,
      "deletions": 7,
      "author": {
+      "__typename": "Bot",
       "login": "copilot-swe-agent"
      },
      "headRefName": "copilot/fix-widgets",
@@ -420,7 +456,11 @@
      "isCrossRepository": false,
      "repository": {
       "nameWithOwner": "octo-dev/widgets",
-      "url": "https://github.com/octo-dev/widgets"
+      "url": "https://github.com/octo-dev/widgets",
+      "viewerPermission": "ADMIN",
+      "mergeCommitAllowed": true,
+      "squashMergeAllowed": true,
+      "rebaseMergeAllowed": true
      },
      "labels": {
       "nodes": [
@@ -469,7 +509,8 @@
         }
        }
       ]
-     }
+     },
+     "viewerCanClose": true
     },
     {
      "id": "PR_test102",
@@ -481,6 +522,7 @@
      "additions": 10,
      "deletions": 2,
      "author": {
+      "__typename": "User",
       "login": "octo-dev"
      },
      "headRefName": "feat/gadgets",
@@ -489,7 +531,11 @@
      "isCrossRepository": false,
      "repository": {
       "nameWithOwner": "octo-dev/widgets",
-      "url": "https://github.com/octo-dev/widgets"
+      "url": "https://github.com/octo-dev/widgets",
+      "viewerPermission": "ADMIN",
+      "mergeCommitAllowed": true,
+      "squashMergeAllowed": true,
+      "rebaseMergeAllowed": true
      },
      "labels": {
       "nodes": []
@@ -556,7 +602,8 @@
         }
        }
       ]
-     }
+     },
+     "viewerCanClose": true
     }
    ]
   }

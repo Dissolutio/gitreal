@@ -9,6 +9,7 @@ export function createRefresher(run: (force: boolean) => Promise<number>) {
   let active = false;
   let running = false;
   let dueAt = 0;
+  let again = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   function schedule() {
@@ -20,22 +21,27 @@ export function createRefresher(run: (force: boolean) => Promise<number>) {
   async function refresh(force = false) {
     if (running) return;
     running = true;
+    again = false;
     clearTimeout(timer);
     let delay = REFRESH_MS;
     try {
       delay = await run(force);
     } finally {
       running = false;
-      dueAt = Date.now() + delay;
+      dueAt = again ? 0 : Date.now() + delay;
       schedule();
     }
   }
 
   return {
     refresh,
-    /** Makes the next refresh due now, or as soon as the page is active. */
-    expire() {
+    /**
+     * Makes the next refresh due now, or as soon as the page is active. With
+     * `changed`, a refresh that is already running is too old to count.
+     */
+    expire(changed = false) {
       dueAt = 0;
+      again = changed && running;
       schedule();
     },
     setActive(next: boolean) {

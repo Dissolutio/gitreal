@@ -10,9 +10,13 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
+    path::PathBuf,
     process::Output,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -22,18 +26,25 @@ const OPEN_PULLS: &str = "is:pr is:open archived:false sort:updated-desc";
 const GH_LIMITS: ProcessLimits = ProcessLimits {
     timeout: Duration::from_secs(20),
     max_stdout: Some(2 * 1024 * 1024),
+    directory: None,
 };
-const APPROVAL_LOOKUPS_AT_ONCE: usize = 6;
+const APPROVAL_LOOKUPS_AT_ONCE: usize = 4;
+/// GitHub lists at most this many changed files of a pull request.
+const MAX_CHANGED_FILES: usize = 3000;
 /// The page size of `contexts` in the query.
 const MAX_CHECKS: usize = 100;
 
 static LOGIN: Mutex<Option<String>> = Mutex::new(None);
-/// Run IDs waiting for approval by repository and head commit, for the pull
-/// requests in the last list only.
+/// Runs waiting for approval by repository, for the last list only.
 static APPROVALS: Mutex<Option<Approvals>> = Mutex::new(None);
+/// Repositories whose cached answer turned out to be out of date. Kept apart
+/// from `APPROVALS`, which a running refresh holds.
+static STALE_REPOS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static WORK_DIRECTORY_ID: AtomicU64 = AtomicU64::new(0);
 
-type ApprovalKey = (String, String);
-type Approvals = HashMap<ApprovalKey, Vec<u64>>;
+/// Run IDs by head commit; empty for a commit known to have none.
+type RunsByCommit = HashMap<String, Vec<u64>>;
+type Approvals = HashMap<String, RunsByCommit>;
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 pub struct PullList {
@@ -42,6 +53,8 @@ pub struct PullList {
     pub not_shown: u64,
     /// Set when GitHub answered only part of the query.
     pub warning: Option<String>,
+    /// The login the list was read with.
+    pub viewer: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -55,6 +68,7 @@ pub struct PullRequest {
     pub additions: u64,
     pub deletions: u64,
     pub author: Option<String>,
+    pub author_is_bot: bool,
     pub head: String,
     pub head_sha: String,
     pub base: String,
@@ -68,6 +82,38 @@ pub struct PullRequest {
     pub checks: Checks,
     /// Workflow runs waiting for a maintainer's approval.
     pub approval_run_ids: Vec<u64>,
+    /// The account may push to the repository, so it may merge and approve.
+    pub can_write: bool,
+    pub can_close: bool,
+    /// What the repository allows, in order of preference.
+    pub merge_methods: Vec<MergeMethod>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MergeMethod {
+    Merge,
+    Squash,
+    Rebase,
+}
+
+/// The pull request an action is for, as the list showed it.
+#[derive(Clone, Debug, Deserialize)]
+pub struct PullTarget {
+    pub url: String,
+    pub repo: String,
+    pub number: u64,
+}
+
+/// What a confirmation dialog shows beyond the list.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct PullDetails {
+    pub files: Vec<String>,
+    /// There may be changed files that are not in `files`.
+    pub files_truncated: bool,
+    /// Set when the changed files could not be read.
+    pub files_error: Option<String>,
+    pub run_ids: Vec<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -118,7 +164,16 @@ struct Data {
 
 #[derive(Deserialize)]
 struct Actor {
+    /// Only asked for authors.
+    #[serde(rename = "__typename")]
+    kind: Option<String>,
     login: String,
+}
+
+#[derive(Deserialize)]
+struct WaitingRun {
+    id: u64,
+    head_sha: String,
 }
 
 #[derive(Deserialize)]
@@ -154,6 +209,7 @@ struct PullNode {
     labels: Option<Nodes<Label>>,
     review_decision: Option<String>,
     mergeable: String,
+    viewer_can_close: bool,
     commits: Nodes<CommitNode>,
 }
 
@@ -161,6 +217,10 @@ struct PullNode {
 #[serde(rename_all = "camelCase")]
 struct RepositoryNode {
     name_with_owner: String,
+    viewer_permission: Option<String>,
+    merge_commit_allowed: bool,
+    squash_merge_allowed: bool,
+    rebase_merge_allowed: bool,
 }
 
 #[derive(Deserialize)]
@@ -247,6 +307,15 @@ impl From<PullNode> for PullRequest {
             .flatten()
             .next()
             .and_then(|node| node.commit.status_check_rollup);
+        let repository = node.repository;
+        let merge_methods = [
+            (MergeMethod::Merge, repository.merge_commit_allowed),
+            (MergeMethod::Squash, repository.squash_merge_allowed),
+            (MergeMethod::Rebase, repository.rebase_merge_allowed),
+        ]
+        .into_iter()
+        .filter_map(|(method, allowed)| allowed.then_some(method))
+        .collect();
         Self {
             id: node.id,
             number: node.number,
@@ -256,12 +325,16 @@ impl From<PullNode> for PullRequest {
             updated_at: node.updated_at,
             additions: node.additions,
             deletions: node.deletions,
+            author_is_bot: node
+                .author
+                .as_ref()
+                .is_some_and(|author| author.kind.as_deref() == Some("Bot")),
             author: node.author.map(|author| author.login),
             head: node.head_ref_name,
             head_sha: node.head_ref_oid,
             base: node.base_ref_name,
             fork: node.is_cross_repository,
-            repo: node.repository.name_with_owner,
+            repo: repository.name_with_owner,
             labels: node
                 .labels
                 .map(|labels| labels.nodes.into_iter().flatten().collect())
@@ -270,12 +343,17 @@ impl From<PullNode> for PullRequest {
             mergeable: node.mergeable,
             checks: count_checks(rollup),
             approval_run_ids: Vec::new(),
+            can_write: matches!(
+                repository.viewer_permission.as_deref(),
+                Some("ADMIN" | "MAINTAIN" | "WRITE")
+            ),
+            can_close: node.viewer_can_close,
+            merge_methods,
         }
     }
 }
 
-/// Parses the GraphQL answer into the list and the login it was made with.
-fn parse_pulls(json: &[u8]) -> Result<(PullList, Option<String>)> {
+fn parse_pulls(json: &[u8]) -> Result<PullList> {
     let response: Response =
         serde_json::from_slice(json).map_err(|error| BackendError::new("github_json", error))?;
     let warning = response
@@ -306,12 +384,12 @@ fn parse_pulls(json: &[u8]) -> Result<(PullList, Option<String>)> {
     }
     // Timestamps are all UTC in one ISO 8601 format, so text order is time order.
     pulls.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-    let list = PullList {
+    Ok(PullList {
         pulls,
         not_shown,
         warning,
-    };
-    Ok((list, data.viewer.map(|viewer| viewer.login)))
+        viewer: data.viewer.map(|viewer| viewer.login),
+    })
 }
 
 fn error_code(message: &str) -> &'static str {
@@ -323,8 +401,12 @@ fn error_code(message: &str) -> &'static str {
 }
 
 fn run_gh(args: &[String]) -> Result<Output> {
+    run_gh_limited(args, &GH_LIMITS)
+}
+
+fn run_gh_limited(args: &[String], limits: &ProcessLimits) -> Result<Output> {
     let (output, timed_out) =
-        run_process_limited("gh", args, None, |_| {}, &GH_LIMITS).map_err(|error| {
+        run_process_limited("gh", args, None, |_| {}, limits).map_err(|error| {
             match error.code {
                 "process_not_found" => {
                     BackendError::new("gh_missing", "The GitHub CLI is not installed")
@@ -350,6 +432,11 @@ fn gh_error(output: &Output) -> BackendError {
         return BackendError::new("github_cli", "The GitHub CLI failed");
     }
     BackendError::new(error_code(&stderr), stderr)
+}
+
+/// GitHub answered, and the answer was no.
+fn is_refusal(error: &BackendError) -> bool {
+    error.code == "github_cli" && error.message.contains("(HTTP 4")
 }
 
 /// Owners, names and logins go into a search or a path, so only plain ones.
@@ -405,19 +492,26 @@ fn pulls_argv(login: &str) -> Vec<String> {
     args
 }
 
-fn approval_argv(repo: &str, sha: &str) -> Option<Vec<String>> {
+fn plain_repo(repo: &str) -> Option<&str> {
     let (owner, name) = repo.split_once('/')?;
-    if !is_plain_name(owner)
-        || !is_plain_name(name)
-        || !sha.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return None;
-    }
+    (is_plain_name(owner) && is_plain_name(name)).then_some(repo)
+}
+
+/// Lists a repository's runs that wait for approval, for one commit or all.
+fn waiting_runs_argv(repo: &str, commit: Option<&str>) -> Option<Vec<String>> {
+    let repo = plain_repo(repo)?;
+    let filter = match commit {
+        Some(sha) if !sha.is_empty() && sha.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+            format!("head_sha={sha}&")
+        }
+        Some(_) => return None,
+        None => String::new(),
+    };
     Some(vec![
         "api".into(),
-        format!("repos/{owner}/{name}/actions/runs?head_sha={sha}&status=action_required"),
+        format!("repos/{repo}/actions/runs?{filter}status=action_required&per_page=100"),
         "--jq".into(),
-        "[.workflow_runs[].id]".into(),
+        "[.workflow_runs[] | {id, head_sha}]".into(),
     ])
 }
 
@@ -427,32 +521,38 @@ fn may_need_approval(pull: &PullRequest) -> bool {
     pull.checks.total == 0 || pull.checks.action_required > 0
 }
 
-/// Fills in `approval_run_ids`, asking `lookup` only for commits that are not
-/// in `cache` (or for all of them with `force`). Leaves `cache` with just the
-/// commits of this list.
+/// Fills in `approval_run_ids` with one `lookup` per repository. A repository
+/// in `cache` is asked again only for a commit it has no answer for (or with
+/// `force`). Leaves `cache` with just the repositories of this list.
 fn add_approvals(
     pulls: &mut [PullRequest],
     cache: &mut Approvals,
     force: bool,
-    lookup: impl Fn(&ApprovalKey) -> Result<Vec<u64>> + Sync,
+    lookup: impl Fn(&str) -> Result<RunsByCommit> + Sync,
 ) {
-    let key = |pull: &PullRequest| (pull.repo.clone(), pull.head_sha.clone());
-    let wanted: HashSet<ApprovalKey> = pulls
+    let mut wanted: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for pull in pulls.iter().filter(|pull| may_need_approval(pull)) {
+        wanted
+            .entry(pull.repo.clone())
+            .or_default()
+            .push(pull.head_sha.clone());
+    }
+    cache.retain(|repo, _| wanted.contains_key(repo));
+    let missing: Vec<(&String, &Vec<String>)> = wanted
         .iter()
-        .filter(|pull| may_need_approval(pull))
-        .map(key)
-        .collect();
-    cache.retain(|key, _| wanted.contains(key));
-    let missing: Vec<&ApprovalKey> = wanted
-        .iter()
-        .filter(|key| force || !cache.contains_key(*key))
+        .filter(|(repo, commits)| {
+            force
+                || cache
+                    .get(*repo)
+                    .is_none_or(|known| commits.iter().any(|commit| !known.contains_key(commit)))
+        })
         .collect();
     let lookup = &lookup;
     for batch in missing.chunks(APPROVAL_LOOKUPS_AT_ONCE) {
         let results = thread::scope(|scope| {
             let running: Vec<_> = batch
                 .iter()
-                .map(|key| scope.spawn(move || lookup(key)))
+                .map(|(repo, _)| scope.spawn(move || lookup(repo)))
                 .collect();
             running
                 .into_iter()
@@ -460,40 +560,58 @@ fn add_approvals(
                 .collect::<Vec<_>>()
         });
         let mut failed = false;
-        for (key, result) in batch.iter().zip(results) {
+        for ((repo, commits), result) in batch.iter().zip(results) {
             match result {
-                Ok(Ok(runs)) => {
-                    cache.insert((*key).clone(), runs);
+                Ok(Ok(mut runs)) => {
+                    // "Nothing is waiting" is an answer worth keeping too.
+                    for commit in *commits {
+                        runs.entry(commit.clone()).or_default();
+                    }
+                    cache.insert((*repo).clone(), runs);
                 }
                 _ => failed = true,
             }
         }
-        // Offline or rate limited: the rest would fail too. Uncached commits
-        // are tried again on the next refresh.
+        // Offline or rate limited: the rest would fail too. Unanswered
+        // repositories are tried again on the next refresh.
         if failed {
             break;
         }
     }
     for pull in pulls.iter_mut().filter(|pull| may_need_approval(pull)) {
-        pull.approval_run_ids = cache.get(&key(pull)).cloned().unwrap_or_default();
+        pull.approval_run_ids = cache
+            .get(&pull.repo)
+            .and_then(|runs| runs.get(&pull.head_sha))
+            .cloned()
+            .unwrap_or_default();
     }
 }
 
-fn lookup_approval((repo, sha): &ApprovalKey) -> Result<Vec<u64>> {
-    let Some(args) = approval_argv(repo, sha) else {
-        return Ok(Vec::new());
+fn lookup_approvals(repo: &str) -> Result<RunsByCommit> {
+    let Some(args) = waiting_runs_argv(repo, None) else {
+        return Ok(RunsByCommit::new());
     };
     let output = run_gh(&args)?;
     if !output.status.success() {
         let error = gh_error(&output);
         // Actions is off or not readable in this repository. That is an
         // answer, unlike a rate limit or a network failure.
-        if error.code == "github_cli" && error.message.contains("(HTTP 4") {
-            return Ok(Vec::new());
+        if is_refusal(&error) {
+            return Ok(RunsByCommit::new());
         }
         return Err(error);
     }
-    serde_json::from_slice(&output.stdout).map_err(|error| BackendError::new("github_json", error))
+    parse_waiting_runs(&output.stdout)
+}
+
+fn parse_waiting_runs(json: &[u8]) -> Result<RunsByCommit> {
+    let runs: Vec<WaitingRun> =
+        serde_json::from_slice(json).map_err(|error| BackendError::new("github_json", error))?;
+    let mut by_commit = RunsByCommit::new();
+    for run in runs {
+        by_commit.entry(run.head_sha).or_default().push(run.id);
+    }
+    Ok(by_commit)
 }
 
 fn is_gateway_error(output: &Output) -> bool {
@@ -513,20 +631,254 @@ pub fn list_pull_requests(force: bool) -> Result<PullList> {
         output = run_gh(&args)?;
     }
     let parsed = parse_pulls(&output.stdout);
-    let (mut list, viewer) = match parsed {
+    let mut list = match parsed {
         Ok(parsed) => parsed,
         // `gh` explains a failure better than its empty or partial output.
         Err(_) if !output.status.success() => return Err(gh_error(&output)),
         Err(error) => return Err(error),
     };
-    if viewer.is_some_and(|viewer| viewer != login) {
+    if list.viewer.as_ref().is_some_and(|viewer| *viewer != login) {
         // `gh auth switch` changed the account; look it up again next time.
         *lock(&LOGIN)? = None;
     }
     let mut cache = lock(&APPROVALS)?.take().unwrap_or_default();
-    add_approvals(&mut list.pulls, &mut cache, force, lookup_approval);
+    for repo in lock(&STALE_REPOS)?.drain(..) {
+        cache.remove(&repo);
+    }
+    add_approvals(&mut list.pulls, &mut cache, force, lookup_approvals);
     *lock(&APPROVALS)? = Some(cache);
     Ok(list)
+}
+
+/// Splits `https://github.com/{owner}/{name}/pull/{number}`.
+fn parse_pull_url(url: &str) -> Option<(String, u64)> {
+    let path = url.strip_prefix("https://github.com/")?;
+    let (repo, number) = path.split_once("/pull/")?;
+    if !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some((plain_repo(repo)?.to_owned(), number.parse().ok()?))
+}
+
+impl PullTarget {
+    /// The URL must be a pull request on github.com, and the very one the list
+    /// item named.
+    fn check(&self) -> Result<()> {
+        validate_github_url(&self.url)?;
+        if parse_pull_url(&self.url) == Some((self.repo.clone(), self.number)) {
+            Ok(())
+        } else {
+            Err(BackendError::new(
+                "invalid_pull_request",
+                "The pull request's link does not match the list",
+            ))
+        }
+    }
+}
+
+/// Runs a `gh` command that changes something on GitHub, in a new empty
+/// directory so that `gh` cannot find and touch a local checkout.
+fn run_gh_action(args: &[String]) -> Result<()> {
+    let directory = std::env::temp_dir().join(format!(
+        "gitreal-gh-{}-{}",
+        std::process::id(),
+        WORK_DIRECTORY_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&directory).map_err(|error| BackendError::new("work_directory", error))?;
+    let result = run_gh_limited(args, &action_limits(directory.clone()));
+    if let Err(error) = std::fs::remove_dir_all(&directory) {
+        eprintln!("Gitreal could not remove a temporary directory: {error}");
+    }
+    match result {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(gh_error(&output)),
+        Err(error) if error.code == "timeout" => Err(BackendError::new(
+            "timeout",
+            "GitHub did not answer within 20 seconds. The action may still have gone through.",
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+fn action_limits(directory: PathBuf) -> ProcessLimits {
+    ProcessLimits {
+        directory: Some(directory),
+        ..GH_LIMITS
+    }
+}
+
+fn merge_argv(url: &str, method: MergeMethod, delete_branch: bool) -> Vec<String> {
+    let method = match method {
+        MergeMethod::Merge => "--merge",
+        MergeMethod::Squash => "--squash",
+        MergeMethod::Rebase => "--rebase",
+    };
+    let mut args = ["pr", "merge", url, method].map(str::to_owned).to_vec();
+    if delete_branch {
+        args.push("--delete-branch".into());
+    }
+    args
+}
+
+fn close_argv(url: &str) -> Vec<String> {
+    ["pr", "close", url].map(str::to_owned).to_vec()
+}
+
+fn approve_argv(repo: &str, run_id: u64) -> Vec<String> {
+    [
+        "api",
+        "--method",
+        "POST",
+        &format!("repos/{repo}/actions/runs/{run_id}/approve"),
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+fn files_argv(repo: &str, number: u64) -> Vec<String> {
+    [
+        "api",
+        &format!("repos/{repo}/pulls/{number}/files"),
+        "--paginate",
+        "--jq",
+        ".[].filename",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+fn head_argv(repo: &str, number: u64) -> Vec<String> {
+    [
+        "api",
+        &format!("repos/{repo}/pulls/{number}"),
+        "--jq",
+        ".head.sha",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+fn gh_stdout(args: &[String]) -> Result<Vec<u8>> {
+    let output = run_gh(args)?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(gh_error(&output))
+    }
+}
+
+fn parse_files(output: &[u8]) -> (Vec<String>, bool) {
+    let files: Vec<String> = String::from_utf8_lossy(output)
+        .lines()
+        .filter(|name| !name.is_empty())
+        .take(MAX_CHANGED_FILES)
+        .map(str::to_owned)
+        .collect();
+    let truncated = files.len() == MAX_CHANGED_FILES;
+    (files, truncated)
+}
+
+/// Reads what a confirmation dialog needs: the changed files and, with
+/// `with_runs`, the runs of `head_sha` that wait for approval now. Fails when
+/// the pull request has moved on from `head_sha`, because its files would then
+/// not be the ones in question.
+pub fn pull_request_details(
+    target: &PullTarget,
+    head_sha: &str,
+    with_runs: bool,
+) -> Result<PullDetails> {
+    target.check()?;
+    let runs_args = waiting_runs_argv(&target.repo, Some(head_sha))
+        .ok_or_else(|| BackendError::new("invalid_commit", "Invalid commit ID"))?;
+    let (head, files, runs) = thread::scope(|scope| {
+        let head = scope.spawn(|| gh_stdout(&head_argv(&target.repo, target.number)));
+        let files = scope.spawn(|| gh_stdout(&files_argv(&target.repo, target.number)));
+        let runs = with_runs.then(|| scope.spawn(|| gh_stdout(&runs_args)));
+        (
+            join(head.join()),
+            join(files.join()),
+            runs.map(|runs| join(runs.join())),
+        )
+    });
+    if String::from_utf8_lossy(&head?).trim() != head_sha {
+        return Err(BackendError::new(
+            "pull_request_changed",
+            "This pull request has new commits since the list was read",
+        ));
+    }
+    let run_ids = match runs {
+        Some(runs) => parse_waiting_runs(&runs?)?
+            .remove(head_sha)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    if with_runs && run_ids.is_empty() {
+        lock(&STALE_REPOS)?.push(target.repo.clone());
+    }
+    let (files, files_error) = match files {
+        Ok(files) => (parse_files(&files), None),
+        Err(error) => ((Vec::new(), false), Some(error.message)),
+    };
+    Ok(PullDetails {
+        files: files.0,
+        files_truncated: files.1,
+        files_error,
+        run_ids,
+    })
+}
+
+fn join(result: thread::Result<Result<Vec<u8>>>) -> Result<Vec<u8>> {
+    result.unwrap_or_else(|_| Err(BackendError::new("internal_error", "GitHub request failed")))
+}
+
+pub fn merge_pull_request(
+    target: &PullTarget,
+    method: MergeMethod,
+    delete_branch: bool,
+) -> Result<()> {
+    target.check()?;
+    run_gh_action(&merge_argv(&target.url, method, delete_branch))
+}
+
+pub fn close_pull_request(target: &PullTarget) -> Result<()> {
+    target.check()?;
+    run_gh_action(&close_argv(&target.url))
+}
+
+pub fn approve_pull_request_runs(target: &PullTarget, run_ids: &[u64]) -> Result<()> {
+    target.check()?;
+    let result = approve_each(run_ids, |id| run_gh_action(&approve_argv(&target.repo, id)));
+    lock(&STALE_REPOS)?.push(target.repo.clone());
+    result
+}
+
+/// Approves every run even if one is refused, then reports the first refusal.
+fn approve_each(run_ids: &[u64], approve: impl Fn(u64) -> Result<()>) -> Result<()> {
+    let mut failure = None;
+    let mut approved = 0;
+    for id in run_ids {
+        match approve(*id) {
+            Ok(()) => approved += 1,
+            Err(error) if is_refusal(&error) => failure = failure.or(Some(error)),
+            // Offline, rate limited or logged out: the rest would fail too.
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
+    }
+    match failure {
+        None => Ok(()),
+        Some(error) if approved == 0 => Err(error),
+        Some(error) => Err(BackendError::new(
+            error.code,
+            format!(
+                "Approved {approved} of {} runs. {}",
+                run_ids.len(),
+                error.message
+            ),
+        )),
+    }
 }
 
 /// The GitHub repositories that local repositories have as a remote. A path
@@ -578,12 +930,11 @@ pub fn validate_github_url(url: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const FIXTURE: &[u8] = include_bytes!("../tests/fixtures/pulls.json");
 
     fn fixture() -> PullList {
-        parse_pulls(FIXTURE).unwrap().0
+        parse_pulls(FIXTURE).unwrap()
     }
 
     fn pull(list: &PullList, number: u64) -> &PullRequest {
@@ -595,8 +946,8 @@ mod tests {
 
     #[test]
     fn parses_and_dedupes_the_recorded_response() {
-        let (list, viewer) = parse_pulls(FIXTURE).unwrap();
-        assert_eq!(viewer.as_deref(), Some("octo-dev"));
+        let list = parse_pulls(FIXTURE).unwrap();
+        assert_eq!(list.viewer.as_deref(), Some("octo-dev"));
         // 101 is in three searches; a null result is skipped; newest first.
         assert_eq!(
             list.pulls
@@ -624,6 +975,15 @@ mod tests {
             }]
         );
         assert!(!first.fork && !first.draft);
+        assert!(first.author_is_bot && !pull(&list, 102).author_is_bot);
+        assert!(first.can_write && first.can_close);
+        assert_eq!(
+            first.merge_methods,
+            [MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase]
+        );
+        // Read access to a repository that only squashes.
+        assert!(!pull(&list, 103).can_write && !pull(&list, 103).can_close);
+        assert_eq!(pull(&list, 103).merge_methods, [MergeMethod::Squash]);
         // A deleted account has no author.
         assert_eq!(pull(&list, 103).author, None);
         assert!(pull(&list, 103).fork);
@@ -688,7 +1048,7 @@ mod tests {
         let partial = br#"{"data":{"viewer":null,"authored":{"issueCount":0,"nodes":[]},
             "reviewing":null,"assigned":null,"owned":null},
             "errors":[{"message":"Resource protected by organization SAML enforcement."}]}"#;
-        let (list, _) = parse_pulls(partial).unwrap();
+        let list = parse_pulls(partial).unwrap();
         assert!(list.warning.unwrap().contains("SAML"));
 
         let limited = br#"{"data":null,"errors":[{"message":"API rate limit exceeded"}]}"#;
@@ -709,55 +1069,210 @@ mod tests {
     }
 
     #[test]
-    fn approval_paths_accept_only_plain_names() {
+    fn run_lookups_accept_only_plain_names() {
         assert_eq!(
-            approval_argv("my_org/repo.js", "abc123").unwrap()[1],
-            "repos/my_org/repo.js/actions/runs?head_sha=abc123&status=action_required"
+            waiting_runs_argv("my_org/repo.js", None).unwrap()[1],
+            "repos/my_org/repo.js/actions/runs?status=action_required&per_page=100"
         );
-        for (repo, sha) in [
-            ("owner", "abc"),
-            ("owner/../x", "abc"),
-            ("owner/..", "abc"),
-            ("owner/a?b", "abc"),
-            ("owner/repo", "abc&x=1"),
-        ] {
-            assert!(approval_argv(repo, sha).is_none(), "{repo} {sha}");
+        assert_eq!(
+            waiting_runs_argv("o/r", Some("abc123")).unwrap()[1],
+            "repos/o/r/actions/runs?head_sha=abc123&status=action_required&per_page=100"
+        );
+        for repo in ["owner", "owner/../x", "owner/..", "owner/a?b", "/repo"] {
+            assert!(waiting_runs_argv(repo, None).is_none(), "{repo}");
+        }
+        for sha in ["", "abc&x=1", "HEAD"] {
+            assert!(waiting_runs_argv("o/r", Some(sha)).is_none(), "{sha}");
         }
     }
 
     #[test]
-    fn approvals_are_looked_up_once_per_head_commit() {
+    fn approvals_are_looked_up_once_per_repository() {
         let mut list = fixture();
-        let calls = AtomicUsize::new(0);
-        let lookup = |_: &ApprovalKey| {
-            calls.fetch_add(1, Ordering::Relaxed);
-            Ok(vec![7])
+        // 103 (octo-org/docs) requires action; 104 (octo-dev/widgets) and 105
+        // (octo-dev/gizmos) have no checks. Give widgets a second one.
+        let index = |list: &PullList, number| {
+            list.pulls
+                .iter()
+                .position(|pull| pull.number == number)
+                .unwrap()
         };
-        let mut cache = Approvals::new();
-        cache.insert(("gone/repo".into(), "abc".into()), vec![1]);
-        add_approvals(&mut list.pulls, &mut cache, false, lookup);
-        // 103 requires action; 104 and 105 have no checks.
-        assert_eq!(calls.load(Ordering::Relaxed), 3);
-        assert_eq!(cache.len(), 3, "commits not in the list are dropped");
-        assert_eq!(pull(&list, 103).approval_run_ids, [7]);
-        assert_eq!(pull(&list, 104).approval_run_ids, [7]);
-        assert!(pull(&list, 101).approval_run_ids.is_empty());
+        let second = index(&list, 102);
+        list.pulls[second].checks = Checks::default();
+        let waiting = pull(&list, 104).head_sha.clone();
+        let asked = Mutex::new(Vec::new());
+        let lookup = |repo: &str| {
+            asked.lock().unwrap().push(repo.to_owned());
+            Ok(RunsByCommit::from([(waiting.clone(), vec![7, 8])]))
+        };
+        let take_asked = || {
+            let mut repos = std::mem::take(&mut *asked.lock().unwrap());
+            repos.sort();
+            repos
+        };
+        let all = ["octo-dev/gizmos", "octo-dev/widgets", "octo-org/docs"];
+        let mut cache = Approvals::from([("gone/repo".into(), RunsByCommit::new())]);
 
         add_approvals(&mut list.pulls, &mut cache, false, lookup);
-        assert_eq!(calls.load(Ordering::Relaxed), 3, "cached");
-        list.pulls[3].head_sha = "f00d".into();
+        assert_eq!(take_asked(), all);
+        assert!(!cache.contains_key("gone/repo"));
+        assert_eq!(pull(&list, 104).approval_run_ids, [7, 8]);
+        assert!(pull(&list, 102).approval_run_ids.is_empty());
+
+        // Commits without waiting runs are remembered as well.
         add_approvals(&mut list.pulls, &mut cache, false, lookup);
-        assert_eq!(calls.load(Ordering::Relaxed), 4, "new commit");
+        assert_eq!(take_asked(), [""; 0]);
+        list.pulls[second].head_sha = "f00d".into();
+        add_approvals(&mut list.pulls, &mut cache, false, lookup);
+        assert_eq!(take_asked(), ["octo-dev/widgets"]);
         add_approvals(&mut list.pulls, &mut cache, true, lookup);
-        assert_eq!(calls.load(Ordering::Relaxed), 7, "forced");
+        assert_eq!(take_asked(), all);
 
         // A failed lookup keeps the last answer and is not cached as empty.
-        let fail = |_: &ApprovalKey| Err(BackendError::new("github_cli", "offline"));
+        let fail = |_: &str| Err(BackendError::new("github_cli", "offline"));
         add_approvals(&mut list.pulls, &mut cache, true, fail);
-        assert_eq!(pull(&list, 103).approval_run_ids, [7]);
+        assert_eq!(pull(&list, 104).approval_run_ids, [7, 8]);
         let mut empty = Approvals::new();
         add_approvals(&mut list.pulls, &mut empty, false, fail);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn approval_lookups_run_four_at_a_time_and_stop_after_a_failure() {
+        let template = pull(&fixture(), 105).clone();
+        let mut pulls: Vec<PullRequest> = (0..10)
+            .map(|index| PullRequest {
+                repo: format!("octo/r{index}"),
+                ..template.clone()
+            })
+            .collect();
+        let running = AtomicU64::new(0);
+        let most = AtomicU64::new(0);
+        let calls = AtomicU64::new(0);
+        add_approvals(&mut pulls, &mut Approvals::new(), true, |repo| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(20));
+            running.fetch_sub(1, Ordering::SeqCst);
+            if repo == "octo/r5" {
+                return Err(BackendError::new("rate_limited", "rate limit"));
+            }
+            Ok(RunsByCommit::new())
+        });
+        assert!(most.load(Ordering::SeqCst) <= 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 8);
+    }
+
+    #[test]
+    fn groups_waiting_runs_by_commit() {
+        let runs = parse_waiting_runs(
+            br#"[{"id":1,"head_sha":"a"},{"id":2,"head_sha":"b"},{"id":3,"head_sha":"a"}]"#,
+        )
+        .unwrap();
+        assert_eq!(runs["a"], [1, 3]);
+        assert_eq!(runs["b"], [2]);
+    }
+
+    #[test]
+    fn actions_require_the_link_of_the_listed_pull_request() {
+        let check = |url: &str| {
+            PullTarget {
+                url: url.into(),
+                repo: "octo/widgets".into(),
+                number: 12,
+            }
+            .check()
+            .is_ok()
+        };
+        assert!(check("https://github.com/octo/widgets/pull/12"));
+        for url in [
+            "https://github.com/octo/widgets/pull/13",
+            "https://github.com/octo/other/pull/12",
+            "https://github.com/octo/widgets/pull/12/files",
+            "https://github.com/octo/widgets/pull/12?x=1",
+            "https://github.com/octo/widgets/pull/+12",
+            "https://github.com/octo/widgets/issues/12",
+            "https://github.com/a/octo/widgets/pull/12",
+            "http://github.com/octo/widgets/pull/12",
+            "https://evil.test/octo/widgets/pull/12",
+            "--admin",
+        ] {
+            assert!(!check(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn action_arguments_are_exact() {
+        let url = "https://github.com/o/r/pull/1";
+        assert_eq!(
+            merge_argv(url, MergeMethod::Merge, false),
+            ["pr", "merge", url, "--merge"]
+        );
+        assert_eq!(
+            merge_argv(url, MergeMethod::Squash, true),
+            ["pr", "merge", url, "--squash", "--delete-branch"]
+        );
+        assert_eq!(
+            merge_argv(url, MergeMethod::Rebase, false),
+            ["pr", "merge", url, "--rebase"]
+        );
+        assert_eq!(close_argv(url), ["pr", "close", url]);
+        assert_eq!(
+            approve_argv("o/r", 42),
+            [
+                "api",
+                "--method",
+                "POST",
+                "repos/o/r/actions/runs/42/approve"
+            ]
+        );
+        assert_eq!(
+            files_argv("o/r", 1),
+            [
+                "api",
+                "repos/o/r/pulls/1/files",
+                "--paginate",
+                "--jq",
+                ".[].filename"
+            ]
+        );
+    }
+
+    #[test]
+    fn approves_every_run_and_reports_a_refusal() {
+        let refused = || BackendError::new("github_cli", "gh: Not a fork (HTTP 403)");
+        let approve = |fail: &'static [u64], error: fn() -> BackendError| {
+            let tried = Mutex::new(Vec::new());
+            let result = approve_each(&[1, 2, 3], |id| {
+                tried.lock().unwrap().push(id);
+                if fail.contains(&id) {
+                    Err(error())
+                } else {
+                    Ok(())
+                }
+            });
+            (result, tried.into_inner().unwrap())
+        };
+        assert!(approve(&[], refused).0.is_ok());
+        let (result, tried) = approve(&[1], refused);
+        assert_eq!(tried, [1, 2, 3]);
+        assert_eq!(
+            result.unwrap_err().message,
+            "Approved 2 of 3 runs. gh: Not a fork (HTTP 403)"
+        );
+        let (result, tried) = approve(&[1], || BackendError::new("timeout", "slow"));
+        assert_eq!(tried, [1]);
+        assert_eq!(result.unwrap_err().message, "slow");
+    }
+
+    #[test]
+    fn changed_files_are_capped() {
+        assert_eq!(
+            parse_files(b"a.rs\nsrc/b c.rs\n"),
+            (vec!["a.rs".to_owned(), "src/b c.rs".to_owned()], false)
+        );
+        let (files, truncated) = parse_files("x\n".repeat(3500).as_bytes());
+        assert_eq!((files.len(), truncated), (3000, true));
     }
 
     #[cfg(unix)]

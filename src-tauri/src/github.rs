@@ -117,6 +117,8 @@ pub(crate) struct ProcessLimits {
     pub timeout: Duration,
     /// More standard output than this is an `output_too_large` error.
     pub max_stdout: Option<u64>,
+    /// Working directory; Gitreal's own when none.
+    pub directory: Option<PathBuf>,
 }
 
 fn run_process(
@@ -128,6 +130,7 @@ fn run_process(
     let limits = ProcessLimits {
         timeout: PROCESS_TIMEOUT,
         max_stdout: None,
+        directory: None,
     };
     let (mut output, timed_out) = run_process_limited(program, args, cancelled, progress, &limits)?;
     if timed_out {
@@ -152,6 +155,9 @@ pub(crate) fn run_process_limited(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(directory) = &limits.directory {
+        command.current_dir(directory);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1050,6 +1056,7 @@ mod tests {
                 &ProcessLimits {
                     timeout: Duration::from_millis(timeout),
                     max_stdout: Some(max),
+                    directory: None,
                 },
             )
         };

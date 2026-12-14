@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { PullRequest } from "./api";
 import {
-  authorName, checksSummary, filterPulls, groupPulls, isGithubUrl, labelChoices, labelColor,
-  localRepoFor, PULL_GROUPS, pullGroup, pullMenuItems, updatedLabel,
+  approvalOf, authorName, authorNote, awaitsCi, canMerge, checksSummary, filterPulls, globToRegExp, groupPulls, isGithubUrl, isStarting, labelChoices, labelColor,
+  localRepoFor, mainAction, PULL_GROUPS, pullGroup, pullMenuItems, riskyFiles, updatedLabel,
 } from "./pulls";
 
 function pull(changes: Partial<PullRequest> = {}): PullRequest {
@@ -11,7 +11,8 @@ function pull(changes: Partial<PullRequest> = {}): PullRequest {
     draft: false, updated_at: "2026-01-01T00:00:00Z", additions: 1, deletions: 1,
     author: "octo", head: "fix/widgets", head_sha: "a", base: "main", fork: false,
     repo: "Octo/Widgets", labels: [], review: null, mergeable: "MERGEABLE",
-    checks: checks(), approval_run_ids: [], ...changes,
+    checks: checks(), approval_run_ids: [], author_is_bot: false, can_write: true, can_close: true,
+    merge_methods: ["merge", "squash"], ...changes,
   };
 }
 function checks(passed = 0, pending = 0, failed = 0) {
@@ -126,12 +127,99 @@ describe("actions", () => {
     expect(checkout(pull(), local("/a"))).toMatchObject({ disabled: false, label: "Check out branch fix/widgets" });
     expect(checkout(pull({ fork: true }), local("/a"))).toMatchObject({ disabled: true, title: expect.stringContaining("fork") });
     expect(checkout(pull())).toMatchObject({ disabled: true, title: expect.stringContaining("clone") });
-    expect(pullMenuItems(pull(), undefined).map(item => item.id)).toEqual(["open", "review", "gitreal", "checkout"]);
+    expect(pullMenuItems(pull(), undefined).map(item => item.id)).toEqual(["merge", "open", "review", "gitreal", "checkout", "close"]);
+  });
+
+  it("offers only what the account and the pull request allow", () => {
+    const ids = (changes: Partial<PullRequest>) => pullMenuItems(pull(changes), undefined).map(item => item.id);
+    expect(ids({ can_write: false, can_close: false, approval_run_ids: [1] })).toEqual(["open", "review", "gitreal", "checkout"]);
+    expect(ids({ approval_run_ids: [1] })).toContain("approve");
+    expect(canMerge(pull({ checks: checks(1, 0, 1) }))).toBe(true);
+    for (const changes of [
+      { draft: true }, { mergeable: "CONFLICTING" }, { mergeable: "UNKNOWN" }, { merge_methods: [] }, { can_write: false },
+    ] as Partial<PullRequest>[]) expect(canMerge(pull(changes))).toBe(false);
+  });
+
+  it("puts the next step on the main button", () => {
+    expect(mainAction(pull(), "ready")).toBe("merge");
+    expect(mainAction(pull({ can_write: false }), "ready")).toBe("open");
+    expect(mainAction(pull({ approval_run_ids: [1] }), "approval")).toBe("approve");
+    expect(mainAction(pull(), "failing")).toBe("open");
+  });
+
+  it("says who opened a pull request", () => {
+    expect(authorNote(pull(), "octo")).toBe("Opened by you");
+    expect(authorNote(pull(), "someone")).toBe("Opened by octo, not by you");
+    expect(authorNote(pull({ author: "copilot-swe-agent", author_is_bot: true }), "octo")).toBe("Opened by Copilot, which is a bot");
+    expect(authorNote(pull({ author: null }), "octo")).toContain("deleted account");
   });
 
   it("recognises github.com links only", () => {
     expect(isGithubUrl("https://github.com/o/r/pull/1")).toBe(true);
     expect(isGithubUrl("https://github.com.evil.test/")).toBe(false);
     expect(isGithubUrl("http://github.com/")).toBe(false);
+  });
+});
+
+describe("after approving runs", () => {
+  const waiting = pull({ approval_run_ids: [7] });
+  const approvals = { [waiting.id]: approvalOf(waiting, 1000) };
+
+  it("waits on CI until the checks change, the branch moves, or two minutes pass", () => {
+    const noRuns = pull();
+    expect(groupPulls([waiting], approvals, 2000).waiting).toHaveLength(1);
+    expect(groupPulls([noRuns], approvals, 2000).waiting).toHaveLength(1);
+    expect(groupPulls([noRuns], approvals, 121_000).ready).toHaveLength(1);
+    expect(isStarting(pull({ head_sha: "b" }), approvals, 2000)).toBe(false);
+    expect(groupPulls([pull({ checks: checks(2) })], approvals, 2000).ready).toHaveLength(1);
+  });
+
+  it("keeps the short refresh while approved runs are in progress", () => {
+    const failingAndRunning = pull({ checks: checks(0, 1, 1) });
+    expect(awaitsCi(failingAndRunning, {}, 2000)).toBe(false);
+    expect(awaitsCi(failingAndRunning, approvals, 900_000)).toBe(true);
+    expect(awaitsCi(pull({ draft: true }), approvals, 2000)).toBe(true);
+    expect(awaitsCi(pull({ checks: checks(2) }), approvals, 2000)).toBe(false);
+  });
+});
+
+describe("risky files", () => {
+  it.each([
+    [".github/workflows/**", ".github/workflows/ci.yml", true],
+    [".github/workflows/**", ".github/workflows/a/b.yml", true],
+    [".github/workflows/**", "docs/.github/workflows/ci.yml", false],
+    [".github/workflows/**", "xgithub/workflows/ci.yml", false],
+    ["**/capabilities/**", "src-tauri/capabilities/default.json", true],
+    ["**/capabilities/**", "capabilities/default.json", true],
+    ["**/capabilities/**", "src/mycapabilities/x", false],
+    ["**/Cargo.toml", "Cargo.toml", true],
+    ["**/Cargo.toml", "a/b/Cargo.toml", true],
+    ["**/Cargo.toml", "a/NotCargo.toml", false],
+    ["**/Cargo.toml", "Cargo.toml.bak", false],
+    ["Makefile", "Makefile", true],
+    ["Makefile", "sub/Makefile", false],
+    ["*.config.js", "vite.config.js", true],
+    ["*.config.js", "app/vite.config.js", false],
+    ["*.config.js", "viteXconfigXjs", false],
+    ["a+(b)[c]?", "a+(b)[c]?", true],
+    ["scripts/**", "scripts/evil\nname.sh", true],
+    ["**/**/**/x", "a/b/x", true],
+  ])("%s on %s: %s", (pattern, file, matches) => {
+    expect(globToRegExp(pattern).test(file)).toBe(matches);
+  });
+
+  it("stays fast on repeated wildcards", () => {
+    const started = performance.now();
+    globToRegExp("**/".repeat(60) + "x").test("a/".repeat(200) + "y");
+    expect(performance.now() - started).toBeLessThan(200);
+  });
+
+  it("lists each file once, red before amber", () => {
+    expect(riskyFiles(
+      ["src/main.ts", "package.json", "scripts/build.mjs", "scripts/package.json"],
+      ["scripts/**"],
+      ["package.json", "**/package.json"],
+    )).toEqual({ red: ["scripts/build.mjs", "scripts/package.json"], amber: ["package.json"] });
+    expect(riskyFiles(["a"], [], [])).toEqual({ red: [], amber: [] });
   });
 });

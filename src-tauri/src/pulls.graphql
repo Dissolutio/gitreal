@@ -1,9 +1,9 @@
 query($authored: String!, $reviewing: String!, $assigned: String!, $owned: String!) {
   viewer { login }
-  authored: search(type: ISSUE, first: 50, query: $authored) { ...pulls }
-  reviewing: search(type: ISSUE, first: 50, query: $reviewing) { ...pulls }
-  assigned: search(type: ISSUE, first: 50, query: $assigned) { ...pulls }
-  owned: search(type: ISSUE, first: 50, query: $owned) { ...pulls }
+  authored: search(type: ISSUE, first: 100, query: $authored) { ...pulls }
+  reviewing: search(type: ISSUE, first: 100, query: $reviewing) { ...pulls }
+  assigned: search(type: ISSUE, first: 100, query: $assigned) { ...pulls }
+  owned: search(type: ISSUE, first: 100, query: $owned) { ...pulls }
 }
 fragment pulls on SearchResultItemConnection {
   issueCount
@@ -17,12 +17,20 @@ fragment pulls on SearchResultItemConnection {
       updatedAt
       additions
       deletions
-      author { login }
+      author { __typename login }
       headRefName
       headRefOid
       baseRefName
       isCrossRepository
-      repository { nameWithOwner url }
+      repository {
+        nameWithOwner
+        url
+        viewerPermission
+        mergeCommitAllowed
+        squashMergeAllowed
+        rebaseMergeAllowed
+      }
+      viewerCanClose
       labels(first: 20) { nodes { name color } }
       reviewDecision
       mergeable

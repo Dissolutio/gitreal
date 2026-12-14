@@ -14,7 +14,7 @@
   import { PageCache, PAGE_SIZE, ROW_HEIGHT, pageOffsets, visibleRange } from "./lib/virtual";
   import { formatAheadBehind, formatOperationBanner, operationBannerActions } from "./lib/status";
   import { snackbarStore, type JobAction, type JobFinishedEvent, type JobProgressEvent, type JobStartedEvent, type SnackbarEntry } from "./lib/snackbar";
-  import { branchMenuItems, commitMenuItems, mergeCommitRefLabels, refIcon, stashMenuItems, worktreeMenuItems, type MenuItem } from "./lib/menus";
+  import { branchMenuItems, commitMenuItems, hiddenLabelItems, mergeCommitRefLabels, refIcon, splitRowLabels, stashMenuItems, worktreeMenuItems, type CommitRefLabel, type MenuItem } from "./lib/menus";
   import { safeRefLabel } from "./lib/display";
   import { validateBranchName } from "./lib/refnames";
   import { formatRelativeDate, indexStashes, placeVisibleStashes } from "./lib/stashes";
@@ -95,6 +95,7 @@
   let forceConfirmation = $state<{ repoId: string; branch: string; remote: string } | null>(null);
   let discardConfirmation = $state<DiscardConfirmation | null>(null);
   let contextMenu = $state<{ x: number; y: number; target: MenuTarget } | null>(null);
+  let labelPopup = $state<{ x: number; y: number; labels: CommitRefLabel[] } | null>(null);
   let inlinePrompt = $state<PromptState | null>(null);
   let remoteCheckoutPrompt = $state<{ local: RefInfo; remote: RefInfo; x: number; y: number } | null>(null);
   let stashPopover = $state(false);
@@ -477,6 +478,7 @@
     launchPopover = null;
     forceConfirmation = null;
     contextMenu = null;
+    labelPopup = null;
     inlinePrompt = null;
     remoteCheckoutPrompt = null;
     activePath = tab.path;
@@ -1541,8 +1543,29 @@
     event.preventDefault();
     event.stopPropagation();
     contextMenu = { x: event.clientX, y: event.clientY, target };
+    labelPopup = null;
     inlinePrompt = null;
     remoteCheckoutPrompt = null;
+  }
+
+  function showHiddenLabels(event: Event, labels: CommitRefLabel[]) {
+    event.preventDefault();
+    event.stopPropagation();
+    const bounds = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    contextMenu = null;
+    labelPopup = { x: bounds.left, y: bounds.bottom + 2, labels };
+  }
+
+  function activateHiddenLabel(id: string, event: Event) {
+    const ref = labelPopup?.labels[Number(id)]?.refs[0];
+    if (ref) doubleClickRef(event, ref);
+    labelPopup = null;
+  }
+
+  function showHiddenLabelMenu(id: string, event: MouseEvent) {
+    event.preventDefault();
+    const ref = labelPopup?.labels[Number(id)]?.refs[0];
+    if (ref) showContextMenu(event, { kind: "ref", ref });
   }
 
   function showWorktreeContextMenu(event: MouseEvent, file: FileChange, staged: boolean) {
@@ -2349,7 +2372,7 @@
               aria-pressed={!!row && row.commit_id === selected}
               onclick={() => { if (row) void selectCommit(row.commit_id); }}
               oncontextmenu={(event) => { if (row) showContextMenu(event, { kind: "commit", oid: row.commit_id }); }}>
-              <span class="row-refs">{#if row}{@const labelItems = mergeCommitRefLabels(row.ref_labels, refs)}{#each labelItems.slice(0, 2) as label}
+              <span class="row-refs">{#if row}{@const labels = splitRowLabels(mergeCommitRefLabels(row.ref_labels, refs))}{#each labels.shown as label}
                 <span class="ref-badge" class:current={label.refs.some(ref => ref.is_head)} role="button" tabindex="0" aria-label={`Checkout ${label.name}`} title={label.fullNames.join(", ")}
                   onkeydown={(event) => {
                     if (event.key === "Enter" || event.key === " ") {
@@ -2364,7 +2387,13 @@
                   {#each label.kinds as kind}<span class="ref-icon" aria-hidden="true">{kind === "remote" ? "☁" : kind === "tag" ? "◆" : kind === "local" ? "⑂" : "●"}</span>{/each}
                   <span>{label.name}</span>
                 </span>
-              {/each}{/if}</span>
+              {/each}{#if labels.hidden.length}
+                <span class="ref-badge ref-more" role="button" tabindex="0" aria-haspopup="menu"
+                  aria-label={`Show ${labels.hidden.length} more reference${labels.hidden.length === 1 ? "" : "s"}`}
+                  title={labelPopup ? undefined : labels.hidden.flatMap(label => label.fullNames).join("\n")}
+                  onclick={(event) => showHiddenLabels(event, labels.hidden)}
+                  onkeydown={(event) => { if (event.key === "Enter" || event.key === " ") showHiddenLabels(event, labels.hidden); }}>+{labels.hidden.length}</span>
+              {/if}{/if}</span>
               <span></span><span class="commit-message">{safeRefLabel(row?.summary ?? "Loading commits…")}{#if row && row.parents.length > 1}<span class="merge-label">MERGE</span>{/if}</span>
               <span class="commit-author">{safeRefLabel(row?.author ?? "")}</span><span class="commit-date">{row ? date(row.date) : ""}</span>
             </button>
@@ -2540,6 +2569,10 @@
   {/if}
   {#if contextMenu}
     <ContextMenu x={contextMenu.x} y={contextMenu.y} items={contextItems} onSelect={selectContextMenuItem} onClose={() => { contextMenu = null; }} />
+  {/if}
+  {#if labelPopup}
+    <ContextMenu x={labelPopup.x} y={labelPopup.y} items={hiddenLabelItems(labelPopup.labels)} label="More references"
+      onActivate={activateHiddenLabel} onItemContextMenu={showHiddenLabelMenu} onClose={() => { labelPopup = null; }} />
   {/if}
   {#if inlinePrompt}
     <form class="branch-prompt" style:left="{inlinePrompt.x}px" style:top="{inlinePrompt.y}px" onsubmit={submitInlinePrompt}>

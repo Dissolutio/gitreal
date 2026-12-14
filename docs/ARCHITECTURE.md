@@ -113,6 +113,7 @@ Commands include:
 - History operations: `merge_into_current`, `rebase_current_onto`,
   `cherry_pick`, `revert`, `reset_current`, `continue_operation`,
   `skip_operation` and `abort_operation`.
+  `merge_into_current` uses `--no-ff`, so a merge always records a merge commit.
 
 Git runs through argument vectors rather than a shell command string. Branch
 names, remote names, commit IDs and paths are validated at the native boundary.

@@ -2,11 +2,15 @@
   import { onMount } from "svelte";
   import type { MenuItem } from "./lib/menus";
 
-  let { x, y, items, onSelect, onClose }: {
+  let { x, y, items, label, onSelect, onActivate, onItemContextMenu, onClose }: {
     x: number;
     y: number;
     items: MenuItem[];
-    onSelect: (id: string) => void;
+    label?: string;
+    onSelect?: (id: string) => void;
+    /** Double-click, or Enter/Space, for lists where a single click does nothing. */
+    onActivate?: (id: string, event: Event) => void;
+    onItemContextMenu?: (id: string, event: MouseEvent) => void;
     onClose: () => void;
   } = $props();
   let menu: HTMLDivElement;
@@ -46,6 +50,13 @@
     }
   }
 
+  function handleItemKeydown(event: KeyboardEvent, id: string) {
+    if (!onActivate || (event.key !== "Enter" && event.key !== " ")) return;
+    event.preventDefault();
+    // A held key that opened this list must not also activate its first item.
+    if (!event.repeat) onActivate(id, event);
+  }
+
   function handlePointerDown(event: PointerEvent) {
     if (menu && !menu.contains(event.target as Node)) onClose();
   }
@@ -57,7 +68,9 @@
   onMount(() => {
     position();
     buttons.find(button => button && !button.disabled)?.focus();
-    const closeOnScroll = () => onClose();
+    const closeOnScroll = (event: Event) => {
+      if (event.target !== menu) onClose();
+    };
     window.addEventListener("resize", position);
     document.addEventListener("scroll", closeOnScroll, true);
     return () => {
@@ -69,7 +82,7 @@
 
 <svelte:window onkeydown={handleKeydown} onpointerdown={handlePointerDown} onblur={onClose} />
 
-<div bind:this={menu} class="context-menu" role="menu" style:left="{left}px" style:top="{top}px">
+<div bind:this={menu} class="context-menu" role="menu" aria-label={label} style:left="{left}px" style:top="{top}px">
   {#each items as item, index (item.id)}
     <button
       bind:this={buttons[index]}
@@ -77,7 +90,10 @@
       class:danger={item.danger}
       disabled={item.disabled}
       title={item.title}
-      onclick={() => { onSelect(item.id); }}
-    >{item.label}</button>
+      onclick={() => { onSelect?.(item.id); }}
+      ondblclick={(event) => { onActivate?.(item.id, event); }}
+      onkeydown={(event) => handleItemKeydown(event, item.id)}
+      oncontextmenu={(event) => { onItemContextMenu?.(item.id, event); }}
+    >{#if item.icon}<span class="ref-icon" aria-hidden="true">{item.icon}</span>{/if}{item.label}</button>
   {/each}
 </div>

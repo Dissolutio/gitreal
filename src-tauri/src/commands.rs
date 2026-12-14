@@ -888,6 +888,12 @@ async fn set_column_widths(
 }
 
 #[tauri::command]
+async fn set_refs_width(config: State<'_, Arc<ConfigManager>>, refs_width: u32) -> Result<()> {
+    let config = Arc::clone(&config);
+    blocking(move || config.set_refs_width(refs_width)).await
+}
+
+#[tauri::command]
 async fn get_launch_suggestion(
     backend: State<'_, Arc<Backend>>,
     repo_id: String,
@@ -1849,6 +1855,7 @@ pub fn run() {
             create_and_clone_github_repository,
             publish_to_github,
             set_column_widths,
+            set_refs_width,
             get_launch_suggestion,
             set_launch_command,
             reset_launch_command,

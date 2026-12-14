@@ -5,6 +5,9 @@ export const MIN_SIDEBAR_WIDTH = 160;
 export const MAX_SIDEBAR_WIDTH = 480;
 export const MIN_DETAILS_WIDTH = 250;
 export const MIN_GRAPH_WIDTH = 340;
+export const MIN_REFS_WIDTH = 110;
+export const MAX_REFS_WIDTH = 420;
+export const DEFAULT_REFS_WIDTH = 156;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(value, max));
@@ -38,6 +41,17 @@ export function clampDetailsWidth(width: number, windowWidth: number, sidebarWid
   if (windowWidth <= 800) return Math.max(MIN_DETAILS_WIDTH, width);
   const maxAvailable = windowWidth - sidebarWidth - MIN_GRAPH_WIDTH;
   return clamp(width, MIN_DETAILS_WIDTH, Math.max(MIN_DETAILS_WIDTH, maxAvailable));
+}
+
+export function clampRefsWidth(width: number): number {
+  return Math.round(clamp(width, MIN_REFS_WIDTH, MAX_REFS_WIDTH));
+}
+
+export function refsWidthForKey(key: string, shiftKey: boolean, width: number): number | null {
+  if (key === "Home") return DEFAULT_REFS_WIDTH;
+  if (key === "ArrowLeft") return clampRefsWidth(width - keyboardColumnStep(shiftKey));
+  if (key === "ArrowRight") return clampRefsWidth(width + keyboardColumnStep(shiftKey));
+  return null;
 }
 
 export function clampColumnWidths(widths: ColumnWidths, windowWidth: number): ColumnWidths {

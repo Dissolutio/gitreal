@@ -14,6 +14,7 @@ use std::{
 
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 const SPAWN_WAIT: Duration = Duration::from_secs(2);
+const SHELL_START_ERROR: &str = "could not start shell";
 const START_MARKER: &[u8] = b"\0__GITREAL_ENV_START__\0";
 const END_MARKER: &[u8] = b"\0__GITREAL_ENV_END__\0";
 const PRINT_ENVIRONMENT: &str =
@@ -204,12 +205,22 @@ pub(crate) fn apply_git_overrides(command: &mut Command, set_editor: bool) {
     }
 }
 
+/// Test entry point for shells that were just written to disk. Tests run in
+/// parallel, so another thread's fork can briefly inherit the script's write
+/// descriptor, making exec fail with ETXTBSY ("Text file busy"); retry a failed
+/// start for a moment. Every other result is returned as is.
 #[cfg(test)]
 pub(crate) fn resolve_environment(
     shell: &OsStr,
     base: &Environment,
     timeout: Duration,
 ) -> Result<Environment, String> {
+    for _ in 0..5 {
+        match resolve_environment_with_context(shell, base, base, timeout) {
+            Err(error) if error == SHELL_START_ERROR => thread::sleep(Duration::from_millis(20)),
+            result => return result,
+        }
+    }
     resolve_environment_with_context(shell, base, base, timeout)
 }
 
@@ -229,7 +240,7 @@ fn resolve_environment_with_context(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0);
-    let mut child = command.spawn().map_err(|_| "could not start shell")?;
+    let mut child = command.spawn().map_err(|_| SHELL_START_ERROR)?;
     let Some(stdout) = child.stdout.take() else {
         terminate_shell(&mut child);
         return Err("could not capture shell output".into());
@@ -396,15 +407,11 @@ mod tests {
 
     #[test]
     fn shell_environment_reaches_child_without_process_environment_mutation() {
-        let (directory, shell) = shell_script("");
+        let (directory, shell) = shell_script(
+            "#!/bin/bash\nprintf 'startup noise\\n'\nexport PATH=\"${0%/*}/fake-bin:$PATH\" FOO=bar\nexec /bin/bash --noprofile --norc -c \"$4\"\n",
+        );
         let fake_bin = directory.path().join("fake-bin");
         fs::create_dir(&fake_bin).unwrap();
-        let contents = format!(
-            "#!/bin/bash\nprintf 'startup noise\\n'\nexport PATH=\"{}:$PATH\" FOO=bar\nexec /bin/bash --noprofile --norc -c \"$4\"\n",
-            fake_bin.display()
-        );
-        fs::write(&shell, contents).unwrap();
-        fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).unwrap();
         let base = environment(&[("PATH", "/usr/bin:/bin"), ("SHELL", "/bin/bash")]);
         let resolved = resolve_environment(&shell, &base, Duration::from_secs(2)).unwrap();
         let mut command = Command::new("/bin/sh");

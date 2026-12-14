@@ -704,3 +704,38 @@ fn configured_push_remote_is_not_silently_replaced_by_another_remote() {
         "no_remote"
     );
 }
+
+#[test]
+fn merging_a_branch_that_contains_the_current_one_creates_a_merge_commit() {
+    let fixture = Fixture::new();
+    // The menu action must win over a user setting that forbids merge commits.
+    git(&fixture.local, &["config", "merge.ff", "only"]);
+    git(&fixture.local, &["checkout", "-b", "topic"]);
+    let topic_tip = commit(&fixture.local, "topic commit", "topic.txt");
+    git(&fixture.local, &["checkout", "main"]);
+    let old_tip = git(&fixture.local, &["rev-parse", "HEAD"]);
+    git(
+        &fixture.local,
+        &["merge-base", "--is-ancestor", "main", "topic"],
+    );
+    let (backend, repo_id, events) = fixture.backend();
+
+    let id = backend.merge_into_current(&repo_id, "topic").unwrap();
+    let result = finished(&events, &id);
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.message, "Merged topic");
+    assert_eq!(
+        git(&fixture.local, &["rev-parse", "HEAD^@"])
+            .lines()
+            .collect::<Vec<_>>(),
+        [old_tip.as_str(), topic_tip.as_str()]
+    );
+    assert_eq!(
+        git(&fixture.local, &["rev-parse", "refs/heads/topic"]),
+        topic_tip
+    );
+    assert_eq!(
+        git(&fixture.local, &["symbolic-ref", "HEAD"]),
+        "refs/heads/main"
+    );
+}

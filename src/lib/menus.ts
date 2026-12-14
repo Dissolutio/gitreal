@@ -4,6 +4,7 @@ import { safeRefLabel } from "./display";
 export interface MenuItem {
   id: string;
   label: string;
+  icon?: string;
   disabled?: boolean;
   danger?: boolean;
   title?: string;
@@ -29,6 +30,8 @@ export interface CommitRefLabel {
   fullNames: string[];
   kinds: Array<"local" | "remote" | "tag" | "head">;
   refs: RefInfo[];
+  /** The checked-out branch; false for a detached `HEAD` label. */
+  currentBranch: boolean;
 }
 
 const item = (
@@ -128,6 +131,39 @@ export function worktreeMenuItems(
   return items;
 }
 
+export const MAX_ROW_LABELS = 2;
+
+function labelRank(ref: RefInfo | undefined): number {
+  if (!ref) return 4;
+  if (ref.is_head || ref.kind === "head") return 0;
+  if (ref.kind === "local") return 1;
+  return ref.kind === "remote" ? 2 : 3;
+}
+
+/** Splits ordered labels into those shown on the row and those behind the +N chip. */
+export function splitRowLabels(labels: CommitRefLabel[]): { shown: CommitRefLabel[]; hidden: CommitRefLabel[] } {
+  return { shown: labels.slice(0, MAX_ROW_LABELS), hidden: labels.slice(MAX_ROW_LABELS) };
+}
+
+export function labelIcons(label: CommitRefLabel): string[] {
+  return label.kinds.map(kind => kind === "local" && label.currentBranch ? "✓" : refIcon(kind));
+}
+
+/** One popup entry per hidden label; `id` is the index into `labels`. */
+export function hiddenLabelItems(labels: CommitRefLabel[]): MenuItem[] {
+  return labels.map((label, index) => ({
+    id: String(index),
+    label: label.name,
+    icon: labelIcons(label).join(" "),
+    title: label.fullNames.join(", "),
+  }));
+}
+
+/**
+ * Combines matching local and remote branches, ordered HEAD/current branch,
+ * other local branches, remote-only branches, then tags. `HEAD` gets its own
+ * label only when detached; otherwise the current branch is marked instead.
+ */
 export function mergeCommitRefLabels(
   labels: string[],
   refs: RefInfo[],
@@ -135,13 +171,14 @@ export function mergeCommitRefLabels(
   const resolved = labels.map(name => ({
     name,
     ref: refs.find(reference => reference.name === name),
-  }));
+  })).sort((a, b) => labelRank(a.ref) - labelRank(b.ref));
   const consumed = new Set<string>();
   const merged: CommitRefLabel[] = [];
 
   for (const label of resolved) {
     if (consumed.has(label.name)) continue;
     const ref = label.ref;
+    if (ref?.kind === "head" && resolved.some(other => other.ref?.kind === "local" && other.ref.is_head)) continue;
     const match = ref?.kind === "local"
       ? resolved.find(candidate =>
         candidate.ref?.kind === "remote" &&
@@ -161,6 +198,7 @@ export function mergeCommitRefLabels(
       fullNames: refsForLabel.map(value => safeRefLabel(value.full_name)),
       kinds: refsForLabel.map(value => value.kind),
       refs: refsForLabel,
+      currentBranch: ref?.kind === "local" && ref.is_head,
     });
   }
   return merged;

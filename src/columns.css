@@ -65,8 +65,14 @@
   user-select: none;
 }
 
+.refs-splitter {
+  top: 0;
+  right: -3px;
+  z-index: 1;
+}
+
 .canvas-position {
-  right: 0;
+  left: var(--refs-width);
 }
 
 .file-diff-main {

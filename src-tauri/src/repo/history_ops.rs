@@ -10,7 +10,14 @@ pub fn merge_into_current(path: PathBuf, source: &str) -> Result<JobSpec> {
         "merge",
         format!("Merge {source}"),
         path,
-        vec!["merge".into(), "--no-edit".into(), source.into()],
+        // Always record a merge commit, even when a fast-forward is possible or
+        // `merge.ff` is configured, so the graph shows that a merge happened.
+        vec![
+            "merge".into(),
+            "--no-ff".into(),
+            "--no-edit".into(),
+            source.into(),
+        ],
         format!("Merged {source}"),
     );
     spec.preconditions.push(JobPrecondition::NoOperation);
@@ -354,7 +361,7 @@ mod tests {
     fn builds_fixed_argv_for_history_operations() {
         let path = PathBuf::from("/repo");
         let merge = merge_into_current(path.clone(), "feature").unwrap();
-        assert_eq!(merge.args, ["merge", "--no-edit", "feature"]);
+        assert_eq!(merge.args, ["merge", "--no-ff", "--no-edit", "feature"]);
         let reset = reset_current(path.clone(), &"a".repeat(40), "hard", &"b".repeat(40)).unwrap();
         assert_eq!(reset.args, ["reset", "--hard", &"a".repeat(40)]);
         assert!(reset_current(path, &"a".repeat(40), "other", &"b".repeat(40)).is_err());

@@ -14,7 +14,7 @@
   import { PageCache, PAGE_SIZE, ROW_HEIGHT, pageOffsets, visibleRange } from "./lib/virtual";
   import { formatAheadBehind, formatOperationBanner, operationBannerActions } from "./lib/status";
   import { snackbarStore, type JobAction, type JobFinishedEvent, type JobProgressEvent, type JobStartedEvent, type SnackbarEntry } from "./lib/snackbar";
-  import { branchMenuItems, commitMenuItems, mergeCommitRefLabels, refIcon, stashMenuItems, worktreeMenuItems, type MenuItem } from "./lib/menus";
+  import { branchMenuItems, commitMenuItems, hiddenLabelItems, labelIcons, mergeCommitRefLabels, refIcon, splitRowLabels, stashMenuItems, worktreeMenuItems, type CommitRefLabel, type MenuItem } from "./lib/menus";
   import { safeRefLabel } from "./lib/display";
   import { validateBranchName } from "./lib/refnames";
   import { formatRelativeDate, indexStashes, placeVisibleStashes } from "./lib/stashes";
@@ -27,8 +27,13 @@
   import {
     clampColumnWidths,
     clampDetailsWidth,
+    clampRefsWidth,
     clampSidebarWidth,
+    DEFAULT_REFS_WIDTH,
     keyboardColumnStep,
+    MAX_REFS_WIDTH,
+    MIN_REFS_WIDTH,
+    refsWidthForKey,
     resetColumnWidth,
     responsiveColumnDefaults,
     type ColumnName,
@@ -95,6 +100,7 @@
   let forceConfirmation = $state<{ repoId: string; branch: string; remote: string } | null>(null);
   let discardConfirmation = $state<DiscardConfirmation | null>(null);
   let contextMenu = $state<{ x: number; y: number; target: MenuTarget } | null>(null);
+  let labelPopup = $state<{ x: number; y: number; labels: CommitRefLabel[] } | null>(null);
   let inlinePrompt = $state<PromptState | null>(null);
   let remoteCheckoutPrompt = $state<{ local: RefInfo; remote: RefInfo; x: number; y: number } | null>(null);
   let stashPopover = $state(false);
@@ -131,6 +137,11 @@
   let columnDrag: ColumnDrag | null = null;
   let columnDragFrame = 0;
   let columnSaveTimer: ReturnType<typeof setTimeout>;
+  let historyElement: HTMLElement;
+  let refsWidth = $state(DEFAULT_REFS_WIDTH);
+  let refsDrag: { pointerId: number; startX: number; startWidth: number; pendingX: number } | null = null;
+  let refsDragFrame = 0;
+  let refsSaveTimer: ReturnType<typeof setTimeout>;
   let revision = $state(0);
   let generation = 0;
   let eventGeneration = 0;
@@ -466,6 +477,69 @@
     scheduleColumnWidthsSave();
   }
 
+  // Sets only the CSS variable, so dragging never touches reactive graph state.
+  function showRefsWidth(width: number) {
+    historyElement.style.setProperty("--refs-width", `${width}px`);
+  }
+
+  function commitRefsWidth(width: number, saveDelay = 0) {
+    showRefsWidth(width);
+    if (width === refsWidth) return;
+    refsWidth = width;
+    if (!desktop) return;
+    clearTimeout(refsSaveTimer);
+    refsSaveTimer = setTimeout(() => {
+      void api.setRefsWidth(refsWidth).catch(failure => { error = nativeError(failure); });
+    }, saveDelay);
+  }
+
+  function refsDragWidth(drag: { startX: number; startWidth: number; pendingX: number }) {
+    return clampRefsWidth(drag.startWidth + drag.pendingX - drag.startX);
+  }
+
+  function startRefsDrag(event: PointerEvent) {
+    if (!columnsInitialized || refsDrag || event.button !== 0) return;
+    event.preventDefault();
+    refsDrag = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startWidth: refsWidth,
+      pendingX: event.clientX,
+    };
+    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+  }
+
+  function moveRefsDrag(event: PointerEvent) {
+    if (!refsDrag || event.pointerId !== refsDrag.pointerId) return;
+    refsDrag.pendingX = event.clientX;
+    if (refsDragFrame) return;
+    refsDragFrame = requestAnimationFrame(() => {
+      refsDragFrame = 0;
+      if (refsDrag) showRefsWidth(refsDragWidth(refsDrag));
+    });
+  }
+
+  function finishRefsDrag(event: PointerEvent) {
+    if (!refsDrag || event.pointerId !== refsDrag.pointerId) return;
+    // Cancel and lost-capture events do not carry a reliable position.
+    if (event.type === "pointerup") refsDrag.pendingX = event.clientX;
+    cancelAnimationFrame(refsDragFrame);
+    refsDragFrame = 0;
+    const width = refsDragWidth(refsDrag);
+    refsDrag = null;
+    commitRefsWidth(width);
+  }
+
+  function handleRefsKeydown(event: KeyboardEvent) {
+    if (!columnsInitialized || refsDrag) return;
+    const width = refsWidthForKey(event.key, event.shiftKey, refsWidth);
+    if (width === null) return;
+    event.preventDefault();
+    event.stopPropagation();
+    // Holding a key repeats it; save once it settles.
+    commitRefsWidth(width, 300);
+  }
+
   function focusTab(path: string) {
     const tab = tabs.find(item => item.path === path);
     if (!tab) return;
@@ -477,6 +551,7 @@
     launchPopover = null;
     forceConfirmation = null;
     contextMenu = null;
+    labelPopup = null;
     inlinePrompt = null;
     remoteCheckoutPrompt = null;
     activePath = tab.path;
@@ -669,6 +744,8 @@
       sidebar: config.sidebar_width ?? defaults.sidebar,
       details: config.details_width ?? defaults.details,
     }, windowWidth));
+    // The config is re-read when tabs open; don't overwrite a drag or unsaved change.
+    if (!columnsInitialized) refsWidth = clampRefsWidth(config.refs_width ?? DEFAULT_REFS_WIDTH);
     columnsInitialized = true;
   }
 
@@ -1541,8 +1618,29 @@
     event.preventDefault();
     event.stopPropagation();
     contextMenu = { x: event.clientX, y: event.clientY, target };
+    labelPopup = null;
     inlinePrompt = null;
     remoteCheckoutPrompt = null;
+  }
+
+  function showHiddenLabels(event: Event, labels: CommitRefLabel[]) {
+    event.preventDefault();
+    event.stopPropagation();
+    const bounds = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    contextMenu = null;
+    labelPopup = { x: bounds.left, y: bounds.bottom + 2, labels };
+  }
+
+  function activateHiddenLabel(id: string, event: Event) {
+    const ref = labelPopup?.labels[Number(id)]?.refs[0];
+    if (ref) doubleClickRef(event, ref);
+    labelPopup = null;
+  }
+
+  function showHiddenLabelMenu(id: string, event: MouseEvent) {
+    event.preventDefault();
+    const ref = labelPopup?.labels[Number(id)]?.refs[0];
+    if (ref) showContextMenu(event, { kind: "ref", ref });
   }
 
   function showWorktreeContextMenu(event: MouseEvent, file: FileChange, staged: boolean) {
@@ -1982,6 +2080,7 @@
       disposed = true;
       clearTimeout(persistTimer);
       clearTimeout(columnSaveTimer);
+      clearTimeout(refsSaveTimer);
       unlistenChanged?.();
       unlistenError?.();
       unlistenOpenPath?.();
@@ -2004,6 +2103,7 @@
       unlistenUpdateError?.();
       observer.disconnect();
       if (columnDragFrame) cancelAnimationFrame(columnDragFrame);
+      cancelAnimationFrame(refsDragFrame);
       workspaceElement?.classList.remove("is-resizing-columns");
       ++epoch; ++selectionEpoch;
       for (const tab of tabs) {
@@ -2152,7 +2252,7 @@
     <div class="sidebar-bottom"><span class="status-dot"></span> Git on disk is source of truth.<small>Watching Git metadata · No polling</small></div>
   </aside>
 
-  <main class="history">
+  <main class="history" bind:this={historyElement} style:--refs-width="{refsWidth}px">
     <div class="history-toolbar">
       <div><span class="eyebrow">REPOSITORY HISTORY</span><h2>{repository ? safeRefLabel(head) : "Commit graph"}<span class="snapshot">LIVE</span></h2></div>
       <div class="history-actions">
@@ -2318,9 +2418,28 @@
     {#if error}
       <div class="error-banner" role="alert"><div><strong>{error.code}</strong> {safeRefLabel(error.message)}</div><button onclick={retry}>Retry pages</button>{#if repository}<button onclick={reopenActiveTab}>Reopen</button>{/if}<button aria-label="Dismiss error" onclick={() => { error = null; }}>×</button></div>
     {/if}
-    <div class="column-clip"><div class="column-head" style:--graph-width="{graphWidth}px" style:transform="translateX(-{scrollLeft}px)"><span>REFERENCES</span><span>GRAPH</span><span>COMMIT MESSAGE</span><span>AUTHOR</span><span>DATE</span></div></div>
+    <div class="column-clip"><div class="column-head" style:--graph-width="{graphWidth}px" style:transform="translateX(-{scrollLeft}px)"><span>REFERENCES
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (The focusable separator supports pointer and keyboard resizing.) -->
+      <span
+        class="column-splitter refs-splitter"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize references column"
+        aria-valuenow={refsWidth}
+        aria-valuemin={MIN_REFS_WIDTH}
+        aria-valuemax={MAX_REFS_WIDTH}
+        aria-disabled={!columnsInitialized}
+        tabindex={columnsInitialized ? 0 : -1}
+        onpointerdown={startRefsDrag}
+        onpointermove={moveRefsDrag}
+        onpointerup={finishRefsDrag}
+        onpointercancel={finishRefsDrag}
+        onlostpointercapture={finishRefsDrag}
+        ondblclick={() => { if (columnsInitialized) commitRefsWidth(DEFAULT_REFS_WIDTH); }}
+        onkeydown={handleRefsKeydown}
+      ></span></span><span>GRAPH</span><span>COMMIT MESSAGE</span><span>AUTHOR</span><span>DATE</span></div></div>
     {#if repository && hasWorktreeChanges(worktreeStatus)}
-      <button class="wip-row" class:selected={wipSelected} style:--graph-width="{graphWidth}px" onclick={selectWip}>
+      <button class="wip-row" class:selected={wipSelected} style:--graph-width="{graphWidth}px" style:transform="translateX(-{scrollLeft}px)" onclick={selectWip}>
         <span class="row-refs"><span class="wip-label">// WIP</span></span>
         <span class="wip-graph" aria-hidden="true"><span class="wip-dots"></span>●</span>
         <span class="commit-message">✎ &nbsp; {changedFileCount} changed file{changedFileCount === 1 ? "" : "s"}</span>
@@ -2349,8 +2468,8 @@
               aria-pressed={!!row && row.commit_id === selected}
               onclick={() => { if (row) void selectCommit(row.commit_id); }}
               oncontextmenu={(event) => { if (row) showContextMenu(event, { kind: "commit", oid: row.commit_id }); }}>
-              <span class="row-refs">{#if row}{@const labelItems = mergeCommitRefLabels(row.ref_labels, refs)}{#each labelItems.slice(0, 2) as label}
-                <span class="ref-badge" class:current={label.refs.some(ref => ref.is_head)} role="button" tabindex="0" aria-label={`Checkout ${label.name}`} title={label.fullNames.join(", ")}
+              <span class="row-refs">{#if row}{@const labels = splitRowLabels(mergeCommitRefLabels(row.ref_labels, refs))}{#each labels.shown as label}
+                <span class="ref-badge" class:current={label.refs.some(ref => ref.is_head)} role="button" tabindex="0" aria-label={label.currentBranch ? `${label.name}, current branch` : `Checkout ${label.name}`} title={`${label.fullNames.join(", ")}${label.currentBranch ? " (current branch)" : ""}`}
                   onkeydown={(event) => {
                     if (event.key === "Enter" || event.key === " ") {
                       event.preventDefault();
@@ -2361,16 +2480,22 @@
                   }}
                   ondblclick={(event) => { event.stopPropagation(); const ref = label.refs[0]; if (ref) doubleClickRef(event, ref); }}
                   oncontextmenu={(event) => { const ref = label.refs[0]; if (ref) showContextMenu(event, { kind: "ref", ref }); }}>
-                  {#each label.kinds as kind}<span class="ref-icon" aria-hidden="true">{kind === "remote" ? "☁" : kind === "tag" ? "◆" : kind === "local" ? "⑂" : "●"}</span>{/each}
+                  {#each labelIcons(label) as icon}<span class="ref-icon" aria-hidden="true">{icon}</span>{/each}
                   <span>{label.name}</span>
                 </span>
-              {/each}{/if}</span>
+              {/each}{#if labels.hidden.length}
+                <span class="ref-badge ref-more" role="button" tabindex="0" aria-haspopup="menu"
+                  aria-label={`Show ${labels.hidden.length} more reference${labels.hidden.length === 1 ? "" : "s"}`}
+                  title={labelPopup ? undefined : labels.hidden.flatMap(label => label.fullNames).join("\n")}
+                  onclick={(event) => showHiddenLabels(event, labels.hidden)}
+                  onkeydown={(event) => { if (event.key === "Enter" || event.key === " ") showHiddenLabels(event, labels.hidden); }}>+{labels.hidden.length}</span>
+              {/if}{/if}</span>
               <span></span><span class="commit-message">{safeRefLabel(row?.summary ?? "Loading commits…")}{#if row && row.parents.length > 1}<span class="merge-label">MERGE</span>{/if}</span>
               <span class="commit-author">{safeRefLabel(row?.author ?? "")}</span><span class="commit-date">{row ? date(row.date) : ""}</span>
             </button>
           {/each}
         </div>
-        <div class="canvas-position" style:left="156px" style:top="{scrollTop}px">
+        <div class="canvas-position" style:width="{graphWidth}px" style:top="{scrollTop}px">
           <GraphCanvas rows={visibleRows} start={range.start} {scrollTop} height={viewportHeight} {selected} width={graphWidth} laneWidth={maxLaneWidth} laneViewportWidth={graphLaneWidth} visible={windowVisible} {stashPlacements}
             onSelectStash={(oid) => { void selectCommit(oid); }}
             onContextStash={(event, oid) => { const stash = stashes.find(item => item.oid === oid); if (stash) showStashContextMenu(event, stash); }} />
@@ -2540,6 +2665,10 @@
   {/if}
   {#if contextMenu}
     <ContextMenu x={contextMenu.x} y={contextMenu.y} items={contextItems} onSelect={selectContextMenuItem} onClose={() => { contextMenu = null; }} />
+  {/if}
+  {#if labelPopup}
+    <ContextMenu x={labelPopup.x} y={labelPopup.y} items={hiddenLabelItems(labelPopup.labels)} label="More references"
+      onActivate={activateHiddenLabel} onItemContextMenu={showHiddenLabelMenu} onClose={() => { labelPopup = null; }} />
   {/if}
   {#if inlinePrompt}
     <form class="branch-prompt" style:left="{inlinePrompt.x}px" style:top="{inlinePrompt.y}px" onsubmit={submitInlinePrompt}>

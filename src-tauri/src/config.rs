@@ -18,6 +18,8 @@ const MAX_TABS: usize = 16;
 const MIN_SIDEBAR_WIDTH: u32 = 160;
 const MAX_SIDEBAR_WIDTH: u32 = 480;
 const MIN_DETAILS_WIDTH: u32 = 250;
+const MIN_REFS_WIDTH: u32 = 110;
+const MAX_REFS_WIDTH: u32 = 420;
 static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +137,8 @@ pub struct AppConfig {
     pub sidebar_width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs_width: Option<u32>,
     pub repos: Vec<KnownRepo>,
     pub tabs: Vec<OpenTab>,
 }
@@ -157,6 +161,7 @@ impl Default for AppConfig {
             external_terminal_emoji: None,
             sidebar_width: None,
             details_width: None,
+            refs_width: None,
             repos: Vec::new(),
             tabs: Vec::new(),
         }
@@ -300,6 +305,14 @@ impl ConfigManager {
         let mut config = load_config(&path)?;
         config.sidebar_width = Some(sidebar_width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH));
         config.details_width = Some(details_width.max(MIN_DETAILS_WIDTH));
+        save_config(&path, &config)
+    }
+
+    pub fn set_refs_width(&self, refs_width: u32) -> Result<()> {
+        let _guard = self.lock()?;
+        let path = config_path()?;
+        let mut config = load_config(&path)?;
+        config.refs_width = Some(clamp_refs_width(refs_width));
         save_config(&path, &config)
     }
 
@@ -569,6 +582,11 @@ fn clamp_loaded_column_widths(config: &mut AppConfig) {
     config.details_width = config
         .details_width
         .map(|width| width.max(MIN_DETAILS_WIDTH));
+    config.refs_width = config.refs_width.map(clamp_refs_width);
+}
+
+fn clamp_refs_width(width: u32) -> u32 {
+    width.clamp(MIN_REFS_WIDTH, MAX_REFS_WIDTH)
 }
 
 fn save_config(path: &Path, config: &AppConfig) -> Result<()> {
@@ -731,6 +749,7 @@ mod tests {
             external_terminal_emoji: Some("👻".into()),
             sidebar_width: Some(300),
             details_width: Some(390),
+            refs_width: Some(240),
             repos: vec![KnownRepo {
                 path: "/repo/one".into(),
                 name: "one".into(),
@@ -775,6 +794,7 @@ mod tests {
         assert_eq!(config.external_terminal_emoji, None);
         assert_eq!(config.sidebar_width, None);
         assert_eq!(config.details_width, None);
+        assert_eq!(config.refs_width, None);
     }
 
     #[test]
@@ -789,6 +809,21 @@ mod tests {
         let config = load_config(&path).unwrap();
         assert_eq!(config.sidebar_width, Some(MAX_SIDEBAR_WIDTH));
         assert_eq!(config.details_width, Some(MIN_DETAILS_WIDTH));
+    }
+
+    #[test]
+    fn refs_width_is_clamped() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        for (stored, expected) in [(20, MIN_REFS_WIDTH), (240, 240), (900, MAX_REFS_WIDTH)] {
+            fs::write(
+                &path,
+                format!("version = 1\nrepos = []\ntabs = []\nrefs_width = {stored}"),
+            )
+            .unwrap();
+            assert_eq!(load_config(&path).unwrap().refs_width, Some(expected));
+            assert_eq!(clamp_refs_width(stored), expected);
+        }
     }
 
     #[test]

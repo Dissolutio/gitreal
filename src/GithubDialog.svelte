@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { api, type GithubChoices, type GithubRepo, type GithubRepoList, type GithubStatus, type KnownRepo, type Repository } from "./lib/api";
-  import { fuzzyFilterGithubRepos, loadCachedGithubRepos, knownRepoForGithubRepo, validateGithubForm } from "./lib/github";
+  import { fuzzyFilterGithubRepos, GITHUB_SETUP_HINT, loadCachedGithubRepos, knownRepoForGithubRepo, validateGithubForm } from "./lib/github";
   import { nativeError } from "./lib/api";
   import { safeRefLabel } from "./lib/display";
   import VirtualList from "./VirtualList.svelte";
@@ -9,6 +9,7 @@
   type Mode = "clone" | "create" | "publish";
   let {
     mode,
+    cloneRepo = null,
     knownRepos,
     repository,
     projectsDir,
@@ -18,6 +19,8 @@
     onProjectsDirChange,
   }: {
     mode: Mode;
+    /** `owner/name` to prefill the clone URL with. */
+    cloneRepo?: string | null;
     knownRepos: KnownRepo[];
     repository: Repository | null;
     projectsDir: string;
@@ -59,12 +62,14 @@
         : !!choices?.owners.includes(owner) && validateGithubForm(owner, name, description)),
   );
 
-  const setupHint = "Install `gh` (see README) and run `gh auth login`.";
-
   onMount(() => {
     projectFolder = projectsDir;
     name = mode === "publish" && repository ? repository.name : "";
-    void loadDialogData();
+    const httpsUrl = cloneRepo ? `https://github.com/${cloneRepo}.git` : "";
+    cloneUrl = httpsUrl;
+    void loadDialogData().then(() => {
+      if (httpsUrl && protocol === "ssh" && cloneUrl === httpsUrl) cloneUrl = `git@github.com:${cloneRepo}.git`;
+    });
   });
 
   function dialogKeydown(event: KeyboardEvent) {
@@ -251,7 +256,7 @@
 
     <form onsubmit={submit}>
     {#if status && (!status.installed || !status.logged_in)}
-      <p class="github-setup-hint">{setupHint}</p>
+      <p class="github-setup-hint">{GITHUB_SETUP_HINT}</p>
     {/if}
 
     {#if mode === "clone"}

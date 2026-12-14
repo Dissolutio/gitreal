@@ -5,6 +5,8 @@
   interface Props {
     tabs: RepoTab[];
     activePath: string | null;
+    pullsActive: boolean;
+    onPulls: () => void;
     backgroundFetchingRepoIds: string[];
     knownRepos: KnownRepo[];
     onFocus: (path: string) => void;
@@ -18,6 +20,8 @@
   let {
     tabs,
     activePath,
+    pullsActive,
+    onPulls,
     backgroundFetchingRepoIds,
     knownRepos,
     onFocus,
@@ -86,6 +90,11 @@
 
 <div class="tabs-bar">
   <div class="repo-tabs" role="tablist" aria-label="Open repositories">
+    <div class:active={pullsActive} class="repo-tab-shell pulls-tab">
+      <button class="repo-tab" role="tab" aria-selected={pullsActive} onclick={onPulls}>
+        <span class="tab-repo-icon" aria-hidden="true">⇄</span><span class="tab-name">Pull requests</span>
+      </button>
+    </div>
     {#each tabs as tab (tab.path)}
       <div class:active={activePath === tab.path} class:unavailable={!!tab.error} class="repo-tab-shell">
         <button

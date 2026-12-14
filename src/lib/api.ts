@@ -14,6 +14,7 @@ export interface AppConfig {
   check_for_updates: boolean;
   auto_fetch: boolean;
   confirm_discard_single: boolean;
+  pulls_open_repos_only: boolean;
   auto_fetch_interval_minutes: number;
   launch_commands?: Record<string, string>;
   launch_modes?: Record<string, "builtin" | "external">;
@@ -40,6 +41,30 @@ export interface GithubRepo {
 export interface GithubRepoList { repos: GithubRepo[]; cached_at: number }
 export interface GithubChoices { owners: string[]; gitignore_templates: string[]; licenses: string[] }
 export interface CloneDestination { path: string; exists: boolean; same_repo: boolean }
+export interface PullChecks { total: number; passed: number; pending: number; failed: number; action_required: number }
+export interface PullRequest {
+  id: string;
+  number: number;
+  title: string;
+  url: string;
+  draft: boolean;
+  updated_at: string;
+  additions: number;
+  deletions: number;
+  author: string | null;
+  head: string;
+  head_sha: string;
+  base: string;
+  fork: boolean;
+  repo: string;
+  labels: { name: string; color: string }[];
+  review: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED" | null;
+  mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
+  checks: PullChecks;
+  approval_run_ids: number[];
+}
+export interface PullList { pulls: PullRequest[]; not_shown: number; warning: string | null }
+export interface LocalGithubRepo { path: string; repo: string; remote: string }
 export interface RefInfo {
   name: string;
   full_name: string;
@@ -316,6 +341,10 @@ export const api = {
   ) => call<string>("publish_to_github", {
     repoId, owner, name, description, private: privateRepo,
   }),
+  pullRequests: (force: boolean) => call<PullList>("list_pull_requests", { force }),
+  knownGithubRepos: () => call<LocalGithubRepo[]>("known_github_repos", {}),
+  openGithubUrl: (url: string) => call<void>("open_github_url", { url }),
+  setPullsOpenReposOnly: (enabled: boolean) => call<void>("set_pulls_open_repos_only", { enabled }),
   setColumnWidths: (sidebarWidth: number, detailsWidth: number) =>
     call<void>("set_column_widths", { sidebarWidth, detailsWidth }),
   setRefsWidth: (refsWidth: number) => call<void>("set_refs_width", { refsWidth }),

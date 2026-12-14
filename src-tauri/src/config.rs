@@ -118,6 +118,8 @@ pub struct AppConfig {
     pub auto_fetch: bool,
     #[serde(default = "default_confirm_discard_single")]
     pub confirm_discard_single: bool,
+    #[serde(default)]
+    pub pulls_open_repos_only: bool,
     #[serde(
         default = "default_auto_fetch_interval_minutes",
         deserialize_with = "deserialize_auto_fetch_interval"
@@ -153,6 +155,7 @@ impl Default for AppConfig {
             check_for_updates: true,
             auto_fetch: true,
             confirm_discard_single: true,
+            pulls_open_repos_only: false,
             auto_fetch_interval_minutes: default_auto_fetch_interval_minutes(),
             launch_commands: HashMap::new(),
             launch_modes: HashMap::new(),
@@ -357,6 +360,14 @@ impl ConfigManager {
         let path = config_path()?;
         let mut config = load_config(&path)?;
         config.confirm_discard_single = enabled;
+        save_config(&path, &config)
+    }
+
+    pub fn set_pulls_open_repos_only(&self, enabled: bool) -> Result<()> {
+        let _guard = self.lock()?;
+        let path = config_path()?;
+        let mut config = load_config(&path)?;
+        config.pulls_open_repos_only = enabled;
         save_config(&path, &config)
     }
 
@@ -741,6 +752,7 @@ mod tests {
             check_for_updates: true,
             auto_fetch: false,
             confirm_discard_single: true,
+            pulls_open_repos_only: true,
             auto_fetch_interval_minutes: 17,
             launch_commands: HashMap::from([("/repo/one".into(), "pnpm tauri dev".into())]),
             launch_modes: HashMap::from([("/repo/one".into(), "external".into())]),
@@ -786,6 +798,7 @@ mod tests {
         assert!(config.check_for_updates);
         assert!(config.auto_fetch);
         assert!(config.confirm_discard_single);
+        assert!(!config.pulls_open_repos_only);
         assert_eq!(config.auto_fetch_interval_minutes, 5);
         assert!(config.launch_commands.is_empty());
         assert!(config.launch_modes.is_empty());

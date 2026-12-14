@@ -1,0 +1,47 @@
+query($authored: String!, $reviewing: String!, $assigned: String!, $owned: String!) {
+  viewer { login }
+  authored: search(type: ISSUE, first: 50, query: $authored) { ...pulls }
+  reviewing: search(type: ISSUE, first: 50, query: $reviewing) { ...pulls }
+  assigned: search(type: ISSUE, first: 50, query: $assigned) { ...pulls }
+  owned: search(type: ISSUE, first: 50, query: $owned) { ...pulls }
+}
+fragment pulls on SearchResultItemConnection {
+  issueCount
+  nodes {
+    ... on PullRequest {
+      id
+      number
+      title
+      url
+      isDraft
+      updatedAt
+      additions
+      deletions
+      author { login }
+      headRefName
+      headRefOid
+      baseRefName
+      isCrossRepository
+      repository { nameWithOwner url }
+      labels(first: 20) { nodes { name color } }
+      reviewDecision
+      mergeable
+      commits(last: 1) {
+        nodes {
+          commit {
+            statusCheckRollup {
+              state
+              contexts(first: 100) {
+                nodes {
+                  __typename
+                  ... on CheckRun { name status conclusion }
+                  ... on StatusContext { context state }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

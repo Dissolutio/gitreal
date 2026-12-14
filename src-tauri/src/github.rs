@@ -110,12 +110,42 @@ fn process_percent(chunk: &[u8]) -> Option<u8> {
         .filter(|percent| *percent <= 100)
 }
 
+const PROCESS_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// Bounds for one child process.
+pub(crate) struct ProcessLimits {
+    pub timeout: Duration,
+    /// More standard output than this is an `output_too_large` error.
+    pub max_stdout: Option<u64>,
+}
+
 fn run_process(
     program: &str,
     args: &[String],
     cancelled: Option<&AtomicBool>,
-    mut progress: impl FnMut(u8),
+    progress: impl FnMut(u8),
 ) -> Result<Output> {
+    let limits = ProcessLimits {
+        timeout: PROCESS_TIMEOUT,
+        max_stdout: None,
+    };
+    let (mut output, timed_out) = run_process_limited(program, args, cancelled, progress, &limits)?;
+    if timed_out {
+        output
+            .stderr
+            .extend_from_slice(b"\nProcess timed out after five minutes");
+    }
+    Ok(output)
+}
+
+/// Runs a child process and reports whether it was stopped by the timeout.
+pub(crate) fn run_process_limited(
+    program: &str,
+    args: &[String],
+    cancelled: Option<&AtomicBool>,
+    mut progress: impl FnMut(u8),
+    limits: &ProcessLimits,
+) -> Result<(Output, bool)> {
     let mut command = Command::new(program);
     github_environment(&mut command)
         .args(args)
@@ -128,7 +158,12 @@ fn run_process(
         command.process_group(0);
     }
     let mut child = command.spawn().map_err(|error| {
-        BackendError::new("process_start", redact_credentials(&error.to_string()))
+        let code = if error.kind() == std::io::ErrorKind::NotFound {
+            "process_not_found"
+        } else {
+            "process_start"
+        };
+        BackendError::new(code, redact_credentials(&error.to_string()))
     })?;
     let stdout = child
         .stdout
@@ -138,8 +173,11 @@ fn run_process(
         .stderr
         .take()
         .ok_or_else(|| BackendError::new("process_io", "Could not read process progress"))?;
+    let max_stdout = limits.max_stdout;
     let stdout_reader = thread::spawn(move || {
-        let mut reader = stdout;
+        // Read one byte past the limit to tell "exactly full" from "too much".
+        // Dropping the reader early closes the pipe, which ends the child.
+        let mut reader = stdout.take(max_stdout.map_or(u64::MAX, |limit| limit + 1));
         let mut output = Vec::new();
         reader.read_to_end(&mut output).map(|_| output)
     });
@@ -184,7 +222,7 @@ fn run_process(
         if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             was_cancelled = true;
             terminate_child(&mut child);
-        } else if started.elapsed() >= Duration::from_secs(5 * 60) {
+        } else if started.elapsed() >= limits.timeout {
             timed_out = true;
             terminate_child(&mut child);
         }
@@ -207,17 +245,18 @@ fn run_process(
     if was_cancelled {
         return Err(BackendError::new("job_cancelled", "Job cancelled"));
     }
-    let mut output = Output {
+    if max_stdout.is_some_and(|limit| stdout.len() as u64 > limit) {
+        return Err(BackendError::new(
+            "output_too_large",
+            "The response was larger than Gitreal accepts",
+        ));
+    }
+    let output = Output {
         status,
         stdout,
         stderr: stderr_tail,
     };
-    if timed_out {
-        output
-            .stderr
-            .extend_from_slice(b"\nProcess timed out after five minutes");
-    }
-    Ok(output)
+    Ok((output, timed_out))
 }
 
 pub fn valid_owner_or_repo_name(value: &str) -> bool {
@@ -488,6 +527,19 @@ fn repo_has_remote(path: &Path, wanted: &str) -> bool {
 
 fn normalize_remote(url: &str) -> String {
     url.trim().trim_end_matches(".git").to_ascii_lowercase()
+}
+
+/// The lowercase `owner/name` a github.com remote URL points at.
+pub fn github_repo_from_remote(url: &str) -> Option<String> {
+    let url = normalize_remote(url);
+    let path = [
+        "https://github.com/",
+        "ssh://git@github.com/",
+        "git@github.com:",
+    ]
+    .iter()
+    .find_map(|prefix| url.strip_prefix(prefix))?;
+    valid_repo_path(path).then(|| path.to_owned())
 }
 
 pub fn parse_auth_status(output: &str, _exit_success: bool) -> GithubStatus {
@@ -960,6 +1012,59 @@ mod tests {
         ] {
             assert!(!valid_clone_url(url), "{url}");
         }
+    }
+
+    #[test]
+    fn finds_the_github_repository_of_a_remote() {
+        for url in [
+            "https://github.com/Owner/My.Repo.git",
+            "https://github.com/owner/my.repo",
+            "git@github.com:owner/my.repo.git",
+            "ssh://git@github.com/owner/my.repo.git",
+        ] {
+            assert_eq!(
+                github_repo_from_remote(url).as_deref(),
+                Some("owner/my.repo"),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://github.com.evil.test/owner/repo",
+            "https://gitlab.com/owner/repo",
+            "https://github.com/owner",
+            "/srv/git/repo.git",
+        ] {
+            assert_eq!(github_repo_from_remote(url), None, "{url}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn limited_processes_stop_at_the_timeout_and_the_output_cap() {
+        let run = |script: &str, timeout: u64, max: u64| {
+            run_process_limited(
+                "sh",
+                &["-c".to_owned(), script.to_owned()],
+                None,
+                |_| {},
+                &ProcessLimits {
+                    timeout: Duration::from_millis(timeout),
+                    max_stdout: Some(max),
+                },
+            )
+        };
+        let (output, timed_out) = run("printf 12345", 10_000, 5).unwrap();
+        assert_eq!(
+            (output.stdout.as_slice(), timed_out),
+            (&b"12345"[..], false)
+        );
+        assert_eq!(
+            run("yes", 10_000, 1000).unwrap_err().code,
+            "output_too_large"
+        );
+        let started = Instant::now();
+        assert!(run("sleep 30", 100, 5).unwrap().1);
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

@@ -127,6 +127,26 @@
   grid-row: 3;
 }
 
+.pulls-tab {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  flex-shrink: 0;
+  background: #151820;
+}
+
+/* Laid over the repository view, which keeps its size and scroll position. */
+.pulls-host {
+  position: absolute;
+  inset: 106px 0 0;
+  z-index: 3;
+  background: #1a1e28;
+}
+
+.workspace.pulls-open > :is(.sidebar, .history, .details, .column-splitter, .file-diff-main, .terminal-host) {
+  visibility: hidden;
+}
+
 @media (min-width: 1500px) {
   .workspace {
     --sidebar-width: 244px;

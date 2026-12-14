@@ -136,6 +136,28 @@ the push. Commands use fixed argument vectors, non-interactive environment
 variables, credential-redacted errors, bounded process timeouts and child
 reaping. Gitreal never reads or stores a GitHub token.
 
+The Pull requests page (`src/PullRequestsPage.svelte`, loaded on first use)
+uses `src-tauri/src/pulls.rs`:
+
+| Command | Inputs | Result |
+| --- | --- | --- |
+| `list_pull_requests` | `force` | `{ pulls, not_shown, warning }`: open pull requests by, assigned to, or waiting for the account, or in its repositories. |
+| `known_github_repos` | none | `[{ path, repo, remote }]` for known and open repositories with a github.com remote. |
+| `open_github_url` | `url` | Opens an `https://github.com/` link in the browser. |
+| `set_pulls_open_repos_only` | `enabled` | Saves the page's repository filter. |
+
+A list is one `gh api graphql` call with the constant query in `pulls.graphql`
+(repeated once if GitHub answers 502 or 504). Pull requests with no checks, or
+with one that requires action, also need one REST call for workflow runs waiting
+for approval; those answers are cached by head commit until `force`. Each `gh`
+call is limited to 20 seconds and 2 MB. Errors use the codes `gh_missing`,
+`gh_auth`, `rate_limited`, `timeout` and `github_cli`.
+
+The page asks for a new list when it opens and then 60 seconds after the last
+one finished, or 20 seconds while a pull request is in "Waiting on CI". It has no
+timers and starts no processes unless it is on screen in a visible, focused
+window, and it never runs two refreshes at once.
+
 ### Events
 
 | Event | Payload |

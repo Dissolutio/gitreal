@@ -56,6 +56,9 @@
   let activePath = $state<string | null>(null);
   let knownRepos = $state<KnownRepo[]>([]);
   let projectsDir = $state("");
+  let pullsActive = $state(false);
+  let PullsPage: typeof import("./PullRequestsPage.svelte").default | null = $state(null);
+  let cloneRepo = $state<string | null>(null);
   let githubDialogMode = $state<"clone" | "create" | "publish" | null>(null);
   let launchCommands = $state<Record<string, string>>({});
   let activeTab = $derived(tabs.find(tab => tab.path === activePath) ?? null);
@@ -153,7 +156,7 @@
   const operationStates = new Map<string, { operation: OperationInfo | null; conflictedFiles: number }>();
   const pending = new Set<number>();
   const failed = new Set<number>();
-  const openingTabs = new Set<number>();
+  const openingTabs = new Map<number, Promise<void>>();
   const groups = [{ kind: "local", label: "Local", icon: "⑂" }, { kind: "remote", label: "Remote", icon: "◎" }, { kind: "tag", label: "Tags", icon: "◇" }];
   let initialized = false;
   let disposed = false;
@@ -280,7 +283,7 @@
 
   function scheduleAutoFetch(reason: AutoFetchReason) {
     const activeRepository = activeTab?.repository;
-    if (!activeRepository || !windowVisible || document.visibilityState !== "visible") return;
+    if (!activeRepository || pullsActive || !windowVisible || document.visibilityState !== "visible") return;
     autoFetchDebouncer.schedule(activeRepository.repo_id, reason);
   }
 
@@ -543,6 +546,7 @@
   function focusTab(path: string) {
     const tab = tabs.find(item => item.path === path);
     if (!tab) return;
+    pullsActive = false;
     saveActiveTab();
     ++epoch;
     ++selectionEpoch;
@@ -562,10 +566,38 @@
     else scheduleWorktreeRefresh();
   }
 
-  async function openRepositoryTab(tab: RepoTab, remember: boolean) {
+  async function openPulls() {
+    pullsActive = true;
+    contextMenu = null;
+    labelPopup = null;
+    inlinePrompt = null;
+    remoteCheckoutPrompt = null;
+    try {
+      PullsPage ??= (await import("./PullRequestsPage.svelte")).default;
+    } catch (failure) {
+      pullsActive = false;
+      error = nativeError(failure);
+    }
+  }
+
+  async function openRepoFromPulls(path: string): Promise<Repository> {
+    await openTabPath(path, true);
+    const id = tabs.find(item => item.path === path)?.tabId;
+    if (id === undefined) throw error;
+    await openingTabs.get(id);
+    const tab = tabs.find(item => item.tabId === id) ?? tabs.find(item => item.path === path);
+    if (!tab?.repository) throw tab?.error;
+    return tab.repository;
+  }
+
+  function openRepositoryTab(tab: RepoTab, remember: boolean) {
+    let promise = openingTabs.get(tab.tabId);
+    if (!promise) openingTabs.set(tab.tabId, promise = loadRepositoryTab(tab, remember));
+    return promise;
+  }
+
+  async function loadRepositoryTab(tab: RepoTab, remember: boolean) {
     const openingPath = tab.path;
-    if (openingTabs.has(tab.tabId)) return;
-    openingTabs.add(tab.tabId);
     if (activePath === openingPath) opening = true;
     let opened: Repository | null = null;
     try {
@@ -654,6 +686,7 @@
       error = { code: "tab_limit", message: `Gitreal can keep up to ${MAX_TABS} repository tabs open.` };
       return;
     }
+    pullsActive = false;
     const result = openTab({ tabs, activePath }, createTab(path));
     tabs = result.state.tabs;
     activePath = result.state.activePath;
@@ -688,8 +721,11 @@
   }
 
   function cycleTabsInOrder(direction: 1 | -1) {
-    const next = cycleTabs({ tabs, activePath }, direction);
-    if (next.activePath && next.activePath !== activePath) focusTab(next.activePath);
+    // The pinned tab is first in the cycle and has the empty path.
+    const current = pullsActive ? "" : activePath;
+    const next = cycleTabs({ tabs: [createTab(""), ...tabs], activePath: current }, direction).activePath;
+    if (next) focusTab(next);
+    else if (tabs.length) void openPulls();
   }
 
   async function chooseRepository() {
@@ -1179,6 +1215,13 @@
   }
 
   function handleShortcut(event: KeyboardEvent) {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "q") {
+      event.preventDefault();
+      void api.quit().catch(failure => { error = nativeError(failure); });
+      return;
+    }
+    // The rest acts on the repository view, which the page covers.
+    if (pullsActive) return;
     if (event.key === "Escape" && fileDiffSource) {
       event.preventDefault();
       closeFileDiff();
@@ -1192,11 +1235,6 @@
     if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && wipSelected) {
       event.preventDefault();
       void runCommit();
-      return;
-    }
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "q") {
-      event.preventDefault();
-      void api.quit().catch(failure => { error = nativeError(failure); });
     }
   }
 
@@ -2114,7 +2152,7 @@
 </script>
 
 <svelte:window onkeydown={handleShortcut} />
-<svelte:head><title>{repository ? `${repository.name} · Gitreal` : "Gitreal — Repository explorer"}</title></svelte:head>
+<svelte:head><title>{pullsActive ? "Pull requests · Gitreal" : repository ? `${repository.name} · Gitreal` : "Gitreal — Repository explorer"}</title></svelte:head>
 
 <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (The focusable separator supports pointer and keyboard resizing.) -->
 <div
@@ -2122,13 +2160,14 @@
   class="workspace"
   class:diff-open={fileDiffSource !== null}
   class:terminal-open={terminalPanelOpen}
+  class:pulls-open={pullsActive}
   style:--sidebar-width="{columnWidths.sidebar}px"
   style:--details-width="{columnWidths.details}px"
   style:--terminal-panel-height="{terminalPanelHeight}px"
 >
   <header class="topbar">
     <div class="brand"><span class="brand-mark">⑂</span> gitreal<span class="brand-caption">REPOSITORY EXPLORER</span></div>
-    {#if repository && !hasRemotes}
+    {#if repository && !hasRemotes && !pullsActive}
       <button class="publish-github-button" onclick={() => { githubDialogMode = "publish"; }}>Publish to GitHub…</button>
     {/if}
     {#if activeRepoRunning}<div class="job-indicator"><span class="snackbar-spinner"></span> Git operation running</div>{/if}
@@ -2136,7 +2175,9 @@
 
   <Tabs
     {tabs}
-    {activePath}
+    activePath={pullsActive ? null : activePath}
+    {pullsActive}
+    onPulls={openPulls}
     {backgroundFetchingRepoIds}
     {knownRepos}
     onFocus={focusTab}
@@ -2646,6 +2687,17 @@
       />
     </div>
   {/if}
+  {#if pullsActive && PullsPage}
+    <div class="pulls-host">
+      <PullsPage
+        {windowVisible}
+        openPaths={tabs.map(tab => tab.path)}
+        onOpenRepo={openRepoFromPulls}
+        onClone={(repo) => { cloneRepo = repo; githubDialogMode = "clone"; }}
+        onOperationError={showOperationError}
+      />
+    </div>
+  {/if}
   <Snackbar
     onAction={followUpAction}
     onUpdateAction={handleUpdateAction}
@@ -2654,11 +2706,12 @@
   {#if githubDialogMode}
     <GithubDialog
       mode={githubDialogMode}
+      {cloneRepo}
       {knownRepos}
       {repository}
       {projectsDir}
       onOpen={(path) => { void openTabPath(path, true); }}
-      onClose={() => { githubDialogMode = null; }}
+      onClose={() => { githubDialogMode = null; cloneRepo = null; }}
       onCommitPanel={() => { githubDialogMode = null; selectWip(); }}
       onProjectsDirChange={(path) => { projectsDir = path; }}
     />

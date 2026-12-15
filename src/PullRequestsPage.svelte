@@ -219,7 +219,8 @@
     dialog.error = "";
     try {
       if (kind === "merge") {
-        await api.mergePull(target(pull), method, deleteBranch);
+        // The commit whose files the dialog showed; GitHub refuses if the branch moved.
+        await api.mergePull(target(pull), method, pull.head_sha, deleteBranch);
         const local = localRepoFor(pull, locals, openPaths);
         if (local) onFetchRepo(local.path, local.remote);
       } else if (kind === "approve") {

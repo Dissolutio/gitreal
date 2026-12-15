@@ -358,8 +358,8 @@ export const api = {
   pullRequests: (force: boolean) => call<PullList>("list_pull_requests", { force }),
   pullDetails: (target: PullTarget, headSha: string, withRuns: boolean) =>
     call<PullDetails>("pull_request_details", { target, headSha, withRuns }),
-  mergePull: (target: PullTarget, method: MergeMethod, deleteBranch: boolean) =>
-    call<void>("merge_pull_request", { target, method, deleteBranch }),
+  mergePull: (target: PullTarget, method: MergeMethod, headSha: string, deleteBranch: boolean) =>
+    call<void>("merge_pull_request", { target, method, headSha, deleteBranch }),
   approvePullRuns: (target: PullTarget, runIds: number[]) =>
     call<void>("approve_pull_request_runs", { target, runIds }),
   closePull: (target: PullTarget) => call<void>("close_pull_request", { target }),

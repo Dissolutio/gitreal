@@ -707,17 +707,25 @@ fn action_limits(directory: PathBuf) -> ProcessLimits {
     }
 }
 
-fn merge_argv(url: &str, method: MergeMethod, delete_branch: bool) -> Vec<String> {
+/// `--match-head-commit` makes GitHub refuse the merge if the branch moved
+/// since the dialog showed its files.
+fn merge_argv(url: &str, method: MergeMethod, head_sha: &str, delete_branch: bool) -> Vec<String> {
     let method = match method {
         MergeMethod::Merge => "--merge",
         MergeMethod::Squash => "--squash",
         MergeMethod::Rebase => "--rebase",
     };
-    let mut args = ["pr", "merge", url, method].map(str::to_owned).to_vec();
+    let mut args = ["pr", "merge", url, method, "--match-head-commit", head_sha]
+        .map(str::to_owned)
+        .to_vec();
     if delete_branch {
         args.push("--delete-branch".into());
     }
     args
+}
+
+fn is_commit_id(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn close_argv(url: &str) -> Vec<String> {
@@ -834,10 +842,17 @@ fn join(result: thread::Result<Result<Vec<u8>>>) -> Result<Vec<u8>> {
 pub fn merge_pull_request(
     target: &PullTarget,
     method: MergeMethod,
+    head_sha: &str,
     delete_branch: bool,
 ) -> Result<()> {
     target.check()?;
-    run_gh_action(&merge_argv(&target.url, method, delete_branch))
+    if !is_commit_id(head_sha) {
+        return Err(BackendError::new(
+            "invalid_commit",
+            "The pull request's head commit is not a commit ID",
+        ));
+    }
+    run_gh_action(&merge_argv(&target.url, method, head_sha, delete_branch))
 }
 
 pub fn close_pull_request(target: &PullTarget) -> Result<()> {
@@ -1204,18 +1219,31 @@ mod tests {
     #[test]
     fn action_arguments_are_exact() {
         let url = "https://github.com/o/r/pull/1";
+        let sha = "a".repeat(40);
         assert_eq!(
-            merge_argv(url, MergeMethod::Merge, false),
-            ["pr", "merge", url, "--merge"]
+            merge_argv(url, MergeMethod::Merge, &sha, false),
+            ["pr", "merge", url, "--merge", "--match-head-commit", &sha]
         );
         assert_eq!(
-            merge_argv(url, MergeMethod::Squash, true),
-            ["pr", "merge", url, "--squash", "--delete-branch"]
+            merge_argv(url, MergeMethod::Squash, &sha, true),
+            [
+                "pr",
+                "merge",
+                url,
+                "--squash",
+                "--match-head-commit",
+                &sha,
+                "--delete-branch"
+            ]
         );
         assert_eq!(
-            merge_argv(url, MergeMethod::Rebase, false),
-            ["pr", "merge", url, "--rebase"]
+            merge_argv(url, MergeMethod::Rebase, &sha, false),
+            ["pr", "merge", url, "--rebase", "--match-head-commit", &sha]
         );
+        assert!(is_commit_id(&sha));
+        assert!(!is_commit_id("abc123"));
+        assert!(!is_commit_id(&"g".repeat(40)));
+        assert!(!is_commit_id("--admin"));
         assert_eq!(close_argv(url), ["pr", "close", url]);
         assert_eq!(
             approve_argv("o/r", 42),

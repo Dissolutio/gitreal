@@ -895,9 +895,11 @@ async fn pull_request_details(
 async fn merge_pull_request(
     target: crate::pulls::PullTarget,
     method: crate::pulls::MergeMethod,
+    head_sha: String,
     delete_branch: bool,
 ) -> Result<()> {
-    blocking(move || crate::pulls::merge_pull_request(&target, method, delete_branch)).await
+    blocking(move || crate::pulls::merge_pull_request(&target, method, &head_sha, delete_branch))
+        .await
 }
 
 #[tauri::command]

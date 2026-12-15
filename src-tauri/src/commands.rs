@@ -878,6 +878,77 @@ async fn publish_to_github(
 }
 
 #[tauri::command]
+async fn list_pull_requests(force: bool) -> Result<crate::pulls::PullList> {
+    blocking(move || crate::pulls::list_pull_requests(force)).await
+}
+
+#[tauri::command]
+async fn pull_request_details(
+    target: crate::pulls::PullTarget,
+    head_sha: String,
+    with_runs: bool,
+) -> Result<crate::pulls::PullDetails> {
+    blocking(move || crate::pulls::pull_request_details(&target, &head_sha, with_runs)).await
+}
+
+#[tauri::command]
+async fn merge_pull_request(
+    target: crate::pulls::PullTarget,
+    method: crate::pulls::MergeMethod,
+    head_sha: String,
+    delete_branch: bool,
+) -> Result<()> {
+    blocking(move || crate::pulls::merge_pull_request(&target, method, &head_sha, delete_branch))
+        .await
+}
+
+#[tauri::command]
+async fn approve_pull_request_runs(
+    target: crate::pulls::PullTarget,
+    run_ids: Vec<u64>,
+) -> Result<()> {
+    blocking(move || crate::pulls::approve_pull_request_runs(&target, &run_ids)).await
+}
+
+#[tauri::command]
+async fn close_pull_request(target: crate::pulls::PullTarget) -> Result<()> {
+    blocking(move || crate::pulls::close_pull_request(&target)).await
+}
+
+#[tauri::command]
+async fn known_github_repos(
+    config: State<'_, Arc<ConfigManager>>,
+) -> Result<Vec<crate::pulls::LocalGithubRepo>> {
+    let config = Arc::clone(&config);
+    blocking(move || {
+        let config = config.get_config()?;
+        Ok(crate::pulls::local_github_repos(
+            config
+                .tabs
+                .into_iter()
+                .map(|tab| tab.path)
+                .chain(config.repos.into_iter().map(|repo| repo.path)),
+        ))
+    })
+    .await
+}
+
+#[tauri::command]
+fn open_github_url(url: String) -> Result<()> {
+    crate::pulls::validate_github_url(&url)?;
+    crate::terminal::open_url(&url)
+}
+
+#[tauri::command]
+async fn set_pulls_open_repos_only(
+    config: State<'_, Arc<ConfigManager>>,
+    enabled: bool,
+) -> Result<()> {
+    let config = Arc::clone(&config);
+    blocking(move || config.set_pulls_open_repos_only(enabled)).await
+}
+
+#[tauri::command]
 async fn set_column_widths(
     config: State<'_, Arc<ConfigManager>>,
     sidebar_width: u32,
@@ -1854,6 +1925,14 @@ pub fn run() {
             clone_github_repository,
             create_and_clone_github_repository,
             publish_to_github,
+            list_pull_requests,
+            pull_request_details,
+            merge_pull_request,
+            approve_pull_request_runs,
+            close_pull_request,
+            known_github_repos,
+            open_github_url,
+            set_pulls_open_repos_only,
             set_column_widths,
             set_refs_width,
             get_launch_suggestion,

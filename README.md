@@ -132,6 +132,16 @@ existing local repository and pushes its current branch. Gitreal never reads,
 stores, or passes around your GitHub token; GitHub authentication stays inside
 the `gh` CLI.
 
+The pinned **Pull requests** tab lists your open pull requests across GitHub,
+grouped by what they need next: ones you opened, are assigned to or asked to
+review, and ones in your own repositories. From there you can open one on
+GitHub, open its repository in Gitreal, or check out its branch. You can also
+merge it, approve workflow runs that wait for approval, or close it, each after
+a confirmation. Merging and approving point out changed files that affect CI,
+installs or builds; set the patterns with `pulls_risk_red` and `pulls_risk_amber`
+in the configuration file. The list
+refreshes only while the tab is open and the window is focused.
+
 ### Terminals and project commands
 
 Press **Ctrl+`** to show or hide the built-in terminal. The **🚀 Launch** button

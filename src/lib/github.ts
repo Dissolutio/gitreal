@@ -1,5 +1,6 @@
 import type { GithubRepo, GithubRepoList, KnownRepo } from "./api";
 
+export const GITHUB_SETUP_HINT = "Install `gh` (see README) and run `gh auth login`.";
 export const GITHUB_REPO_CACHE_TTL = 10 * 60 * 1000;
 let cachedGithubRepos: GithubRepoList | null = null;
 

@@ -1,0 +1,611 @@
+{
+ "data": {
+  "viewer": {
+   "login": "octo-dev"
+  },
+  "authored": {
+   "issueCount": 3,
+   "nodes": [
+    {
+     "id": "PR_test101",
+     "number": 101,
+     "title": "Fix widget spacing",
+     "url": "https://github.com/octo-dev/widgets/pull/101",
+     "isDraft": false,
+     "updatedAt": "2026-01-20T12:00:00Z",
+     "additions": 120,
+     "deletions": 7,
+     "author": {
+      "__typename": "Bot",
+      "login": "copilot-swe-agent"
+     },
+     "headRefName": "copilot/fix-widgets",
+     "headRefOid": "0000000000000000000000000000000000000065",
+     "baseRefName": "main",
+     "isCrossRepository": false,
+     "repository": {
+      "nameWithOwner": "octo-dev/widgets",
+      "url": "https://github.com/octo-dev/widgets",
+      "viewerPermission": "ADMIN",
+      "mergeCommitAllowed": true,
+      "squashMergeAllowed": true,
+      "rebaseMergeAllowed": true
+     },
+     "labels": {
+      "nodes": [
+       {
+        "name": "bug",
+        "color": "d73a4a"
+       }
+      ]
+     },
+     "reviewDecision": "REVIEW_REQUIRED",
+     "mergeable": "MERGEABLE",
+     "commits": {
+      "nodes": [
+       {
+        "commit": {
+         "statusCheckRollup": {
+          "state": "SUCCESS",
+          "contexts": {
+           "nodes": [
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "COMPLETED",
+             "conclusion": "SUCCESS"
+            },
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "COMPLETED",
+             "conclusion": "NEUTRAL"
+            },
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "COMPLETED",
+             "conclusion": "SKIPPED"
+            },
+            {
+             "__typename": "StatusContext",
+             "context": "ci/status",
+             "state": "SUCCESS"
+            }
+           ]
+          }
+         }
+        }
+       }
+      ]
+     },
+     "viewerCanClose": true
+    },
+    {
+     "id": "PR_test102",
+     "number": 102,
+     "title": "Add gadget support",
+     "url": "https://github.com/octo-dev/widgets/pull/102",
+     "isDraft": false,
+     "updatedAt": "2026-01-19T12:00:00Z",
+     "additions": 10,
+     "deletions": 2,
+     "author": {
+      "__typename": "User",
+      "login": "octo-dev"
+     },
+     "headRefName": "feat/gadgets",
+     "headRefOid": "0000000000000000000000000000000000000066",
+     "baseRefName": "main",
+     "isCrossRepository": false,
+     "repository": {
+      "nameWithOwner": "octo-dev/widgets",
+      "url": "https://github.com/octo-dev/widgets",
+      "viewerPermission": "ADMIN",
+      "mergeCommitAllowed": true,
+      "squashMergeAllowed": true,
+      "rebaseMergeAllowed": true
+     },
+     "labels": {
+      "nodes": []
+     },
+     "reviewDecision": null,
+     "mergeable": "MERGEABLE",
+     "commits": {
+      "nodes": [
+       {
+        "commit": {
+         "statusCheckRollup": {
+          "state": "PENDING",
+          "contexts": {
+           "nodes": [
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "QUEUED",
+             "conclusion": null
+            },
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "IN_PROGRESS",
+             "conclusion": null
+            },
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "WAITING",
+             "conclusion": null
+            },
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "PENDING",
+             "conclusion": null
+            },
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "REQUESTED",
+             "conclusion": null
+            },
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "COMPLETED",
+             "conclusion": "SUCCESS"
+            },
+            {
+             "__typename": "StatusContext",
+             "context": "ci/status",
+             "state": "PENDING"
+            },
+            {
+             "__typename": "StatusContext",
+             "context": "ci/status",
+             "state": "EXPECTED"
+            }
+           ]
+          }
+         }
+        }
+       }
+      ]
+     },
+     "viewerCanClose": true
+    },
+    {
+     "id": "PR_test104",
+     "number": 104,
+     "title": "WIP: new parser",
+     "url": "https://github.com/octo-dev/widgets/pull/104",
+     "isDraft": true,
+     "updatedAt": "2026-01-17T12:00:00Z",
+     "additions": 10,
+     "deletions": 2,
+     "author": {
+      "__typename": "User",
+      "login": "octo-dev"
+     },
+     "headRefName": "wip/parser",
+     "headRefOid": "0000000000000000000000000000000000000068",
+     "baseRefName": "main",
+     "isCrossRepository": false,
+     "repository": {
+      "nameWithOwner": "octo-dev/widgets",
+      "url": "https://github.com/octo-dev/widgets",
+      "viewerPermission": "ADMIN",
+      "mergeCommitAllowed": true,
+      "squashMergeAllowed": true,
+      "rebaseMergeAllowed": true
+     },
+     "labels": {
+      "nodes": []
+     },
+     "reviewDecision": null,
+     "mergeable": "UNKNOWN",
+     "commits": {
+      "nodes": [
+       {
+        "commit": {
+         "statusCheckRollup": null
+        }
+       }
+      ]
+     },
+     "viewerCanClose": true
+    }
+   ]
+  },
+  "reviewing": {
+   "issueCount": 2,
+   "nodes": [
+    {
+     "id": "PR_test103",
+     "number": 103,
+     "title": "Update the docs",
+     "url": "https://github.com/octo-org/docs/pull/103",
+     "isDraft": false,
+     "updatedAt": "2026-01-18T12:00:00Z",
+     "additions": 10,
+     "deletions": 2,
+     "author": null,
+     "headRefName": "patch-1",
+     "headRefOid": "0000000000000000000000000000000000000067",
+     "baseRefName": "main",
+     "isCrossRepository": true,
+     "repository": {
+      "nameWithOwner": "octo-org/docs",
+      "url": "https://github.com/octo-org/docs",
+      "viewerPermission": "READ",
+      "mergeCommitAllowed": false,
+      "squashMergeAllowed": true,
+      "rebaseMergeAllowed": false
+     },
+     "labels": {
+      "nodes": []
+     },
+     "reviewDecision": "CHANGES_REQUESTED",
+     "mergeable": "CONFLICTING",
+     "commits": {
+      "nodes": [
+       {
+        "commit": {
+         "statusCheckRollup": {
+          "state": "FAILURE",
+          "contexts": {
+           "nodes": [
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "COMPLETED",
+             "conclusion": "FAILURE"
+            },
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "COMPLETED",
+             "conclusion": "TIMED_OUT"
+            },
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "COMPLETED",
+             "conclusion": "CANCELLED"
+            },
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "COMPLETED",
+             "conclusion": "STARTUP_FAILURE"
+            },
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "COMPLETED",
+             "conclusion": "STALE"
+            },
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "COMPLETED",
+             "conclusion": "ACTION_REQUIRED"
+            },
+            {
+             "__typename": "StatusContext",
+             "context": "ci/status",
+             "state": "ERROR"
+            },
+            {
+             "__typename": "StatusContext",
+             "context": "ci/status",
+             "state": "FAILURE"
+            }
+           ]
+          }
+         }
+        }
+       }
+      ]
+     },
+     "viewerCanClose": false
+    },
+    null
+   ]
+  },
+  "assigned": {
+   "issueCount": 1,
+   "nodes": [
+    {
+     "id": "PR_test101",
+     "number": 101,
+     "title": "Fix widget spacing",
+     "url": "https://github.com/octo-dev/widgets/pull/101",
+     "isDraft": false,
+     "updatedAt": "2026-01-20T12:00:00Z",
+     "additions": 120,
+     "deletions": 7,
+     "author": {
+      "__typename": "Bot",
+      "login": "copilot-swe-agent"
+     },
+     "headRefName": "copilot/fix-widgets",
+     "headRefOid": "0000000000000000000000000000000000000065",
+     "baseRefName": "main",
+     "isCrossRepository": false,
+     "repository": {
+      "nameWithOwner": "octo-dev/widgets",
+      "url": "https://github.com/octo-dev/widgets",
+      "viewerPermission": "ADMIN",
+      "mergeCommitAllowed": true,
+      "squashMergeAllowed": true,
+      "rebaseMergeAllowed": true
+     },
+     "labels": {
+      "nodes": [
+       {
+        "name": "bug",
+        "color": "d73a4a"
+       }
+      ]
+     },
+     "reviewDecision": "REVIEW_REQUIRED",
+     "mergeable": "MERGEABLE",
+     "commits": {
+      "nodes": [
+       {
+        "commit": {
+         "statusCheckRollup": {
+          "state": "SUCCESS",
+          "contexts": {
+           "nodes": [
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "COMPLETED",
+             "conclusion": "SUCCESS"
+            },
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "COMPLETED",
+             "conclusion": "NEUTRAL"
+            },
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "COMPLETED",
+             "conclusion": "SKIPPED"
+            },
+            {
+             "__typename": "StatusContext",
+             "context": "ci/status",
+             "state": "SUCCESS"
+            }
+           ]
+          }
+         }
+        }
+       }
+      ]
+     },
+     "viewerCanClose": true
+    }
+   ]
+  },
+  "owned": {
+   "issueCount": 36,
+   "nodes": [
+    {
+     "id": "PR_test105",
+     "number": 105,
+     "title": "Bump left-pad",
+     "url": "https://github.com/octo-dev/gizmos/pull/105",
+     "isDraft": false,
+     "updatedAt": "2026-01-16T12:00:00Z",
+     "additions": 10,
+     "deletions": 2,
+     "author": {
+      "__typename": "Bot",
+      "login": "dependabot"
+     },
+     "headRefName": "dependabot/left-pad",
+     "headRefOid": "0000000000000000000000000000000000000069",
+     "baseRefName": "main",
+     "isCrossRepository": false,
+     "repository": {
+      "nameWithOwner": "octo-dev/gizmos",
+      "url": "https://github.com/octo-dev/gizmos",
+      "viewerPermission": "ADMIN",
+      "mergeCommitAllowed": true,
+      "squashMergeAllowed": true,
+      "rebaseMergeAllowed": true
+     },
+     "labels": {
+      "nodes": []
+     },
+     "reviewDecision": null,
+     "mergeable": "MERGEABLE",
+     "commits": {
+      "nodes": [
+       {
+        "commit": {
+         "statusCheckRollup": null
+        }
+       }
+      ]
+     },
+     "viewerCanClose": true
+    },
+    {
+     "id": "PR_test101",
+     "number": 101,
+     "title": "Fix widget spacing",
+     "url": "https://github.com/octo-dev/widgets/pull/101",
+     "isDraft": false,
+     "updatedAt": "2026-01-20T12:00:00Z",
+     "additions": 120,
+     "deletions": 7,
+     "author": {
+      "__typename": "Bot",
+      "login": "copilot-swe-agent"
+     },
+     "headRefName": "copilot/fix-widgets",
+     "headRefOid": "0000000000000000000000000000000000000065",
+     "baseRefName": "main",
+     "isCrossRepository": false,
+     "repository": {
+      "nameWithOwner": "octo-dev/widgets",
+      "url": "https://github.com/octo-dev/widgets",
+      "viewerPermission": "ADMIN",
+      "mergeCommitAllowed": true,
+      "squashMergeAllowed": true,
+      "rebaseMergeAllowed": true
+     },
+     "labels": {
+      "nodes": [
+       {
+        "name": "bug",
+        "color": "d73a4a"
+       }
+      ]
+     },
+     "reviewDecision": "REVIEW_REQUIRED",
+     "mergeable": "MERGEABLE",
+     "commits": {
+      "nodes": [
+       {
+        "commit": {
+         "statusCheckRollup": {
+          "state": "SUCCESS",
+          "contexts": {
+           "nodes": [
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "COMPLETED",
+             "conclusion": "SUCCESS"
+            },
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "COMPLETED",
+             "conclusion": "NEUTRAL"
+            },
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "COMPLETED",
+             "conclusion": "SKIPPED"
+            },
+            {
+             "__typename": "StatusContext",
+             "context": "ci/status",
+             "state": "SUCCESS"
+            }
+           ]
+          }
+         }
+        }
+       }
+      ]
+     },
+     "viewerCanClose": true
+    },
+    {
+     "id": "PR_test102",
+     "number": 102,
+     "title": "Add gadget support",
+     "url": "https://github.com/octo-dev/widgets/pull/102",
+     "isDraft": false,
+     "updatedAt": "2026-01-19T12:00:00Z",
+     "additions": 10,
+     "deletions": 2,
+     "author": {
+      "__typename": "User",
+      "login": "octo-dev"
+     },
+     "headRefName": "feat/gadgets",
+     "headRefOid": "0000000000000000000000000000000000000066",
+     "baseRefName": "main",
+     "isCrossRepository": false,
+     "repository": {
+      "nameWithOwner": "octo-dev/widgets",
+      "url": "https://github.com/octo-dev/widgets",
+      "viewerPermission": "ADMIN",
+      "mergeCommitAllowed": true,
+      "squashMergeAllowed": true,
+      "rebaseMergeAllowed": true
+     },
+     "labels": {
+      "nodes": []
+     },
+     "reviewDecision": null,
+     "mergeable": "MERGEABLE",
+     "commits": {
+      "nodes": [
+       {
+        "commit": {
+         "statusCheckRollup": {
+          "state": "PENDING",
+          "contexts": {
+           "nodes": [
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "QUEUED",
+             "conclusion": null
+            },
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "IN_PROGRESS",
+             "conclusion": null
+            },
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "WAITING",
+             "conclusion": null
+            },
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "PENDING",
+             "conclusion": null
+            },
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "REQUESTED",
+             "conclusion": null
+            },
+            {
+             "__typename": "CheckRun",
+             "name": "build",
+             "status": "COMPLETED",
+             "conclusion": "SUCCESS"
+            },
+            {
+             "__typename": "StatusContext",
+             "context": "ci/status",
+             "state": "PENDING"
+            },
+            {
+             "__typename": "StatusContext",
+             "context": "ci/status",
+             "state": "EXPECTED"
+            }
+           ]
+          }
+         }
+        }
+       }
+      ]
+     },
+     "viewerCanClose": true
+    }
+   ]
+  }
+ }
+}

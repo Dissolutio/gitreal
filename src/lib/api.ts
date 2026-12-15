@@ -15,6 +15,8 @@ export interface AppConfig {
   auto_fetch: boolean;
   confirm_discard_single: boolean;
   pulls_open_repos_only: boolean;
+  pulls_risk_red: string[];
+  pulls_risk_amber: string[];
   auto_fetch_interval_minutes: number;
   launch_commands?: Record<string, string>;
   launch_modes?: Record<string, "builtin" | "external">;
@@ -42,6 +44,7 @@ export interface GithubRepoList { repos: GithubRepo[]; cached_at: number }
 export interface GithubChoices { owners: string[]; gitignore_templates: string[]; licenses: string[] }
 export interface CloneDestination { path: string; exists: boolean; same_repo: boolean }
 export interface PullChecks { total: number; passed: number; pending: number; failed: number; action_required: number }
+export type MergeMethod = "merge" | "squash" | "rebase";
 export interface PullRequest {
   id: string;
   number: number;
@@ -62,8 +65,19 @@ export interface PullRequest {
   mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
   checks: PullChecks;
   approval_run_ids: number[];
+  author_is_bot: boolean;
+  can_write: boolean;
+  can_close: boolean;
+  merge_methods: MergeMethod[];
 }
-export interface PullList { pulls: PullRequest[]; not_shown: number; warning: string | null }
+export interface PullTarget { url: string; repo: string; number: number }
+export interface PullDetails {
+  files: string[];
+  files_truncated: boolean;
+  files_error: string | null;
+  run_ids: number[];
+}
+export interface PullList { pulls: PullRequest[]; not_shown: number; warning: string | null; viewer: string | null }
 export interface LocalGithubRepo { path: string; repo: string; remote: string }
 export interface RefInfo {
   name: string;
@@ -342,6 +356,13 @@ export const api = {
     repoId, owner, name, description, private: privateRepo,
   }),
   pullRequests: (force: boolean) => call<PullList>("list_pull_requests", { force }),
+  pullDetails: (target: PullTarget, headSha: string, withRuns: boolean) =>
+    call<PullDetails>("pull_request_details", { target, headSha, withRuns }),
+  mergePull: (target: PullTarget, method: MergeMethod, headSha: string, deleteBranch: boolean) =>
+    call<void>("merge_pull_request", { target, method, headSha, deleteBranch }),
+  approvePullRuns: (target: PullTarget, runIds: number[]) =>
+    call<void>("approve_pull_request_runs", { target, runIds }),
+  closePull: (target: PullTarget) => call<void>("close_pull_request", { target }),
   knownGithubRepos: () => call<LocalGithubRepo[]>("known_github_repos", {}),
   openGithubUrl: (url: string) => call<void>("open_github_url", { url }),
   setPullsOpenReposOnly: (enabled: boolean) => call<void>("set_pulls_open_repos_only", { enabled }),

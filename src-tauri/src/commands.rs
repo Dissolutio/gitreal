@@ -883,6 +883,39 @@ async fn list_pull_requests(force: bool) -> Result<crate::pulls::PullList> {
 }
 
 #[tauri::command]
+async fn pull_request_details(
+    target: crate::pulls::PullTarget,
+    head_sha: String,
+    with_runs: bool,
+) -> Result<crate::pulls::PullDetails> {
+    blocking(move || crate::pulls::pull_request_details(&target, &head_sha, with_runs)).await
+}
+
+#[tauri::command]
+async fn merge_pull_request(
+    target: crate::pulls::PullTarget,
+    method: crate::pulls::MergeMethod,
+    head_sha: String,
+    delete_branch: bool,
+) -> Result<()> {
+    blocking(move || crate::pulls::merge_pull_request(&target, method, &head_sha, delete_branch))
+        .await
+}
+
+#[tauri::command]
+async fn approve_pull_request_runs(
+    target: crate::pulls::PullTarget,
+    run_ids: Vec<u64>,
+) -> Result<()> {
+    blocking(move || crate::pulls::approve_pull_request_runs(&target, &run_ids)).await
+}
+
+#[tauri::command]
+async fn close_pull_request(target: crate::pulls::PullTarget) -> Result<()> {
+    blocking(move || crate::pulls::close_pull_request(&target)).await
+}
+
+#[tauri::command]
 async fn known_github_repos(
     config: State<'_, Arc<ConfigManager>>,
 ) -> Result<Vec<crate::pulls::LocalGithubRepo>> {
@@ -1893,6 +1926,10 @@ pub fn run() {
             create_and_clone_github_repository,
             publish_to_github,
             list_pull_requests,
+            pull_request_details,
+            merge_pull_request,
+            approve_pull_request_runs,
+            close_pull_request,
             known_github_repos,
             open_github_url,
             set_pulls_open_repos_only,

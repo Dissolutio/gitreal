@@ -80,6 +80,27 @@ describe("pull request refresher", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("refreshes again when something changed during a refresh", async () => {
+    let finish = (_delay: number) => {};
+    const run = vi.fn(() => new Promise<number>(resolve => { finish = resolve; }));
+    const refresher = createRefresher(run);
+    refresher.setActive(true);
+    await vi.advanceTimersByTimeAsync(0);
+    refresher.expire();
+    finish(REFRESH_MS);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(run).toHaveBeenCalledTimes(1);
+    void refresher.refresh();
+    refresher.expire(true);
+    expect(run).toHaveBeenCalledTimes(2);
+    finish(REFRESH_MS);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(run).toHaveBeenCalledTimes(3);
+    finish(REFRESH_MS);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(run).toHaveBeenCalledTimes(3);
+  });
+
   it("stays idle when a refresh ends after the page was left", async () => {
     let finish = (_delay: number) => {};
     const refresher = createRefresher(() => new Promise<number>(resolve => { finish = resolve; }));

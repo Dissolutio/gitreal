@@ -1,7 +1,9 @@
 <script module lang="ts">
   import { api, nativeError, type LocalGithubRepo, type NativeError, type PullList } from "./lib/api";
-  import { pullGroup, type PullGroup } from "./lib/pulls";
+  import { approvalOf, awaitsCi, type Approvals, type PullGroup } from "./lib/pulls";
   import { CI_REFRESH_MS, createRefresher, REFRESH_MS } from "./lib/pullsRefresh";
+
+  import type { PullDialogState } from "./PullDialog.svelte";
 
   // Kept while the tab is closed so reopening it shows the last list at once.
   const page = $state({
@@ -13,15 +15,24 @@
     search: "",
     labels: [] as string[],
     collapsed: {} as Partial<Record<PullGroup, boolean>>,
+    approvals: {} as Approvals,
+    // Here so that the result of an action is not lost by leaving the tab.
+    dialog: null as PullDialogState | null,
   });
 
   const refresher = createRefresher(async force => {
     page.refreshing = true;
     try {
-      page.list = await api.pullRequests(force);
-      page.updatedAt = Date.now();
+      const list = await api.pullRequests(force);
+      const { pulls } = list;
+      const now = Date.now();
+      page.list = list;
+      page.updatedAt = now;
+      for (const id of Object.keys(page.approvals)) {
+        if (!pulls.some(pull => pull.id === id)) delete page.approvals[id];
+      }
       page.failure = null;
-      return page.list.pulls.some(pull => pullGroup(pull) === "waiting") ? CI_REFRESH_MS : REFRESH_MS;
+      return pulls.some(pull => awaitsCi(pull, page.approvals, now)) ? CI_REFRESH_MS : REFRESH_MS;
     } catch (failure) {
       page.failure = nativeError(failure);
       return REFRESH_MS;
@@ -34,29 +45,33 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import ContextMenu from "./ContextMenu.svelte";
-  import type { PullRequest, Repository } from "./lib/api";
+  import PullDialog from "./PullDialog.svelte";
+  import type { MergeMethod, PullRequest, Repository } from "./lib/api";
   import { safeRefLabel } from "./lib/display";
   import { GITHUB_SETUP_HINT } from "./lib/github";
   import {
     authorName, checksSummary, filterPulls, groupPulls, isGithubUrl, labelChoices, labelColor,
-    localRepoFor, PULL_GROUPS, pullMenuItems, updatedLabel,
+    localRepoFor, mainAction, PULL_GROUPS, pullMenuItems, riskyFiles, updatedLabel,
   } from "./lib/pulls";
   import { formatRelativeDate } from "./lib/stashes";
 
-  let { windowVisible, openPaths, onOpenRepo, onClone, onOperationError }: {
+  let { windowVisible, openPaths, onOpenRepo, onFetchRepo, onClone, onOperationError }: {
     windowVisible: boolean;
     openPaths: string[];
     /** Focuses or opens the repository's tab; rejects when it cannot be opened. */
     onOpenRepo: (path: string) => Promise<Repository>;
+    /** Queues a fetch, also for a known repository that has no tab. */
+    onFetchRepo: (path: string, remote: string) => void;
     onClone: (repo: string) => void;
     onOperationError: (repo: Repository, kind: string, label: string, failure: unknown) => void;
   } = $props();
 
   type Row =
     | { key: string; top: number; height: number; group: (typeof PULL_GROUPS)[number]; count: number }
-    | { key: string; top: number; height: number; pull: PullRequest };
+    | { key: string; top: number; height: number; pull: PullRequest; main: ReturnType<typeof mainAction> };
   const GROUP_HEIGHT = 38;
   const PULL_HEIGHT = 54;
+  const mainLabels = { merge: "Merge…", approve: "Approve and run…", open: "Open on GitHub" };
   const OVERSCAN = 300;
 
   let focused = $state(document.hasFocus());
@@ -80,7 +95,7 @@
     repos: page.openReposOnly ? openRepos : null,
   }));
   const layout = $derived.by(() => {
-    const groups = groupPulls(shown);
+    const groups = groupPulls(shown, page.approvals, page.updatedAt);
     const rows: Row[] = [];
     let top = 0;
     for (const group of PULL_GROUPS) {
@@ -90,7 +105,7 @@
       top += GROUP_HEIGHT;
       if (page.collapsed[group.id]) continue;
       for (const pull of items) {
-        rows.push({ key: pull.id, top, height: PULL_HEIGHT, pull });
+        rows.push({ key: pull.id, top, height: PULL_HEIGHT, pull, main: mainAction(pull, group.id) });
         top += PULL_HEIGHT;
       }
     }
@@ -123,6 +138,7 @@
     observer.observe(listElement);
     return () => {
       observer.disconnect();
+      if (!page.dialog?.busy) page.dialog = null;
       refresher.setActive(false);
     };
   });
@@ -164,12 +180,77 @@
     }
   }
 
+  async function openDialog(kind: PullDialogState["kind"], pull: PullRequest) {
+    actionError = "";
+    page.dialog = {
+      kind, pull,
+      loading: kind !== "close", details: null, risks: { red: [], amber: [] }, loadError: "", stale: false,
+      busy: false, error: "",
+    };
+    if (kind === "close") return;
+    const dialog = page.dialog;
+    try {
+      const [config, details] = await Promise.all([
+        api.config(),
+        api.pullDetails(target(pull), pull.head_sha, kind === "approve"),
+      ]);
+      dialog.risks = riskyFiles(details.files, config.pulls_risk_red, config.pulls_risk_amber);
+      dialog.details = details;
+      if (kind === "approve" && !details.run_ids.length) refresher.expire(true);
+    } catch (failure) {
+      const { code, message } = nativeError(failure);
+      dialog.loadError = code === "pull_request_changed" ? `${message}. Close this and try again.` : `The pull request could not be checked: ${message}`;
+      dialog.stale = code === "pull_request_changed";
+      if (dialog.stale) refresher.expire(true);
+    } finally {
+      dialog.loading = false;
+    }
+  }
+
+  function target({ url, repo, number }: PullRequest) {
+    return { url, repo, number };
+  }
+
+  async function confirmDialog(method: MergeMethod, deleteBranch: boolean) {
+    const dialog = page.dialog;
+    if (!dialog || dialog.busy) return;
+    const { kind, pull } = dialog;
+    dialog.busy = true;
+    dialog.error = "";
+    try {
+      if (kind === "merge") {
+        // The commit whose files the dialog showed; GitHub refuses if the branch moved.
+        await api.mergePull(target(pull), method, pull.head_sha, deleteBranch);
+        const local = localRepoFor(pull, locals, openPaths);
+        if (local) onFetchRepo(local.path, local.remote);
+      } else if (kind === "approve") {
+        await api.approvePullRuns(target(pull), dialog.details?.run_ids ?? []);
+        page.approvals[pull.id] = approvalOf(pull, Date.now());
+      } else {
+        await api.closePull(target(pull));
+      }
+      page.dialog = null;
+    } catch (failure) {
+      dialog.error = nativeError(failure).message;
+    } finally {
+      dialog.busy = false;
+      // Also after a failure: it may have gone through in part.
+      refresher.expire(true);
+    }
+  }
+
+  function runMain(action: ReturnType<typeof mainAction>, pull: PullRequest) {
+    if (action === "open") void openUrl(pull.url);
+    else void openDialog(action, pull);
+  }
+
   function selectMenuItem(id: string) {
     const pull = menu?.pull;
     menu = null;
     if (!pull) return;
     const local = localRepoFor(pull, locals, openPaths);
-    if (id === "open") void openUrl(pull.url);
+    if (id === "merge" || id === "approve" || id === "close") void openDialog(id, pull);
+    else if (id === "open") void openUrl(pull.url);
     else if (id === "review") void openUrl(`${pull.url}/files`);
     else if (id === "gitreal" && local) void openLocal(local);
     else if (id === "gitreal") onClone(pull.repo);
@@ -191,7 +272,7 @@
 />
 <svelte:document onvisibilitychange={() => { documentVisible = document.visibilityState === "visible"; }} />
 
-<main class="pulls-page" aria-label="Pull requests">
+<main class="pulls-page" aria-label="Pull requests" inert={!!page.dialog}>
   <div class="pulls-toolbar">
     <label class="filter pulls-search"><span aria-hidden="true">⌕</span>
       <input aria-label="Filter pull requests" placeholder="Filter by title, number, repository or branch…" bind:value={page.search} />
@@ -273,7 +354,7 @@
                 </div>
               {/if}
               <div class="actions">
-                <button onclick={() => { void openUrl(pull.url); }}>Open on GitHub</button>
+                <button class:main={row.main !== "open"} onclick={() => runMain(row.main, pull)}>{mainLabels[row.main]}</button>
                 <button aria-label={`More actions for #${pull.number}`} aria-haspopup="menu" aria-expanded={menu?.pull.id === pull.id}
                   onpointerdown={(event) => { if (menu?.pull.id === pull.id) event.stopPropagation(); }}
                   onclick={(event) => toggleMenu(event, pull)}>⌄</button>
@@ -284,7 +365,7 @@
       {/each}
     </div>
     {#if page.list?.not_shown}
-      <p class="cut">GitHub returns at most 50 results per search, so {page.list.not_shown} older pull request{page.list.not_shown === 1 ? " is" : "s are"} not shown.</p>
+      <p class="cut">GitHub returns at most 100 results per search, so {page.list.not_shown} older pull request{page.list.not_shown === 1 ? " is" : "s are"} not shown.</p>
     {/if}
   </div>
 </main>
@@ -293,6 +374,12 @@
   <ContextMenu x={menu.x} y={menu.y} label="Pull request actions"
     items={pullMenuItems(menu.pull, localRepoFor(menu.pull, locals, openPaths))}
     onSelect={selectMenuItem} onClose={() => { menu = null; }} />
+{/if}
+
+{#if page.dialog}
+  {@const { pull } = page.dialog}
+  <PullDialog dialog={page.dialog} viewer={page.list?.viewer ?? null} onConfirm={(method, deleteBranch) => { void confirmDialog(method, deleteBranch); }}
+    onCancel={() => { page.dialog = null; }} onOpenChecks={() => { void openUrl(`${pull.url}/checks`); }} />
 {/if}
 
 <style>
@@ -337,5 +424,6 @@
   .bar > span { display: block; height: 100%; background: #e0b96a; }
   .actions { display: flex; flex: none; border: 1px solid #343b49; border-radius: 5px; }
   .actions button { height: 28px; padding: 0 10px; color: #c4cbd7; }
+  .actions .main { color: #98e5cb; }
   .actions button + button { padding: 0 8px; border-left: 1px solid #343b49; border-radius: 0 4px 4px 0; }
 </style>

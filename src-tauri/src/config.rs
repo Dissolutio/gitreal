@@ -15,6 +15,8 @@ use std::{
 const CONFIG_VERSION: u32 = 1;
 const MAX_KNOWN_REPOS: usize = 50;
 const MAX_TABS: usize = 16;
+const MAX_RISK_PATTERNS: usize = 200;
+const MAX_RISK_PATTERN_LENGTH: usize = 200;
 const MIN_SIDEBAR_WIDTH: u32 = 160;
 const MAX_SIDEBAR_WIDTH: u32 = 480;
 const MIN_DETAILS_WIDTH: u32 = 250;
@@ -78,6 +80,41 @@ fn default_confirm_discard_single() -> bool {
     true
 }
 
+fn default_pulls_risk_red() -> Vec<String> {
+    [
+        ".github/workflows/**",
+        ".github/actions/**",
+        "scripts/**",
+        "Makefile",
+        "justfile",
+        ".npmrc",
+        ".cargo/config.toml",
+        "**/tauri.conf.json",
+        "**/capabilities/**",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+fn default_pulls_risk_amber() -> Vec<String> {
+    [
+        "package.json",
+        "**/package.json",
+        "pnpm-lock.yaml",
+        "package-lock.json",
+        "yarn.lock",
+        "**/Cargo.toml",
+        "**/Cargo.lock",
+        "**/build.rs",
+        "rust-toolchain.toml",
+        "*.config.js",
+        "*.config.ts",
+        "*.config.mjs",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
 fn default_auto_fetch_interval_minutes() -> u32 {
     crate::repo::auto_fetch::DEFAULT_INTERVAL_MINUTES
 }
@@ -120,6 +157,12 @@ pub struct AppConfig {
     pub confirm_discard_single: bool,
     #[serde(default)]
     pub pulls_open_repos_only: bool,
+    /// Globs for files that change what CI runs or trusts.
+    #[serde(default = "default_pulls_risk_red")]
+    pub pulls_risk_red: Vec<String>,
+    /// Globs for files that change what runs during install or build.
+    #[serde(default = "default_pulls_risk_amber")]
+    pub pulls_risk_amber: Vec<String>,
     #[serde(
         default = "default_auto_fetch_interval_minutes",
         deserialize_with = "deserialize_auto_fetch_interval"
@@ -156,6 +199,8 @@ impl Default for AppConfig {
             auto_fetch: true,
             confirm_discard_single: true,
             pulls_open_repos_only: false,
+            pulls_risk_red: default_pulls_risk_red(),
+            pulls_risk_amber: default_pulls_risk_amber(),
             auto_fetch_interval_minutes: default_auto_fetch_interval_minutes(),
             launch_commands: HashMap::new(),
             launch_modes: HashMap::new(),
@@ -575,6 +620,8 @@ fn load_config(path: &Path) -> Result<AppConfig> {
             config.repos.truncate(MAX_KNOWN_REPOS);
             config.tabs.truncate(MAX_TABS);
             clamp_loaded_column_widths(&mut config);
+            drop_invalid_patterns(&mut config.pulls_risk_red);
+            drop_invalid_patterns(&mut config.pulls_risk_amber);
             deduplicate_repos(&mut config);
             normalize_loaded_tabs(&mut config);
             Ok(config)
@@ -584,6 +631,19 @@ fn load_config(path: &Path) -> Result<AppConfig> {
             Ok(AppConfig::default())
         }
     }
+}
+
+fn drop_invalid_patterns(patterns: &mut Vec<String>) {
+    patterns.retain(|pattern| {
+        let valid = !pattern.is_empty()
+            && pattern.len() <= MAX_RISK_PATTERN_LENGTH
+            && !pattern.chars().any(char::is_control);
+        if !valid {
+            eprintln!("Gitreal ignored an invalid risky-file pattern in its configuration");
+        }
+        valid
+    });
+    patterns.truncate(MAX_RISK_PATTERNS);
 }
 
 fn clamp_loaded_column_widths(config: &mut AppConfig) {
@@ -753,6 +813,8 @@ mod tests {
             auto_fetch: false,
             confirm_discard_single: true,
             pulls_open_repos_only: true,
+            pulls_risk_red: vec!["ci/**".into()],
+            pulls_risk_amber: Vec::new(),
             auto_fetch_interval_minutes: 17,
             launch_commands: HashMap::from([("/repo/one".into(), "pnpm tauri dev".into())]),
             launch_modes: HashMap::from([("/repo/one".into(), "external".into())]),
@@ -799,6 +861,8 @@ mod tests {
         assert!(config.auto_fetch);
         assert!(config.confirm_discard_single);
         assert!(!config.pulls_open_repos_only);
+        assert_eq!(config.pulls_risk_red, default_pulls_risk_red());
+        assert_eq!(config.pulls_risk_amber, default_pulls_risk_amber());
         assert_eq!(config.auto_fetch_interval_minutes, 5);
         assert!(config.launch_commands.is_empty());
         assert!(config.launch_modes.is_empty());
@@ -822,6 +886,23 @@ mod tests {
         let config = load_config(&path).unwrap();
         assert_eq!(config.sidebar_width, Some(MAX_SIDEBAR_WIDTH));
         assert_eq!(config.details_width, Some(MIN_DETAILS_WIDTH));
+    }
+
+    #[test]
+    fn risk_patterns_are_validated_and_an_empty_list_is_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let long = "x".repeat(MAX_RISK_PATTERN_LENGTH + 1);
+        fs::write(
+            &path,
+            format!(
+                "version = 1\nrepos = []\ntabs = []\npulls_risk_red = []\npulls_risk_amber = [\"ok/**\", \"\", \"a\\nb\", \"{long}\"]"
+            ),
+        )
+        .unwrap();
+        let config = load_config(&path).unwrap();
+        assert!(config.pulls_risk_red.is_empty());
+        assert_eq!(config.pulls_risk_amber, ["ok/**"]);
     }
 
     #[test]

@@ -156,6 +156,8 @@
   const operationStates = new Map<string, { operation: OperationInfo | null; conflictedFiles: number }>();
   const pending = new Set<number>();
   const failed = new Set<number>();
+  /** Repositories opened without a tab, only for one fetch. */
+  const tablessRepos = new Map<string, string>();
   const openingTabs = new Map<number, Promise<void>>();
   const groups = [{ kind: "local", label: "Local", icon: "⑂" }, { kind: "remote", label: "Remote", icon: "◎" }, { kind: "tag", label: "Tags", icon: "◇" }];
   let initialized = false;
@@ -588,6 +590,24 @@
     const tab = tabs.find(item => item.tabId === id) ?? tabs.find(item => item.path === path);
     if (!tab?.repository) throw tab?.error;
     return tab.repository;
+  }
+
+  async function fetchFromPulls(path: string, remote: string) {
+    let repo = tabs.find(tab => tab.path === path)?.repository;
+    try {
+      if (!repo) {
+        repo = await api.open(path);
+        tablessRepos.set(repo.repo_id, repo.name);
+      }
+      await api.fetch(repo.repo_id, remote);
+    } catch (failure) {
+      if (repo) closeTabless(repo.repo_id);
+      showOperationError(repo ?? { repo_id: path, name: path } as Repository, "fetch", `Fetch ${remote}`, failure);
+    }
+  }
+
+  function closeTabless(repoId: string) {
+    if (tablessRepos.delete(repoId)) void api.close(repoId).catch(() => {});
   }
 
   function openRepositoryTab(tab: RepoTab, remember: boolean) {
@@ -1239,7 +1259,7 @@
   }
 
   function repositoryNameFor(repoId: string) {
-    return tabs.find(tab => tab.repository?.repo_id === repoId)?.name ?? repoId;
+    return tabs.find(tab => tab.repository?.repo_id === repoId)?.name ?? tablessRepos.get(repoId) ?? repoId;
   }
 
   function startJob(event: JobStartedEvent) {
@@ -1263,6 +1283,7 @@
       runningRepoIds = [...new Set(runningJobs.values())];
     }
     snackbarStore.jobFinished(event, repositoryNameFor(event.repo_id));
+    closeTabless(event.repo_id);
     if (event.kind === "discard" && event.ok && fileDiffSource?.kind === "worktree_unstaged") {
       const paths = Array.isArray(event.action?.payload?.paths)
         ? event.action.payload.paths.map(String)
@@ -2693,6 +2714,7 @@
         {windowVisible}
         openPaths={tabs.map(tab => tab.path)}
         onOpenRepo={openRepoFromPulls}
+        onFetchRepo={fetchFromPulls}
         onClone={(repo) => { cloneRepo = repo; githubDialogMode = "clone"; }}
         onOperationError={showOperationError}
       />

@@ -87,6 +87,7 @@ pub struct RefsResponse {
     pub stashes: Vec<StashInfo>,
     pub operation: Option<OperationInfo>,
     pub conflicted_files: usize,
+    pub stash_conflict: bool,
     pub generation: u64,
 }
 
@@ -96,6 +97,7 @@ pub struct WorktreeStatus {
     pub unstaged: Vec<FileChange>,
     pub untracked: Vec<FileChange>,
     pub conflicted: Vec<FileChange>,
+    pub conflicted_markers: bool,
     pub truncated: bool,
     pub generation: u64,
     #[serde(skip)]
@@ -120,6 +122,7 @@ pub struct StashInfo {
     pub index: usize,
     pub oid: String,
     pub message: String,
+    pub branch: Option<String>,
     pub base_oid: String,
     pub timestamp: i64,
 }

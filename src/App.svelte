@@ -53,6 +53,8 @@
   type MenuTarget = { kind: "ref"; ref: RefInfo } | { kind: "commit"; oid: string; isMergeCommit: boolean } | { kind: "stash"; stash: StashInfo } | { kind: "worktree"; file: FileChange; staged: boolean; paths: string[] };
   type DiscardConfirmation = { repoId: string; files: FileChange[]; all: boolean; truncated: boolean; dontAskAgain: boolean };
   type PromptState = { kind: "create" | "rename"; x: number; y: number; ref?: RefInfo; oid: string; name: string; checkout: boolean; message: string };
+  type StashTargetPrompt = { repoId: string; stash: StashInfo; action: "apply" | "pop"; name: string };
+  type StashContinuePrompt = { repoId: string; kind: string; target: string; label: string; name: string; selectionIntent?: SelectionIntent };
   type ColumnDrag = {
     column: ColumnName;
     pointerId: number;
@@ -83,6 +85,7 @@
   let selectedWorktreeFiles = $state<string[]>([]);
   let operation = $state<OperationInfo | null>(null);
   let conflictedFiles = $state(0);
+  let stashConflict = $state(false);
   let filter = $state("");
   let collapsed = $state<Record<string, boolean>>({});
   let opening = $state(false);
@@ -118,6 +121,10 @@
   let remoteCheckoutPrompt = $state<{ local: RefInfo; remote: RefInfo; x: number; y: number } | null>(null);
   let stashPopover = $state(false);
   let stashIncludeUntracked = $state(false);
+  let stashName = $state("");
+  let stashTargetPrompt = $state<StashTargetPrompt | null>(null);
+  let stashContinuePrompt = $state<StashContinuePrompt | null>(null);
+  let conflictBannerElement = $state<HTMLDivElement | null>(null);
   let runningRepoIds = $state<string[]>([]);
   let requestingRepoIds = $state<string[]>([]);
   let backgroundFetchingRepoIds = $state<string[]>([]);
@@ -163,7 +170,7 @@
   let amendRequest = 0;
   let cache = new PageCache<GraphRow>();
   const caches = new Map<string, PageCache<GraphRow>>();
-  const operationStates = new Map<string, { operation: OperationInfo | null; conflictedFiles: number }>();
+  const operationStates = new Map<string, { operation: OperationInfo | null; conflictedFiles: number; stashConflict: boolean }>();
   const pendingSelections = new Map<string, PendingSelection>();
   const pending = new Set<number>();
   const failed = new Set<number>();
@@ -185,6 +192,12 @@
     runningRepoIds.includes(repository.repo_id) || requestingRepoIds.includes(repository.repo_id)
   ));
   const activeRepoMutationsDisabled = $derived(activeRepoRunning || operation !== null);
+  const hasUnmergedConflicts = $derived(conflictedFiles > 0);
+  const conflictBannerMessage = $derived(
+    stashConflict
+      ? `Stash didn't apply cleanly: ${conflictedFiles} conflicted files`
+      : `Unresolved conflicts — ${conflictedFiles} conflicted files`,
+  );
   const currentBranch = $derived(refs.find(ref => ref.kind === "local" && ref.is_head)?.name ?? null);
   const wipSelected = $derived(selected === WIP_SELECTION);
   const changedFileCount = $derived(worktreeFileCount(worktreeStatus));
@@ -319,6 +332,7 @@
     const status = tab ? operationStates.get(tab.path) : undefined;
     operation = status?.operation ?? null;
     conflictedFiles = status?.conflictedFiles ?? 0;
+    stashConflict = status?.stashConflict ?? false;
     error = null;
     detailError = null;
     selected = tab?.selected ?? null;
@@ -677,6 +691,7 @@
       operationStates.set(next.path, {
         operation: loaded.operation,
         conflictedFiles: loaded.conflicted_files,
+        stashConflict: loaded.stash_conflict,
       });
       if (activePath === next.path) activateView(tab);
       if (activePath === next.path) scheduleWorktreeRefresh();
@@ -1227,9 +1242,11 @@
       stashes = result.stashes;
       operation = result.operation;
       conflictedFiles = result.conflicted_files;
+      stashConflict = result.stash_conflict;
       operationStates.set(repository.path, {
         operation: result.operation,
         conflictedFiles: result.conflicted_files,
+        stashConflict: result.stash_conflict,
       });
       generation = Math.max(event.generation, result.generation);
       const tab = tabs.find(item => item.repository?.repo_id === repoId);
@@ -2006,12 +2023,12 @@
     if (target.kind === "stash") {
       const { stash } = target;
       if (id === "stash-apply") {
-        await enqueueCustom("stash-apply", `Apply stash ${stash.index}`, repoId => api.stashApply(repoId, stash.index));
+        await runStashTarget(stash, "apply");
       } else if (id === "stash-pop-at") {
-        await enqueueCustom("stash-pop", `Pop stash ${stash.index}`, repoId => api.stashPopAt(repoId, stash.index));
+        await runStashTarget(stash, "pop");
       } else if (id === "stash-drop" && window.confirm(`Drop stash '${stash.message}'?`)) {
         await enqueueCustom("stash-drop", `Drop stash ${stash.index}`, repoId =>
-          api.stashDrop(repoId, stash.index, stash.oid),
+          api.stashDrop(repoId, stash.oid),
         );
       }
       return;
@@ -2026,31 +2043,35 @@
       } else if (id === "create-branch") {
         startInlinePrompt("create", target);
       } else if (id === "cherry-pick") {
-        await enqueueCustom("cherry-pick", `Cherry-pick ${target.oid.slice(0, 7)}`, repoId =>
-          api.cherryPick(repoId, target.oid),
-          false,
+        await runHistoryOperation(
+          "cherry-pick",
+          target.oid,
+          `Cherry-pick ${target.oid.slice(0, 7)}`,
+          repoId => api.cherryPick(repoId, target.oid),
           { kind: "head" },
         );
       } else if (id === "cherry-pick-no-commit") {
-        await enqueueCustom(
+        await runHistoryOperation(
           "cherry-pick-no-commit",
+          target.oid,
           `Cherry-pick changes from ${target.oid.slice(0, 7)}`,
           repoId => api.cherryPickNoCommit(repoId, target.oid),
-          false,
           { kind: "wip" },
         );
       } else if (id === "revert-commit") {
-        await enqueueCustom("revert", `Revert ${target.oid.slice(0, 7)}`, repoId =>
-          api.revert(repoId, target.oid),
-          false,
+        await runHistoryOperation(
+          "revert",
+          target.oid,
+          `Revert ${target.oid.slice(0, 7)}`,
+          repoId => api.revert(repoId, target.oid),
           { kind: "head" },
         );
       } else if (id === "revert-no-commit") {
-        await enqueueCustom(
+        await runHistoryOperation(
           "revert-no-commit",
+          target.oid,
           `Revert changes from ${target.oid.slice(0, 7)}`,
           repoId => api.revertNoCommit(repoId, target.oid),
-          false,
           { kind: "wip" },
         );
       } else if (id === "reset-soft" || id === "reset-mixed" || id === "reset-hard") {
@@ -2072,15 +2093,19 @@
     const local = ref.kind === "local" ? ref : counterpartFor(ref);
     const remote = ref.kind === "remote" ? ref : counterpartFor(ref);
     if (id === "merge-into-current" && (ref.kind === "local" || ref.kind === "remote")) {
-      await enqueueCustom("merge", `Merge ${safeRefLabel(ref.name)} into ${currentBranch ? safeRefLabel(currentBranch) : "current branch"}`, repoId =>
-        api.mergeIntoCurrent(repoId, ref.name),
-        false,
+      await runHistoryOperation(
+        "merge",
+        ref.name,
+        `Merge ${safeRefLabel(ref.name)} into ${currentBranch ? safeRefLabel(currentBranch) : "current branch"}`,
+        repoId => api.mergeIntoCurrent(repoId, ref.name),
         { kind: "head" },
       );
     } else if (id === "rebase-current-onto" && (ref.kind === "local" || ref.kind === "remote")) {
-      await enqueueCustom("rebase", `Rebase ${currentBranch ? safeRefLabel(currentBranch) : "current branch"} onto ${safeRefLabel(ref.name)}`, repoId =>
-        api.rebaseCurrentOnto(repoId, ref.name),
-        false,
+      await runHistoryOperation(
+        "rebase",
+        ref.name,
+        `Rebase ${currentBranch ? safeRefLabel(currentBranch) : "current branch"} onto ${safeRefLabel(ref.name)}`,
+        repoId => api.rebaseCurrentOnto(repoId, ref.name),
         { kind: "head" },
       );
     } else if (id === "checkout") {
@@ -2100,7 +2125,12 @@
     } else if (id === "rename" && ref.kind === "local") {
       startInlinePrompt("rename", target);
     } else if (id === "pull" && ref.kind === "local") {
-      await enqueueCustom("pull", `Pull ${safeRefLabel(ref.name)}`, repoId => api.pull(repoId));
+      await runHistoryOperation(
+        "pull",
+        ref.name,
+        `Pull ${safeRefLabel(ref.name)}`,
+        repoId => api.pull(repoId),
+      );
     } else if (id === "push" && ref.kind === "local") {
       await enqueueCustom("push", `Push ${safeRefLabel(ref.name)}`, repoId => api.push(repoId, ref.name));
     } else if (id === "delete-local" && ref.kind === "local") {
@@ -2133,7 +2163,28 @@
   }
 
   async function followUpAction(action: JobAction, entry: SnackbarEntry) {
-    if (action.kind === "undo_discard") {
+    if (action.kind === "focus_conflict_banner") {
+      conflictBannerElement?.focus();
+      conflictBannerElement?.scrollIntoView({ block: "center", behavior: "smooth" });
+    } else if (action.kind === "pop_stash") {
+      const oid = String(action.payload?.oid ?? "");
+      const tab = tabs.find(item => item.repository?.repo_id === entry.repo_id);
+      const stash = tab?.stashes.find(item => item.oid === oid);
+      if (stash && repository?.repo_id === entry.repo_id) {
+        await runStashTarget(stash, "pop");
+      } else if (oid) {
+        try {
+          await api.stashPop(entry.repo_id, oid);
+        } catch (failure) {
+          showOperationError(
+            tab?.repository ?? { repo_id: entry.repo_id, name: entry.repo_name } as Repository,
+            "stash-pop",
+            "Pop stash",
+            failure,
+          );
+        }
+      }
+    } else if (action.kind === "undo_discard") {
       const stashes = Array.isArray(action.payload?.stashes)
         ? action.payload.stashes.filter((stash): stash is string =>
           typeof stash === "string" && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(stash),
@@ -2214,13 +2265,114 @@
     }
   }
 
-  async function runStash(includeUntracked: boolean) {
+  function openStashPrompt() {
+    stashName = "";
+    stashPopover = !stashPopover;
+  }
+
+  function cancelStashPrompt() {
     stashPopover = false;
-    await enqueueCustom("stash", "Stash changes", repoId => api.stashPush(repoId, includeUntracked));
+    stashName = "";
+  }
+
+  async function submitStashPrompt(event: SubmitEvent) {
+    event.preventDefault();
+    if (!repository) return;
+    const message = stashName;
+    stashPopover = false;
+    stashName = "";
+    await enqueueCustom("stash", "Stash changes", repoId =>
+      api.stashPush(repoId, stashIncludeUntracked, message),
+    );
+  }
+
+  async function runStashTarget(stash: StashInfo, action: "apply" | "pop") {
+    if (!repository) return;
+    if (worktreeStatus && hasWorktreeChanges(worktreeStatus)) {
+      stashTargetPrompt = { repoId: repository.repo_id, stash, action, name: "" };
+      return;
+    }
+    await enqueueCustom(
+      action === "apply" ? "stash-apply" : "stash-pop",
+      `${action === "apply" ? "Apply" : "Pop"} stash ${stash.index}`,
+      repoId => action === "apply"
+        ? api.stashApply(repoId, stash.oid)
+        : api.stashPop(repoId, stash.oid),
+    );
+  }
+
+  async function submitStashTargetPrompt(event: SubmitEvent) {
+    event.preventDefault();
+    const prompt = stashTargetPrompt;
+    if (!prompt || repository?.repo_id !== prompt.repoId) {
+      stashTargetPrompt = null;
+      return;
+    }
+    stashTargetPrompt = null;
+    await enqueueCustom(
+      prompt.action === "apply" ? "stash-apply" : "stash-pop",
+      `${prompt.action === "apply" ? "Apply" : "Pop"} stash ${prompt.stash.index}`,
+      repoId => api.stashWithTarget(repoId, prompt.stash.oid, prompt.action === "pop", prompt.name),
+    );
+  }
+
+  function requestStashContinue(
+    kind: string,
+    target: string,
+    label: string,
+    selectionIntent?: SelectionIntent,
+  ) {
+    if (!repository || hasUnmergedConflicts || !worktreeStatus || !hasWorktreeChanges(worktreeStatus)) return false;
+    stashContinuePrompt = {
+      repoId: repository.repo_id,
+      kind,
+      target,
+      label,
+      name: `Before ${kind} ${target}`,
+      selectionIntent,
+    };
+    return true;
+  }
+
+  async function runHistoryOperation(
+    kind: string,
+    target: string,
+    label: string,
+    enqueue: (repoId: string) => Promise<string>,
+    selectionIntent?: SelectionIntent,
+  ) {
+    if (requestStashContinue(kind, target, label, selectionIntent)) return;
+    await enqueueCustom(kind, label, enqueue, false, selectionIntent);
+  }
+
+  async function submitStashContinuePrompt() {
+    const prompt = stashContinuePrompt;
+    if (!prompt || repository?.repo_id !== prompt.repoId) {
+      stashContinuePrompt = null;
+      return;
+    }
+    stashContinuePrompt = null;
+    await enqueueCustom(prompt.kind, prompt.label, repoId =>
+      api.stashAndContinue(repoId, prompt.kind, prompt.target, prompt.name),
+      false,
+      prompt.selectionIntent,
+    );
+  }
+
+  async function runResolveConflicts(action: "resolve" | "undo") {
+    if (!repository) return;
+    await enqueueCustom(
+      action === "resolve" ? "resolve-conflicts" : "undo-conflicts",
+      action === "resolve" ? "Mark conflicts resolved" : "Undo conflicted changes",
+      repoId => action === "resolve"
+        ? api.resolveConflicts(repoId)
+        : api.undoConflicts(repoId),
+    );
   }
 
   async function runStashPop() {
-    await enqueueCustom("stash-pop", "Pop stash", repoId => api.stashPop(repoId));
+    const newest = stashes[0];
+    if (newest) await runStashTarget(newest, "pop");
   }
 
   async function runOperationControl(action: "continue" | "skip" | "abort") {
@@ -2534,7 +2686,7 @@
             <VirtualList items={stashes} maxHeight={216}>
               {#snippet children(stash)}
                 <button class="ref-item stash-item" class:selected-stash={selected === stash.oid}
-                  title={`${stash.message} · ${new Date(stash.timestamp * 1000).toLocaleString()}`}
+                  title={`${stash.branch ? `Branch: ${stash.branch} · ` : ""}${stash.message} · ${new Date(stash.timestamp * 1000).toLocaleString()}`}
                   disabled={!repository}
                   onclick={() => { void selectCommit(stash.oid); }}
                   oncontextmenu={(event) => showStashContextMenu(event, stash)}>
@@ -2560,15 +2712,18 @@
         <span class="commit-count">{initialLoaded ? total.toLocaleString() : "—"} <span>commits</span></span>
         <div class="operation-toolbar">
           <div class="stash-menu">
-            <button disabled={!repository || activeRepoMutationsDisabled} onclick={() => { stashPopover = !stashPopover; }}>Stash</button>
+            <button disabled={!repository || activeRepoMutationsDisabled} onclick={openStashPrompt}>Stash</button>
             {#if stashPopover}
-              <div class="stash-popover">
+              <form class="stash-popover" onsubmit={submitStashPrompt} onkeydown={(event) => {
+                if (event.key === "Escape") { event.preventDefault(); cancelStashPrompt(); }
+              }}>
+                <label>Stash name<input bind:value={stashName} placeholder="WIP" /></label>
                 <label><input type="checkbox" bind:checked={stashIncludeUntracked} /> Include untracked files</label>
-                <button disabled={!repository || activeRepoMutationsDisabled} onclick={() => { void runStash(stashIncludeUntracked); }}>Stash changes</button>
-              </div>
+                <div><button type="button" onclick={cancelStashPrompt}>Cancel</button><button type="submit" disabled={!repository || activeRepoMutationsDisabled}>Stash changes</button></div>
+              </form>
             {/if}
           </div>
-          <button disabled={!repository || activeRepoMutationsDisabled} onclick={() => { void runStashPop(); }}>Pop</button>
+          <button disabled={!repository || !stashes.length || activeRepoMutationsDisabled} onclick={() => { void runStashPop(); }}>Pop</button>
           <div class="launch-control">
             <div class="launch-button-group">
               <button class="launch-button"
@@ -2705,13 +2860,20 @@
         </div>
       </div>
     </div>
-    {#if operation}
-      <div class="operation-banner" role="status">
-        <span>{safeRefLabel(formatOperationBanner(operation, conflictedFiles))}</span>
+    {#if operation || hasUnmergedConflicts}
+      <div bind:this={conflictBannerElement} class="operation-banner" role="status" tabindex="-1">
+        <span>{safeRefLabel(operation
+          ? formatOperationBanner(operation, conflictedFiles)
+          : conflictBannerMessage)}</span>
         <div class="operation-controls">
-          <button disabled={bannerActions?.continueDisabled} title={conflictedFiles > 0 ? "Resolve conflicts before continuing" : undefined} onclick={() => { void runOperationControl("continue"); }}>Continue</button>
-          {#if bannerActions?.skipVisible}<button disabled={bannerActions.otherActionsDisabled} onclick={() => { void runOperationControl("skip"); }}>Skip</button>{/if}
-          <button disabled={bannerActions?.otherActionsDisabled} onclick={() => { void runOperationControl("abort"); }}>Abort</button>
+          {#if operation}
+            <button disabled={bannerActions?.continueDisabled} title={conflictedFiles > 0 ? "Resolve conflicts before continuing" : undefined} onclick={() => { void runOperationControl("continue"); }}>Continue</button>
+            {#if bannerActions?.skipVisible}<button disabled={bannerActions.otherActionsDisabled} onclick={() => { void runOperationControl("skip"); }}>Skip</button>{/if}
+            <button disabled={bannerActions?.otherActionsDisabled} onclick={() => { void runOperationControl("abort"); }}>Abort</button>
+          {:else}
+            <button disabled={!repository || activeRepoRunning || !worktreeStatus || worktreeStatus.conflicted_markers} title={worktreeStatus?.conflicted_markers ? "Remove conflict markers before marking resolved" : undefined} onclick={() => { void runResolveConflicts("resolve"); }}>Mark resolved</button>
+            <button disabled={!repository || activeRepoRunning} onclick={() => { void runResolveConflicts("undo"); }}>Undo</button>
+          {/if}
           <button class="vscode-link" disabled={!repository} onclick={() => { void openRepositoryInVSCode(); }}>Open in VSCode</button>
         </div>
       </div>
@@ -2970,6 +3132,38 @@
     onUpdateAction={handleUpdateAction}
     onCancel={(entry) => { void api.cancelGithubJob(entry.repo_id, entry.job_id).catch(failure => { error = nativeError(failure); }); }}
   />
+  {#if stashTargetPrompt}
+    <div class="discard-confirm-backdrop">
+      <div class="discard-confirm stash-safety-dialog" role="dialog" aria-modal="true" aria-labelledby="stash-target-title" tabindex="-1"
+        onkeydown={(event) => {
+          if (event.key === "Escape") { event.preventDefault(); stashTargetPrompt = null; }
+        }}>
+        <h2 id="stash-target-title">You have uncommitted changes. Stash them first?</h2>
+        <form onsubmit={submitStashTargetPrompt}>
+          <label>Stash name<input bind:value={stashTargetPrompt.name} placeholder="WIP" /></label>
+          <div>
+            <button type="button" onclick={() => { stashTargetPrompt = null; }}>Cancel</button>
+            <button class="discard-confirm-action" type="submit" disabled={activeRepoMutationsDisabled}>Stash &amp; apply</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  {/if}
+  {#if stashContinuePrompt}
+    <div class="discard-confirm-backdrop">
+      <div class="discard-confirm stash-safety-dialog" role="dialog" aria-modal="true" aria-labelledby="stash-continue-title" tabindex="-1"
+        onkeydown={(event) => {
+          if (event.key === "Escape") { event.preventDefault(); stashContinuePrompt = null; }
+        }}>
+        <h2 id="stash-continue-title">You have uncommitted changes. Stash them first?</h2>
+        <p>Gitreal will save them as “{safeRefLabel(stashContinuePrompt.name)}”, run the operation, then restore them.</p>
+        <div>
+          <button onclick={() => { stashContinuePrompt = null; }}>Cancel</button>
+          <button class="discard-confirm-action" disabled={activeRepoMutationsDisabled} onclick={() => { void submitStashContinuePrompt(); }}>Stash &amp; continue</button>
+        </div>
+      </div>
+    </div>
+  {/if}
   {#if githubDialogMode}
     <GithubDialog
       mode={githubDialogMode}

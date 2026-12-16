@@ -102,6 +102,7 @@ export interface StashInfo {
   index: number;
   oid: string;
   message: string;
+  branch: string | null;
   base_oid: string;
   timestamp: number;
 }
@@ -111,6 +112,7 @@ export interface RefsResponse {
   stashes: StashInfo[];
   operation: OperationInfo | null;
   conflicted_files: number;
+  stash_conflict: boolean;
   generation: number;
 }
 export interface FileChange {
@@ -123,6 +125,7 @@ export interface WorktreeStatus {
   unstaged: FileChange[];
   untracked: FileChange[];
   conflicted: FileChange[];
+  conflicted_markers: boolean;
   truncated: boolean;
   generation: number;
 }
@@ -302,13 +305,18 @@ export const api = {
     call<string>("delete_local_and_remote", { repoId, branch, remote, remoteBranch }),
   stashPush: (repoId: string, includeUntracked: boolean, message?: string) =>
     call<string>("stash_push", { repoId, includeUntracked, message }),
-  stashPop: (repoId: string) => call<string>("stash_pop", { repoId }),
-  stashApply: (repoId: string, index: number) =>
-    call<string>("stash_apply", { repoId, index }),
-  stashPopAt: (repoId: string, index: number) =>
-    call<string>("stash_pop_at", { repoId, index }),
-  stashDrop: (repoId: string, index: number, expectedOid: string) =>
-    call<string>("stash_drop", { repoId, index, expectedOid }),
+  stashPop: (repoId: string, oid: string) =>
+    call<string>("stash_pop", { repoId, oid }),
+  stashApply: (repoId: string, oid: string) =>
+    call<string>("stash_apply", { repoId, oid }),
+  stashDrop: (repoId: string, oid: string) =>
+    call<string>("stash_drop", { repoId, oid }),
+  stashWithTarget: (repoId: string, oid: string, pop: boolean, message: string) =>
+    call<string>("stash_with_target", { repoId, oid, pop, message }),
+  stashAndContinue: (repoId: string, kind: string, target: string, message: string) =>
+    call<string>("stash_and_continue", { repoId, kind, target, message }),
+  resolveConflicts: (repoId: string) => call<string>("resolve_conflicts", { repoId }),
+  undoConflicts: (repoId: string) => call<string>("undo_conflicts", { repoId }),
   mergeIntoCurrent: (repoId: string, source: string) =>
     call<string>("merge_into_current", { repoId, source }),
   rebaseCurrentOnto: (repoId: string, target: string) =>

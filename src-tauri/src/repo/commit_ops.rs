@@ -175,6 +175,8 @@ pub fn commit(
         "changes",
     );
     spec.envs.push(("GIT_EDITOR".into(), "true".into()));
+    spec.preconditions
+        .push(JobPrecondition::NoStagedConflictMarkers);
     if amend && let Some(upstream) = amend_pushed {
         spec.preconditions
             .push(JobPrecondition::HeadNotPushed { upstream });
@@ -254,7 +256,7 @@ mod tests {
     fn run(_path: &Path, spec: JobSpec) -> JobFinished {
         let (sender, receiver) = mpsc::channel();
         let queue = JobQueue::new("commit-ops-test".into(), Arc::new(FinishedSink(sender)));
-        queue.enqueue(spec, || {}).unwrap();
+        queue.enqueue(spec, |_| {}).unwrap();
         receiver.recv_timeout(Duration::from_secs(5)).unwrap()
     }
 
@@ -340,7 +342,7 @@ mod tests {
             ]
         );
         assert_eq!(spec.envs[0], ("GIT_EDITOR".into(), "true".into()));
-        assert_eq!(spec.preconditions.len(), 1);
+        assert_eq!(spec.preconditions.len(), 2);
     }
 
     #[test]

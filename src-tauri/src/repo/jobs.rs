@@ -270,11 +270,11 @@ impl JobQueue {
                                 0
                             };
                             if conflicts > 0 {
-                                let operation =
-                                    match crate::repo::history_ops::detect_operation(&spec.cwd)
+                                let detected_operation =
+                                    crate::repo::history_ops::detect_operation(&spec.cwd)
                                         .ok()
-                                        .flatten()
-                                    {
+                                        .flatten();
+                                let operation = match detected_operation {
                                         Some("rebase") => "Rebase",
                                         Some("merge") => "Merge",
                                         Some("cherry-pick") => "Cherry-pick",
@@ -293,7 +293,18 @@ impl JobQueue {
                                 };
                                 (
                                     false,
-                                    format!("{operation} stopped: {conflicts} {noun}"),
+                                    if spec.kind == "cherry-pick-no-commit"
+                                        && detected_operation.is_none()
+                                    {
+                                        // Git leaves unmerged index entries but no CHERRY_PICK_HEAD
+                                        // for `cherry-pick --no-commit`; a conflicted
+                                        // `revert --no-commit` does write REVERT_HEAD.
+                                        format!(
+                                            "Cherry-pick left {conflicts} {noun}; resolve them in WIP"
+                                        )
+                                    } else {
+                                        format!("{operation} stopped: {conflicts} {noun}")
+                                    },
                                     stderr_tail,
                                     Some(action),
                                 )
@@ -1061,7 +1072,14 @@ fn output_tail(output: &str) -> String {
 fn is_history_operation(kind: &str) -> bool {
     matches!(
         kind,
-        "merge" | "rebase" | "cherry-pick" | "revert" | "continue-operation" | "skip-operation"
+        "merge"
+            | "rebase"
+            | "cherry-pick"
+            | "revert"
+            | "cherry-pick-no-commit"
+            | "revert-no-commit"
+            | "continue-operation"
+            | "skip-operation"
     )
 }
 
@@ -1072,6 +1090,8 @@ fn is_operation_in_progress(kind: &str) -> bool {
             | "rebase"
             | "cherry-pick"
             | "revert"
+            | "cherry-pick-no-commit"
+            | "revert-no-commit"
             | "continue-operation"
             | "abort-operation"
             | "skip-operation"

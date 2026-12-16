@@ -51,6 +51,19 @@ pub fn cherry_pick(path: PathBuf, oid: &str) -> Result<JobSpec> {
     Ok(spec)
 }
 
+pub fn cherry_pick_no_commit(path: PathBuf, oid: &str) -> Result<JobSpec> {
+    validate_commit(path.as_path(), oid, "Cherry-pick")?;
+    let mut spec = JobSpec::new(
+        "cherry-pick-no-commit",
+        format!("Cherry-pick changes from {}", short_oid(oid)),
+        path,
+        vec!["cherry-pick".into(), "--no-commit".into(), oid.into()],
+        format!("Applied changes from {}", short_oid(oid)),
+    );
+    spec.preconditions.push(JobPrecondition::NoOperation);
+    Ok(spec)
+}
+
 pub fn revert(path: PathBuf, oid: &str) -> Result<JobSpec> {
     validate_commit(path.as_path(), oid, "Revert")?;
     let mut spec = JobSpec::new(
@@ -59,6 +72,19 @@ pub fn revert(path: PathBuf, oid: &str) -> Result<JobSpec> {
         path,
         vec!["revert".into(), "--no-edit".into(), oid.into()],
         format!("Reverted {}", short_oid(oid)),
+    );
+    spec.preconditions.push(JobPrecondition::NoOperation);
+    Ok(spec)
+}
+
+pub fn revert_no_commit(path: PathBuf, oid: &str) -> Result<JobSpec> {
+    validate_commit(path.as_path(), oid, "Revert")?;
+    let mut spec = JobSpec::new(
+        "revert-no-commit",
+        format!("Revert changes from {}", short_oid(oid)),
+        path,
+        vec!["revert".into(), "--no-commit".into(), oid.into()],
+        format!("Reverted changes from {}; not committed", short_oid(oid)),
     );
     spec.preconditions.push(JobPrecondition::NoOperation);
     Ok(spec)
@@ -359,12 +385,42 @@ mod tests {
 
     #[test]
     fn builds_fixed_argv_for_history_operations() {
-        let path = PathBuf::from("/repo");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_path_buf();
+        let run_git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&path)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Test Author"]);
+        run_git(&["config", "user.email", "author@example.test"]);
+        std::fs::write(path.join("file.txt"), "contents").unwrap();
+        run_git(&["add", "file.txt"]);
+        run_git(&["commit", "-m", "commit"]);
+        let oid = run_git(&["rev-parse", "HEAD"]);
         let merge = merge_into_current(path.clone(), "feature").unwrap();
         assert_eq!(merge.args, ["merge", "--no-ff", "--no-edit", "feature"]);
-        let reset = reset_current(path.clone(), &"a".repeat(40), "hard", &"b".repeat(40)).unwrap();
-        assert_eq!(reset.args, ["reset", "--hard", &"a".repeat(40)]);
-        assert!(reset_current(path, &"a".repeat(40), "other", &"b".repeat(40)).is_err());
+        let cherry_pick = cherry_pick_no_commit(path.clone(), &oid).unwrap();
+        assert_eq!(
+            cherry_pick.args,
+            ["cherry-pick", "--no-commit", oid.as_str()]
+        );
+        let revert = revert_no_commit(path.clone(), &oid).unwrap();
+        assert_eq!(revert.args, ["revert", "--no-commit", oid.as_str()]);
+        let reset = reset_current(path.clone(), &oid, "hard", &"b".repeat(40)).unwrap();
+        assert_eq!(reset.args, ["reset", "--hard", oid.as_str()]);
+        assert!(reset_current(path, &oid, "other", &"b".repeat(40)).is_err());
     }
 
     #[cfg(target_os = "linux")]

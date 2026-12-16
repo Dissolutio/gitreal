@@ -35,6 +35,20 @@ impl EventSink for EventRecorder {
     fn job_finished(&self, _: JobFinished) {}
 }
 
+struct JobFinishedRecorder(mpsc::Sender<JobFinished>);
+
+impl EventSink for JobFinishedRecorder {
+    fn repo_changed(&self, _: RepoChanged) {}
+
+    fn repo_error(&self, _: RepoError) {}
+
+    fn job_started(&self, _: JobStarted) {}
+
+    fn job_finished(&self, event: JobFinished) {
+        let _ = self.0.send(event);
+    }
+}
+
 struct Fixture {
     directory: TempDir,
     path: PathBuf,
@@ -360,6 +374,25 @@ fn observed_backend() -> (Backend, mpsc::Receiver<RecordedEvent>) {
         Backend::with_event_sink(Arc::new(EventRecorder(sender))),
         receiver,
     )
+}
+
+fn backend_with_job_events(fixture: &Fixture) -> (Backend, String, mpsc::Receiver<JobFinished>) {
+    let (sender, receiver) = mpsc::channel();
+    let backend = Backend::with_event_sink(Arc::new(JobFinishedRecorder(sender)));
+    let repo_id = fixture.open(&backend);
+    (backend, repo_id, receiver)
+}
+
+fn wait_for_job_finished(receiver: &mpsc::Receiver<JobFinished>, job_id: &str) -> JobFinished {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let event = receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("timed out waiting for job completion");
+        if event.job_id == job_id {
+            return event;
+        }
+    }
 }
 
 fn commit_file(fixture: &Fixture, name: &str, content: &str, message: &str) -> String {
@@ -814,6 +847,136 @@ fn operation_state_and_conflicts_refresh_for_merge_rebase_cherry_pick_and_revert
         refs.operation.is_none() && refs.conflicted_files == 0
     });
     assert_eq!(after_abort.operation, None);
+}
+
+#[test]
+fn cherry_pick_no_commit_stages_changes_without_creating_a_commit() {
+    let fixture = Fixture::new();
+    fixture.commit("Root", "base");
+    git(&fixture.path, &["checkout", "-b", "feature"]);
+    let picked = fixture.commit("Feature", "picked");
+    git(&fixture.path, &["checkout", "main"]);
+    let head_before = git(&fixture.path, &["rev-parse", "HEAD"]);
+    let (backend, repo_id, events) = backend_with_job_events(&fixture);
+    let page = backend.get_graph_page(&repo_id, 0, 500).unwrap();
+    let expected_row = page
+        .rows
+        .iter()
+        .position(|row| row.commit_id == picked)
+        .unwrap();
+    assert_eq!(
+        backend.row_of(&repo_id, &picked).unwrap(),
+        Some(expected_row)
+    );
+
+    let job_id = backend.cherry_pick_no_commit(&repo_id, &picked).unwrap();
+    let finished = wait_for_job_finished(&events, &job_id);
+    assert!(finished.ok, "{}", finished.message);
+    assert_eq!(
+        finished.message,
+        format!("Applied changes from {}", &picked[..7])
+    );
+    assert_eq!(git(&fixture.path, &["rev-parse", "HEAD"]), head_before);
+    assert_eq!(git(&fixture.path, &["show", ":tracked.txt"]), "picked");
+    assert_eq!(
+        fs::read_to_string(fixture.path.join("tracked.txt")).unwrap(),
+        "picked"
+    );
+    assert!(
+        backend
+            .get_worktree_status(&repo_id)
+            .unwrap()
+            .staged
+            .iter()
+            .any(|file| file.path == "tracked.txt")
+    );
+}
+
+#[test]
+fn cherry_pick_no_commit_conflict_is_reported_in_wip_without_an_operation() {
+    let fixture = Fixture::new();
+    fixture.commit("Root", "base");
+    git(&fixture.path, &["checkout", "-b", "feature"]);
+    let picked = fixture.commit("Feature", "feature");
+    git(&fixture.path, &["checkout", "main"]);
+    fixture.commit("Main", "main");
+    let (backend, repo_id, events) = backend_with_job_events(&fixture);
+
+    let job_id = backend.cherry_pick_no_commit(&repo_id, &picked).unwrap();
+    let finished = wait_for_job_finished(&events, &job_id);
+    assert!(!finished.ok);
+    assert!(finished.message.contains("resolve them in WIP"));
+    let refs = backend.get_refs(&repo_id).unwrap();
+    assert_eq!(refs.operation, None);
+    assert!(
+        backend
+            .get_worktree_status(&repo_id)
+            .unwrap()
+            .conflicted
+            .iter()
+            .any(|file| file.path == "tracked.txt")
+    );
+    assert!(!fixture.path.join(".git/CHERRY_PICK_HEAD").exists());
+}
+
+#[test]
+fn revert_no_commit_stages_changes_without_creating_a_commit() {
+    let fixture = Fixture::new();
+    fixture.commit("Root", "base");
+    let reverted = fixture.commit("Target", "target");
+    let head_before = git(&fixture.path, &["rev-parse", "HEAD"]);
+    let (backend, repo_id, events) = backend_with_job_events(&fixture);
+
+    let job_id = backend.revert_no_commit(&repo_id, &reverted).unwrap();
+    let finished = wait_for_job_finished(&events, &job_id);
+    assert!(finished.ok, "{}", finished.message);
+    assert_eq!(
+        finished.message,
+        format!("Reverted changes from {}; not committed", &reverted[..7])
+    );
+    assert_eq!(git(&fixture.path, &["rev-parse", "HEAD"]), head_before);
+    assert_eq!(git(&fixture.path, &["show", ":tracked.txt"]), "base");
+    assert_eq!(
+        fs::read_to_string(fixture.path.join("tracked.txt")).unwrap(),
+        "base"
+    );
+    assert!(
+        backend
+            .get_worktree_status(&repo_id)
+            .unwrap()
+            .staged
+            .iter()
+            .any(|file| file.path == "tracked.txt")
+    );
+}
+
+#[test]
+fn revert_no_commit_conflict_keeps_the_revert_operation_visible() {
+    let fixture = Fixture::new();
+    fixture.commit("Root", "base");
+    let reverted = fixture.commit("Target", "target");
+    fixture.commit("Main", "main");
+    let (backend, repo_id, events) = backend_with_job_events(&fixture);
+
+    let job_id = backend.revert_no_commit(&repo_id, &reverted).unwrap();
+    let finished = wait_for_job_finished(&events, &job_id);
+    assert!(!finished.ok);
+    assert!(finished.message.contains("Revert stopped"));
+    let refs = backend.get_refs(&repo_id).unwrap();
+    assert_eq!(
+        refs.operation.as_ref().map(|operation| operation.kind),
+        Some("revert")
+    );
+    assert_eq!(refs.conflicted_files, 1);
+    assert!(
+        backend
+            .get_worktree_status(&repo_id)
+            .unwrap()
+            .conflicted
+            .iter()
+            .any(|file| file.path == "tracked.txt")
+    );
+    assert!(fixture.path.join(".git/REVERT_HEAD").exists());
 }
 
 #[test]

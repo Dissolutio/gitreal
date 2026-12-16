@@ -169,6 +169,24 @@ page calls an action only after its confirmation dialog, and `gh` runs it in a
 new empty directory so that it cannot touch a checkout. After a merge the page
 queues a fetch if the repository is known, opening it without a tab if needed.
 
+## User interface
+
+An action that creates something leaves the user on it: a new branch is checked
+out, a new commit is selected, and a new repository opens in a focused tab.
+Checkout, merge, rebase and commit-creating history actions select the new
+`HEAD` after repository refresh; if the commit is outside the loaded history
+page, that page is loaded before scrolling to it.
+
+Exceptions and their reasons:
+
+- If the user unchecks **Check out after creating**, branch creation leaves the
+  current branch checked out, honoring that explicit choice.
+- A commit made from the WIP panel leaves WIP selected because the user usually
+  keeps working.
+- Stashing leaves WIP selected because stashing means clearing the decks.
+- Merging a pull request on the Pull requests page leaves the user on that page
+  because they often work through several pull requests.
+
 Merge and approve dialogs warn about sensitive changed files. The globs are
 `pulls_risk_red` and `pulls_risk_amber` in the configuration file (`**` crosses
 `/`, `*` does not); matching is in `src/lib/pulls.ts`. Warnings never block.

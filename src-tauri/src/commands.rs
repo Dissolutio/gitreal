@@ -288,6 +288,16 @@ async fn get_graph_page(
 }
 
 #[tauri::command]
+async fn row_of(
+    backend: State<'_, Arc<Backend>>,
+    repo_id: String,
+    commit_id: String,
+) -> Result<Option<usize>> {
+    let backend = Arc::clone(&backend);
+    blocking(move || backend.row_of(&repo_id, &commit_id)).await
+}
+
+#[tauri::command]
 async fn get_commit_detail(
     backend: State<'_, Arc<Backend>>,
     repo_id: String,
@@ -562,9 +572,29 @@ async fn cherry_pick(
 }
 
 #[tauri::command]
+async fn cherry_pick_no_commit(
+    backend: State<'_, Arc<Backend>>,
+    repo_id: String,
+    oid: String,
+) -> Result<JobId> {
+    let backend = Arc::clone(&backend);
+    blocking(move || backend.cherry_pick_no_commit(&repo_id, &oid)).await
+}
+
+#[tauri::command]
 async fn revert(backend: State<'_, Arc<Backend>>, repo_id: String, oid: String) -> Result<JobId> {
     let backend = Arc::clone(&backend);
     blocking(move || backend.revert(&repo_id, &oid)).await
+}
+
+#[tauri::command]
+async fn revert_no_commit(
+    backend: State<'_, Arc<Backend>>,
+    repo_id: String,
+    oid: String,
+) -> Result<JobId> {
+    let backend = Arc::clone(&backend);
+    blocking(move || backend.revert_no_commit(&repo_id, &oid)).await
 }
 
 #[tauri::command]
@@ -1880,6 +1910,7 @@ pub fn run() {
             undo_discard,
             commit_changes,
             get_graph_page,
+            row_of,
             get_commit_detail,
             get_file_diff,
             fetch,
@@ -1905,7 +1936,9 @@ pub fn run() {
             merge_into_current,
             rebase_current_onto,
             cherry_pick,
+            cherry_pick_no_commit,
             revert,
+            revert_no_commit,
             reset_current,
             continue_operation,
             abort_operation,

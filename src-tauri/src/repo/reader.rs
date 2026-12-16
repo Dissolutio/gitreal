@@ -919,6 +919,7 @@ impl Backend {
         mut spec: JobSpec,
     ) -> Result<JobId> {
         if !spec.allow_unmerged_entries
+            && blocked_by_unmerged_entries(&spec.kind)
             && !spec
                 .preconditions
                 .iter()
@@ -1579,6 +1580,31 @@ impl Snapshot {
             generation,
         }
     }
+}
+
+/// Actions that would build on top of unresolved conflicts. Everything else stays
+/// available while files are conflicted: the banner's Continue/Abort/Skip,
+/// staging and discarding to resolve them, resets, fetch and push.
+fn blocked_by_unmerged_entries(kind: &str) -> bool {
+    matches!(
+        kind,
+        "checkout"
+            | "checkout-remote"
+            | "checkout-commit"
+            | "create-branch"
+            | "stash-and-checkout"
+            | "merge"
+            | "rebase"
+            | "cherry-pick"
+            | "cherry-pick-no-commit"
+            | "revert"
+            | "revert-no-commit"
+            | "pull"
+            | "stash"
+            | "stash-apply"
+            | "stash-pop"
+            | "commit"
+    )
 }
 
 #[cfg(test)]

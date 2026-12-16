@@ -1824,8 +1824,6 @@
     if (expected && (repo.repo_id !== expected.repoId || currentBranch !== expected.branch)) return;
     const branch = expected?.branch ?? currentBranch;
     const label = safeRefLabel(kind === "force-push" ? `Force push ${branch ?? ""}` : `${kind[0].toUpperCase()}${kind.slice(1)}${kind === "push" ? ` ${branch ?? ""}` : ""}`);
-    if (kind === "pull" && branch
-      && requestStashContinue("pull", branch, label, { kind: "head" })) return;
     requestingRepoIds = [...new Set([...requestingRepoIds, repo.repo_id])];
     let enqueued = false;
     try {

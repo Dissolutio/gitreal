@@ -793,6 +793,10 @@ fn conflicted_stash_pop_is_visible_and_undo_restores_the_clean_tree() {
     );
     assert_eq!(blocked_commit.action.unwrap().kind, "focus_conflict_banner");
 
+    // Only actions that build on the conflicts are blocked; a fetch still runs.
+    let fetch = backend.fetch(&repo_id, None).unwrap();
+    assert!(finished(&events, &fetch).ok);
+
     let undo = backend.undo_conflicts(&repo_id).unwrap();
     assert!(finished(&events, &undo).ok);
     assert_eq!(

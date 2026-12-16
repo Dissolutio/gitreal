@@ -52,8 +52,9 @@ pub fn pull(path: PathBuf) -> Result<JobSpec> {
         vec!["pull".into(), "--ff-only".into(), "--no-autostash".into()],
         format!("Pulled {branch}"),
     );
+    // `--ff-only` never conflicts: git carries non-overlapping local changes
+    // along and refuses cleanly when they overlap, so a dirty tree is fine.
     spec.preconditions.push(JobPrecondition::NoOperation);
-    spec.preconditions.push(JobPrecondition::WorkingTreeClean);
     Ok(spec)
 }
 

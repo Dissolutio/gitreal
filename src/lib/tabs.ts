@@ -21,6 +21,7 @@ export interface RepoTab {
   selected: string | null;
   detail: CommitDetail | null;
   total: number;
+  commitCount: number;
   initialLoaded: boolean;
   maxLane: number;
   /** Repository generation the tab's cached pages and refs belong to. */
@@ -55,6 +56,7 @@ export function createTab(path: string, name = repositoryName(path)): RepoTab {
     selected: null,
     detail: null,
     total: 0,
+    commitCount: 0,
     initialLoaded: false,
     maxLane: 0,
     generation: 0,

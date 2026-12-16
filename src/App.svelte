@@ -17,7 +17,7 @@
   import { branchMenuItems, commitMenuItems, hiddenLabelItems, labelIcons, mergeCommitRefLabels, refIcon, splitRowLabels, stashMenuItems, worktreeMenuItems, type CommitRefLabel, type MenuItem } from "./lib/menus";
   import { safeRefLabel } from "./lib/display";
   import { validateBranchName } from "./lib/refnames";
-  import { formatRelativeDate, indexStashes, placeVisibleStashes } from "./lib/stashes";
+  import { formatRelativeDate } from "./lib/stashes";
   import { updateStore, type UpdateSnackbarEntry } from "./lib/update";
   import { createAutoFetchDebouncer, type AutoFetchReason } from "./lib/autoFetch";
   import { beginBackgroundFetch, finishFetch } from "./lib/autoFetchStatus";
@@ -142,6 +142,7 @@
   let fileDiffError = $state<string | null>(null);
   let fileDiffRequest = 0;
   let total = $state(0);
+  let commitCount = $state(0);
   let maxLane = $state(0);
   let initialLoaded = $state(false);
   let scrollTop = $state(0);
@@ -200,6 +201,7 @@
   );
   const currentBranch = $derived(refs.find(ref => ref.kind === "local" && ref.is_head)?.name ?? null);
   const wipSelected = $derived(selected === WIP_SELECTION);
+  const selectedStash = $derived(stashes.find(stash => stash.oid === selected) ?? null);
   const changedFileCount = $derived(worktreeFileCount(worktreeStatus));
   const summaryCounterTone = $derived(summaryTone(draftSummary.length));
   const commitEnabled = $derived(canCommit(worktreeStatus, draftSummary));
@@ -263,23 +265,11 @@
   });
   const maxLaneWidth = $derived(Math.max(168, 32 + maxLane * 15));
   const graphLaneWidth = $derived(Math.min(360, maxLaneWidth));
-  const stashIndex = $derived(indexStashes(stashes));
-  const maxStashStack = $derived(
-    Array.from(stashIndex.values()).reduce((maximum, group) => Math.max(maximum, group.length), 0),
-  );
-  const graphWidth = $derived(graphLaneWidth + (maxStashStack ? 18 + maxStashStack * 14 : 0));
+  const graphWidth = $derived(graphLaneWidth);
   $effect(() => {
     if (!columnsInitialized || columnWidthsPersisted) return;
     applyColumnWidths(responsiveColumnDefaults(windowWidth));
   });
-  const stashPlacements = $derived(placeVisibleStashes(
-    stashIndex,
-    visibleRows,
-    range.start,
-    scrollTop,
-    viewportHeight,
-    graphLaneWidth + 10,
-  ));
   const filtered = $derived(refs.filter(ref => ref.name.toLowerCase().includes(filter.toLowerCase())));
   const head = $derived(refs.find(ref => ref.kind === "local" && ref.is_head)?.name ?? refs.find(ref => ref.is_head)?.name ?? "Detached HEAD");
   const date = (timestamp: number) => new Date(timestamp * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
@@ -295,6 +285,7 @@
     tab.draftDescription = draftDescription;
     tab.amend = amend;
     tab.total = total;
+    tab.commitCount = commitCount;
     tab.initialLoaded = initialLoaded;
     tab.maxLane = maxLane;
     tab.generation = generation;
@@ -339,6 +330,7 @@
     detail = tab?.detail ?? null;
     detailLoading = false;
     total = tab?.total ?? 0;
+    commitCount = tab?.commitCount ?? 0;
     initialLoaded = tab?.initialLoaded ?? false;
     maxLane = tab?.maxLane ?? 0;
     generation = tab?.generation ?? 0;
@@ -874,6 +866,7 @@
       generation = page.generation;
       cache.set(offset, page.rows);
       total = page.total;
+      commitCount = page.commit_count;
       maxLane = page.max_lane;
       initialLoaded = true;
       saveActiveTab();
@@ -998,7 +991,7 @@
       selectionEpoch !== expectedSelectionEpoch
     ) return;
     const row = cache.row(rowIndex);
-    if (!row || row.commit_id !== target.oid) {
+    if (!row || row.kind !== "commit" || row.commit_id !== target.oid) {
       error ??= { code: "history_page", message: "Could not load the selected commit's history row." };
       return;
     }
@@ -2709,7 +2702,7 @@
     <div class="history-toolbar">
       <div><span class="eyebrow">REPOSITORY HISTORY</span><h2>{repository ? safeRefLabel(head) : "Commit graph"}<span class="snapshot">LIVE</span></h2></div>
       <div class="history-actions">
-        <span class="commit-count">{initialLoaded ? total.toLocaleString() : "—"} <span>commits</span></span>
+        <span class="commit-count">{initialLoaded ? commitCount.toLocaleString() : "—"} <span>commits</span></span>
         <div class="operation-toolbar">
           <div class="stash-menu">
             <button disabled={!repository || activeRepoMutationsDisabled} onclick={openStashPrompt}>Stash</button>
@@ -2925,17 +2918,30 @@
       {:else}
         <div class="history-spacer" style:height="{total * ROW_HEIGHT}px" style:--graph-width="{graphWidth}px">
           {#each visibleRows as row, i (range.start + i)}
-            <button class="commit-row" class:selected={row?.commit_id === selected} class:placeholder={!row}
+            <button class="commit-row" class:stash-row={row?.kind === "stash"} class:selected={row && (row.kind === "stash" ? row.stash_oid : row.commit_id) === selected} class:placeholder={!row}
               style:top="{(range.start + i) * ROW_HEIGHT}px" disabled={!row}
-              aria-label={row ? `${safeRefLabel(row.summary)}, ${safeRefLabel(row.author)}, ${row.commit_id.slice(0, 7)}` : "Loading commit"}
-              aria-pressed={!!row && row.commit_id === selected}
-              onclick={() => { if (row) void selectCommit(row.commit_id); }}
+              aria-label={row ? `${row.kind === "stash" ? `Stash ${row.index + 1}, ` : ""}${safeRefLabel(row.summary)}, ${safeRefLabel(row.author)}, ${(row.kind === "stash" ? row.stash_oid : row.commit_id).slice(0, 7)}` : "Loading history row"}
+              aria-pressed={!!row && (row.kind === "stash" ? row.stash_oid : row.commit_id) === selected}
+              onclick={() => { if (row) void selectCommit(row.kind === "stash" ? row.stash_oid : row.commit_id); }}
               oncontextmenu={(event) => {
-                if (row) showContextMenu(event, {
-                  kind: "commit",
-                  oid: row.commit_id,
-                  isMergeCommit: row.parents.length > 1,
-                });
+                if (!row) return;
+                if (row.kind === "stash") {
+                  const stash = stashes.find(item => item.oid === row.stash_oid);
+                  if (stash) showStashContextMenu(event, stash);
+                } else {
+                  showContextMenu(event, {
+                    kind: "commit",
+                    oid: row.commit_id,
+                    isMergeCommit: row.parents.length > 1,
+                  });
+                }
+              }}
+              ondblclick={(event) => {
+                if (row?.kind !== "stash") return;
+                event.preventDefault();
+                event.stopPropagation();
+                const stash = stashes.find(item => item.oid === row.stash_oid);
+                if (stash) void runStashTarget(stash, "apply");
               }}>
               <span class="row-refs">{#if row}{@const labels = splitRowLabels(mergeCommitRefLabels(row.ref_labels, refs))}{#each labels.shown as label}
                 <span class="ref-badge" class:current={label.refs.some(ref => ref.is_head)} role="button" tabindex="0" aria-label={label.currentBranch ? `${label.name}, current branch` : `Checkout ${label.name}`} title={`${label.fullNames.join(", ")}${label.currentBranch ? " (current branch)" : ""}`}
@@ -2959,15 +2965,13 @@
                   onclick={(event) => showHiddenLabels(event, labels.hidden)}
                   onkeydown={(event) => { if (event.key === "Enter" || event.key === " ") showHiddenLabels(event, labels.hidden); }}>+{labels.hidden.length}</span>
               {/if}{/if}</span>
-              <span></span><span class="commit-message">{safeRefLabel(row?.summary ?? "Loading commits…")}{#if row && row.parents.length > 1}<span class="merge-label">MERGE</span>{/if}</span>
+              <span></span><span class="commit-message">{safeRefLabel(row?.summary ?? "Loading history…")}{#if row?.kind === "commit" && row.parents.length > 1}<span class="merge-label">MERGE</span>{/if}</span>
               <span class="commit-author">{safeRefLabel(row?.author ?? "")}</span><span class="commit-date">{row ? date(row.date) : ""}</span>
             </button>
           {/each}
         </div>
         <div class="canvas-position" style:width="{graphWidth}px" style:top="{scrollTop}px">
-          <GraphCanvas rows={visibleRows} start={range.start} {scrollTop} height={viewportHeight} {selected} width={graphWidth} laneWidth={maxLaneWidth} laneViewportWidth={graphLaneWidth} visible={windowVisible} {stashPlacements}
-            onSelectStash={(oid) => { void selectCommit(oid); }}
-            onContextStash={(event, oid) => { const stash = stashes.find(item => item.oid === oid); if (stash) showStashContextMenu(event, stash); }} />
+          <GraphCanvas rows={visibleRows} start={range.start} {scrollTop} height={viewportHeight} {selected} width={graphWidth} laneWidth={maxLaneWidth} laneViewportWidth={graphLaneWidth} visible={windowVisible} />
         </div>
         {#if !initialLoaded}<div class="loading-history">Loading repository history…</div>{/if}
       {/if}
@@ -2995,7 +2999,7 @@
     onkeydown={(event) => handleColumnKeydown(event, "details")}
   ></div>
   <aside id="details-panel" class="details" aria-label="Commit details" aria-busy={detailLoading}>
-    <div class="details-heading"><span>{wipSelected ? "WORKTREE CHANGES" : "COMMIT DETAILS"}</span><span class="detail-symbol">{wipSelected ? "✎" : "⌘"}</span></div>
+    <div class="details-heading"><span>{wipSelected ? "WORKTREE CHANGES" : selectedStash ? "STASH DETAILS" : "COMMIT DETAILS"}</span><span class="detail-symbol">{wipSelected ? "✎" : selectedStash ? "▱" : "⌘"}</span></div>
     {#if wipSelected}
       <div class="worktree-panel">
         <div class="worktree-files">

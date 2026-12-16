@@ -437,7 +437,14 @@ fn stash_and_checkout_runs_in_one_job() {
         .unwrap();
     assert!(finished(&events, &id).ok);
     assert_eq!(git(&fixture.local, &["branch", "--show-current"]), "topic");
-    assert!(git(&fixture.local, &["stash", "list"]).contains("WIP"));
+    assert!(git(&fixture.local, &["stash", "list"]).contains("Left on main"));
+    let returned = backend.checkout_local(&repo_id, "main").unwrap();
+    let returned = finished(&events, &returned);
+    assert!(returned.ok);
+    assert_eq!(returned.message, "You left changes here: Left on main");
+    let action = returned.action.unwrap();
+    assert_eq!(action.kind, "pop_stash");
+    assert_eq!(action.label, "Pop");
 }
 
 #[test]
@@ -467,7 +474,7 @@ fn stash_and_checkout_stashes_conflicting_untracked_files() {
         fs::read_to_string(fixture.local.join("conflict.txt")).unwrap(),
         "topic adds untracked target"
     );
-    assert!(git(&fixture.local, &["stash", "list"]).contains("WIP"));
+    assert!(git(&fixture.local, &["stash", "list"]).contains("Left on main"));
 }
 
 #[test]
@@ -506,7 +513,8 @@ fn stash_push_pop_and_optional_untracked_files_work() {
         .unwrap();
     assert!(finished(&events, &push).ok);
     assert!(!fixture.local.join("untracked.txt").exists());
-    let pop = backend.stash_pop(&repo_id).unwrap();
+    let stash_oid = backend.get_refs(&repo_id).unwrap().stashes[0].oid.clone();
+    let pop = backend.stash_pop(&repo_id, &stash_oid).unwrap();
     assert!(finished(&events, &pop).ok);
     assert_eq!(
         fs::read_to_string(fixture.local.join("untracked.txt")).unwrap(),
@@ -737,5 +745,193 @@ fn merging_a_branch_that_contains_the_current_one_creates_a_merge_commit() {
     assert_eq!(
         git(&fixture.local, &["symbolic-ref", "HEAD"]),
         "refs/heads/main"
+    );
+}
+
+fn stash_with_changed_base(fixture: &Fixture) -> (Backend, String, mpsc::Receiver<Event>, String) {
+    let (backend, repo_id, events) = fixture.backend();
+    fs::write(fixture.local.join("initial.txt"), "stash version\n").unwrap();
+    let push = backend.stash_push(&repo_id, true, Some("knot")).unwrap();
+    assert!(finished(&events, &push).ok);
+    let oid = backend.get_refs(&repo_id).unwrap().stashes[0].oid.clone();
+    fs::write(fixture.local.join("initial.txt"), "upstream version\n").unwrap();
+    git(&fixture.local, &["add", "initial.txt"]);
+    git(&fixture.local, &["commit", "-m", "change stash base"]);
+    (backend, repo_id, events, oid)
+}
+
+#[test]
+fn conflicted_stash_pop_is_visible_and_undo_restores_the_clean_tree() {
+    let fixture = Fixture::new();
+    let (backend, repo_id, events, oid) = stash_with_changed_base(&fixture);
+    let before = fs::read_to_string(fixture.local.join("initial.txt")).unwrap();
+    let before_status = git(&fixture.local, &["status", "--porcelain"]);
+
+    let id = backend.stash_pop(&repo_id, &oid).unwrap();
+    let result = finished(&events, &id);
+    assert!(!result.ok);
+    assert!(result.message.contains("Stash didn't apply cleanly"));
+    let conflicted = backend.get_refs(&repo_id).unwrap();
+    assert!(conflicted.stash_conflict);
+    assert_eq!(conflicted.conflicted_files, 1);
+    assert!(conflicted.stashes.iter().any(|stash| stash.oid == oid));
+    assert!(
+        fs::read_to_string(fixture.local.join("initial.txt"))
+            .unwrap()
+            .contains("<<<<<<<")
+    );
+
+    let blocked_commit = backend
+        .commit(&repo_id, "blocked", "", false, false)
+        .unwrap();
+    let blocked_commit = finished(&events, &blocked_commit);
+    assert!(!blocked_commit.ok);
+    assert!(
+        blocked_commit
+            .message
+            .contains("Resolve or undo the 1 conflicted file")
+    );
+    assert_eq!(blocked_commit.action.unwrap().kind, "focus_conflict_banner");
+
+    let undo = backend.undo_conflicts(&repo_id).unwrap();
+    assert!(finished(&events, &undo).ok);
+    assert_eq!(
+        fs::read_to_string(fixture.local.join("initial.txt")).unwrap(),
+        before
+    );
+    assert_eq!(
+        git(&fixture.local, &["status", "--porcelain"]),
+        before_status
+    );
+    let refs = backend.get_refs(&repo_id).unwrap();
+    assert!(!refs.stash_conflict);
+    assert_eq!(refs.conflicted_files, 0);
+    assert!(refs.stashes.iter().any(|stash| stash.oid == oid));
+}
+
+#[test]
+fn resolving_a_conflicted_stash_drops_only_a_popped_stash() {
+    for pop in [false, true] {
+        let fixture = Fixture::new();
+        let (backend, repo_id, events, oid) = stash_with_changed_base(&fixture);
+        let id = if pop {
+            backend.stash_pop(&repo_id, &oid).unwrap()
+        } else {
+            backend.stash_apply(&repo_id, &oid).unwrap()
+        };
+        assert!(!finished(&events, &id).ok);
+        assert!(backend.get_refs(&repo_id).unwrap().stash_conflict);
+
+        fs::write(fixture.local.join("initial.txt"), "resolved version\n").unwrap();
+        let status = backend.get_worktree_status(&repo_id).unwrap();
+        assert!(!status.conflicted_markers);
+        let resolved = backend.resolve_conflicts(&repo_id).unwrap();
+        assert!(finished(&events, &resolved).ok);
+        let refs = backend.get_refs(&repo_id).unwrap();
+        assert_eq!(refs.conflicted_files, 0);
+        assert!(!refs.stash_conflict);
+        assert_eq!(refs.stashes.iter().any(|stash| stash.oid == oid), !pop);
+        assert_eq!(
+            git(&fixture.local, &["show", ":initial.txt"]),
+            "resolved version"
+        );
+    }
+}
+
+#[test]
+fn commit_refuses_leftover_conflict_markers_with_file_and_line() {
+    let fixture = Fixture::new();
+    let (backend, repo_id, events) = fixture.backend();
+    fs::write(
+        fixture.local.join("initial.txt"),
+        "<<<<<<< ours\nours\n=======\ntheirs\n>>>>>>> theirs\n",
+    )
+    .unwrap();
+    git(&fixture.local, &["add", "initial.txt"]);
+
+    let id = backend
+        .commit(&repo_id, "should be refused", "", false, false)
+        .unwrap();
+    let result = finished(&events, &id);
+    assert!(!result.ok);
+    assert!(
+        result.message.contains("initial.txt:5"),
+        "{}",
+        result.message
+    );
+}
+
+#[test]
+fn dirty_rebase_with_autostash_config_saves_then_restores_changes() {
+    let fixture = Fixture::new();
+    let (backend, repo_id, events) = fixture.backend();
+    commit(&fixture.local, "local commit", "local.txt");
+    let external = fixture.external();
+    let remote_oid = commit(&external, "remote commit", "remote.txt");
+    git(&external, &["push", "origin", "main"]);
+    git(&fixture.local, &["fetch", "origin"]);
+    git(&fixture.local, &["config", "rebase.autoStash", "true"]);
+    fs::write(fixture.local.join("initial.txt"), "dirty before rebase\n").unwrap();
+
+    let refused = backend
+        .rebase_current_onto(&repo_id, "origin/main")
+        .unwrap();
+    let refused = finished(&events, &refused);
+    assert!(!refused.ok);
+    assert!(refused.message.contains("working tree is not clean"));
+    assert!(git(&fixture.local, &["stash", "list"]).is_empty());
+    assert_eq!(
+        fs::read_to_string(fixture.local.join("initial.txt")).unwrap(),
+        "dirty before rebase\n"
+    );
+
+    let id = backend
+        .stash_and_continue(
+            &repo_id,
+            "rebase",
+            "origin/main",
+            "Before rebase origin/main",
+        )
+        .unwrap();
+    let result = finished(&events, &id);
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(git(&fixture.local, &["rev-parse", "HEAD^"]), remote_oid);
+    assert_eq!(
+        fs::read_to_string(fixture.local.join("initial.txt")).unwrap(),
+        "dirty before rebase\n"
+    );
+    assert!(git(&fixture.local, &["stash", "list"]).is_empty());
+    assert_eq!(
+        git(&fixture.local, &["config", "--get", "rebase.autoStash"]),
+        "true"
+    );
+}
+
+#[test]
+fn applying_by_oid_survives_a_newer_stash_shifting_the_index() {
+    let fixture = Fixture::new();
+    let (backend, repo_id, events) = fixture.backend();
+    fs::write(fixture.local.join("initial.txt"), "first stash\n").unwrap();
+    let first = backend
+        .stash_push(&repo_id, true, Some("older stash"))
+        .unwrap();
+    assert!(finished(&events, &first).ok);
+    let first_oid = backend.get_refs(&repo_id).unwrap().stashes[0].oid.clone();
+
+    fs::write(fixture.local.join("initial.txt"), "newer stash\n").unwrap();
+    let second = backend
+        .stash_push(&repo_id, true, Some("newer stash"))
+        .unwrap();
+    assert!(finished(&events, &second).ok);
+    assert_ne!(
+        backend.get_refs(&repo_id).unwrap().stashes[0].oid,
+        first_oid
+    );
+
+    let apply = backend.stash_apply(&repo_id, &first_oid).unwrap();
+    assert!(finished(&events, &apply).ok);
+    assert_eq!(
+        fs::read_to_string(fixture.local.join("initial.txt")).unwrap(),
+        "first stash\n"
     );
 }

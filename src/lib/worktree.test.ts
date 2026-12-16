@@ -9,6 +9,7 @@ const status: WorktreeStatus = {
   unstaged: [file("a.txt"), file("shared.txt")],
   untracked: [],
   conflicted: [],
+  conflicted_markers: false,
   truncated: false,
   generation: 0,
 };

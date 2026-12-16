@@ -6,6 +6,7 @@ const stash = (oid: string, base_oid: string): StashInfo => ({
   index: 0,
   oid,
   message: `stash ${oid}`,
+  branch: null,
   base_oid,
   timestamp: 1,
 });

@@ -105,6 +105,13 @@
 .stash-menu{position:relative}
 .stash-popover{position:absolute;top:calc(100% + 6px);right:0;width:210px;padding:10px;display:grid;gap:10px}
 .stash-popover label{display:flex;align-items:center;gap:7px;font-size:10px}
+.stash-popover label:first-child,.stash-safety-dialog label{display:grid;gap:7px;font-size:10px;color:#b9c5d6}
+.stash-popover input:not([type=checkbox]),.stash-safety-dialog input:not([type=checkbox]){width:100%;padding:7px 8px;background:#141820;color:#e0e7f2;border:1px solid #3d4655}
+.stash-popover>div{display:flex;justify-content:flex-end;gap:5px}
+.stash-safety-dialog{display:grid;gap:10px}
+.stash-safety-dialog>div{margin-top:4px}
+.stash-safety-dialog form{display:grid;gap:10px}
+.stash-safety-dialog form>div{display:flex;justify-content:flex-end;gap:7px;margin-top:4px}
 .stash-popover button{text-align:left}
 .ref-badge{display:inline-flex;align-items:center;gap:4px}
 .ref-badge.current{background:#386454;color:#c0f5dd;border-color:#76c5a5}

@@ -505,40 +505,69 @@ async fn stash_push(
 }
 
 #[tauri::command]
-async fn stash_pop(backend: State<'_, Arc<Backend>>, repo_id: String) -> Result<JobId> {
+async fn stash_pop(
+    backend: State<'_, Arc<Backend>>,
+    repo_id: String,
+    oid: String,
+) -> Result<JobId> {
     let backend = Arc::clone(&backend);
-    blocking(move || backend.stash_pop(&repo_id)).await
+    blocking(move || backend.stash_pop(&repo_id, &oid)).await
 }
 
 #[tauri::command]
 async fn stash_apply(
     backend: State<'_, Arc<Backend>>,
     repo_id: String,
-    index: usize,
+    oid: String,
 ) -> Result<JobId> {
     let backend = Arc::clone(&backend);
-    blocking(move || backend.stash_apply(&repo_id, index)).await
-}
-
-#[tauri::command]
-async fn stash_pop_at(
-    backend: State<'_, Arc<Backend>>,
-    repo_id: String,
-    index: usize,
-) -> Result<JobId> {
-    let backend = Arc::clone(&backend);
-    blocking(move || backend.stash_pop_at(&repo_id, index)).await
+    blocking(move || backend.stash_apply(&repo_id, &oid)).await
 }
 
 #[tauri::command]
 async fn stash_drop(
     backend: State<'_, Arc<Backend>>,
     repo_id: String,
-    index: usize,
-    expected_oid: String,
+    oid: String,
 ) -> Result<JobId> {
     let backend = Arc::clone(&backend);
-    blocking(move || backend.stash_drop(&repo_id, index, &expected_oid)).await
+    blocking(move || backend.stash_drop(&repo_id, &oid)).await
+}
+
+#[tauri::command]
+async fn stash_with_target(
+    backend: State<'_, Arc<Backend>>,
+    repo_id: String,
+    oid: String,
+    pop: bool,
+    message: String,
+) -> Result<JobId> {
+    let backend = Arc::clone(&backend);
+    blocking(move || backend.stash_with_target(&repo_id, &oid, pop, &message)).await
+}
+
+#[tauri::command]
+async fn stash_and_continue(
+    backend: State<'_, Arc<Backend>>,
+    repo_id: String,
+    kind: String,
+    target: String,
+    message: String,
+) -> Result<JobId> {
+    let backend = Arc::clone(&backend);
+    blocking(move || backend.stash_and_continue(&repo_id, &kind, &target, &message)).await
+}
+
+#[tauri::command]
+async fn resolve_conflicts(backend: State<'_, Arc<Backend>>, repo_id: String) -> Result<JobId> {
+    let backend = Arc::clone(&backend);
+    blocking(move || backend.resolve_conflicts(&repo_id)).await
+}
+
+#[tauri::command]
+async fn undo_conflicts(backend: State<'_, Arc<Backend>>, repo_id: String) -> Result<JobId> {
+    let backend = Arc::clone(&backend);
+    blocking(move || backend.undo_conflicts(&repo_id)).await
 }
 
 #[tauri::command]
@@ -1931,8 +1960,11 @@ pub fn run() {
             stash_push,
             stash_pop,
             stash_apply,
-            stash_pop_at,
             stash_drop,
+            stash_with_target,
+            stash_and_continue,
+            resolve_conflicts,
+            undo_conflicts,
             merge_into_current,
             rebase_current_onto,
             cherry_pick,

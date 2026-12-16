@@ -1,6 +1,7 @@
 use crate::model::{BackendError, FileChange, Result, WorktreeStatus};
 use std::{
     hash::{Hash, Hasher},
+    io::BufRead,
     path::Path,
     process::Command,
 };
@@ -37,7 +38,13 @@ pub fn read_worktree_status(path: &Path, is_bare: bool) -> Result<WorktreeStatus
             String::from_utf8_lossy(&output.stderr).trim(),
         ));
     }
-    parse_status(&output.stdout)
+    let mut status = parse_status(&output.stdout)?;
+    status.conflicted_markers = status
+        .conflicted
+        .iter()
+        .any(|file| has_conflict_markers(&path.join(&file.path)));
+    status.fingerprint = status_fingerprint(&status);
+    Ok(status)
 }
 
 #[cfg(test)]
@@ -145,14 +152,38 @@ fn parse_status(bytes: &[u8]) -> Result<WorktreeStatus> {
             break;
         }
     }
+    status.fingerprint = status_fingerprint(&status);
+    Ok(status)
+}
+
+fn status_fingerprint(status: &WorktreeStatus) -> u64 {
     let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
     status.staged.hash(&mut fingerprint);
     status.unstaged.hash(&mut fingerprint);
     status.untracked.hash(&mut fingerprint);
     status.conflicted.hash(&mut fingerprint);
+    status.conflicted_markers.hash(&mut fingerprint);
     status.truncated.hash(&mut fingerprint);
-    status.fingerprint = fingerprint.finish();
-    Ok(status)
+    fingerprint.finish()
+}
+
+fn has_conflict_markers(path: &Path) -> bool {
+    if !matches!(
+        std::fs::symlink_metadata(path).map(|metadata| metadata.file_type().is_file()),
+        Ok(true)
+    ) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    std::io::BufReader::new(file).lines().any(|line| {
+        line.is_ok_and(|line| {
+            line.starts_with("<<<<<<<")
+                || line.starts_with("=======")
+                || line.starts_with(">>>>>>>")
+        })
+    })
 }
 
 fn split_fields(record: &[u8], expected: usize) -> Result<Vec<&[u8]>> {

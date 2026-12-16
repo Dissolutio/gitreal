@@ -262,6 +262,8 @@ export const api = {
     }),
   page: (repoId: string, offset: number, limit: number) =>
     call<GraphPage>("get_graph_page", { repoId, offset, limit }),
+  rowOf: (repoId: string, commitId: string) =>
+    call<number | null>("row_of", { repoId, commitId }),
   detail: (repoId: string, commitId: string) =>
     call<CommitDetail>("get_commit_detail", { repoId, commitId }),
   fileDiff: (repoId: string, source: FileDiffSource, path: string, oldPath?: string | null, force = false) =>
@@ -313,8 +315,12 @@ export const api = {
     call<string>("rebase_current_onto", { repoId, target }),
   cherryPick: (repoId: string, oid: string) =>
     call<string>("cherry_pick", { repoId, oid }),
+  cherryPickNoCommit: (repoId: string, oid: string) =>
+    call<string>("cherry_pick_no_commit", { repoId, oid }),
   revert: (repoId: string, oid: string) =>
     call<string>("revert", { repoId, oid }),
+  revertNoCommit: (repoId: string, oid: string) =>
+    call<string>("revert_no_commit", { repoId, oid }),
   resetCurrent: (repoId: string, oid: string, mode: "soft" | "mixed" | "hard", expectedHead: string) =>
     call<string>("reset_current", { repoId, oid, mode, expectedHead }),
   continueOperation: (repoId: string, kind: OperationInfo["kind"]) =>

@@ -668,9 +668,21 @@ impl Backend {
         self.enqueue_job(repo_id, repository, spec)
     }
 
+    pub fn cherry_pick_no_commit(&self, repo_id: &str, oid: &str) -> Result<JobId> {
+        let repository = self.repository(repo_id)?;
+        let spec = crate::repo::history_ops::cherry_pick_no_commit(repository.path.clone(), oid)?;
+        self.enqueue_job(repo_id, repository, spec)
+    }
+
     pub fn revert(&self, repo_id: &str, oid: &str) -> Result<JobId> {
         let repository = self.repository(repo_id)?;
         let spec = crate::repo::history_ops::revert(repository.path.clone(), oid)?;
+        self.enqueue_job(repo_id, repository, spec)
+    }
+
+    pub fn revert_no_commit(&self, repo_id: &str, oid: &str) -> Result<JobId> {
+        let repository = self.repository(repo_id)?;
+        let spec = crate::repo::history_ops::revert_no_commit(repository.path.clone(), oid)?;
         self.enqueue_job(repo_id, repository, spec)
     }
 
@@ -937,6 +949,21 @@ impl Backend {
         let start = offset.min(snapshot.rows.len());
         let end = start.saturating_add(limit).min(snapshot.rows.len());
         Ok(snapshot.graph_page(start, end, generation))
+    }
+
+    pub fn row_of(&self, repo_id: &str, commit_id: &str) -> Result<Option<usize>> {
+        if !matches!(commit_id.len(), 40 | 64)
+            || !commit_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(BackendError::new(
+                "invalid_commit_id",
+                "Expected a full hexadecimal object ID",
+            ));
+        }
+        let oid = gix::ObjectId::from_hex(commit_id.as_bytes()).map_err(BackendError::git)?;
+        let repository = self.repository(repo_id)?;
+        let (snapshot, _) = repository.snapshot()?;
+        Ok(snapshot.rows.iter().position(|row| row.id == oid))
     }
 
     pub fn get_commit_detail(&self, repo_id: &str, commit_id: &str) -> Result<CommitDetail> {

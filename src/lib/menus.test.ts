@@ -106,10 +106,18 @@ describe("branchMenuItems", () => {
       currentBranch: "main",
     });
     expect(items.map(item => item.id)).toEqual([
-      "checkout-commit", "create-branch", "cherry-pick", "revert-commit",
+      "checkout-commit", "create-branch", "cherry-pick", "cherry-pick-no-commit",
+      "revert-commit", "revert-no-commit",
       "reset-soft", "reset-mixed", "reset-hard", "copy-commit",
     ]);
     expect(items.filter(item => item.id !== "copy-commit").every(item => item.disabled)).toBe(true);
+  });
+
+  it("disables cherry-pick and revert variants for merge commits", () => {
+    const items = commitMenuItems({ running: false, isMergeCommit: true });
+    expect(items.filter(item => item.id.includes("cherry-pick") || item.id.includes("revert"))
+      .every(item => item.disabled)).toBe(true);
+    expect(items.find(item => item.id === "checkout-commit")?.disabled).toBe(false);
   });
 
   it("disables commit mutations during an operation but leaves copy enabled", () => {

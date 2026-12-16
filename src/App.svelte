@@ -21,6 +21,16 @@
   import { updateStore, type UpdateSnackbarEntry } from "./lib/update";
   import { createAutoFetchDebouncer, type AutoFetchReason } from "./lib/autoFetch";
   import { beginBackgroundFetch, finishFetch } from "./lib/autoFetchStatus";
+  import {
+    createPendingSelection,
+    finishPendingSelection,
+    pendingSelectionJobId,
+    pendingSelectionStarted,
+    resolvePendingSelection,
+    type PendingSelection,
+    type ResolvedSelection,
+    type SelectionIntent,
+  } from "./lib/pendingSelection";
   import { canCommit, discardConfirmationText, discardDisabled, groupWorktreeFiles, hasWorktreeChanges, selectFile, shouldConfirmDiscard, summaryTone, worktreeFileCount } from "./lib/worktree";
   import { terminalButtonEmoji, terminalEmojis, terminalSettingChoice, terminalToggleShortcut } from "./lib/terminal";
   import { createLaunchSpinner, type LaunchButton, type LaunchCompletion } from "./lib/launchSpinner";
@@ -40,7 +50,7 @@
     type ColumnWidths,
   } from "./lib/columns";
 
-  type MenuTarget = { kind: "ref"; ref: RefInfo } | { kind: "commit"; oid: string } | { kind: "stash"; stash: StashInfo } | { kind: "worktree"; file: FileChange; staged: boolean; paths: string[] };
+  type MenuTarget = { kind: "ref"; ref: RefInfo } | { kind: "commit"; oid: string; isMergeCommit: boolean } | { kind: "stash"; stash: StashInfo } | { kind: "worktree"; file: FileChange; staged: boolean; paths: string[] };
   type DiscardConfirmation = { repoId: string; files: FileChange[]; all: boolean; truncated: boolean; dontAskAgain: boolean };
   type PromptState = { kind: "create" | "rename"; x: number; y: number; ref?: RefInfo; oid: string; name: string; checkout: boolean; message: string };
   type ColumnDrag = {
@@ -154,6 +164,7 @@
   let cache = new PageCache<GraphRow>();
   const caches = new Map<string, PageCache<GraphRow>>();
   const operationStates = new Map<string, { operation: OperationInfo | null; conflictedFiles: number }>();
+  const pendingSelections = new Map<string, PendingSelection>();
   const pending = new Set<number>();
   const failed = new Set<number>();
   /** Repositories opened without a tab, only for one fetch. */
@@ -209,6 +220,7 @@
         running: activeRepoRunning,
         currentBranch,
         operationInProgress: operation !== null,
+        isMergeCommit: contextMenu.target.isMergeCommit,
       });
     }
     const ref = contextMenu.target.ref;
@@ -290,6 +302,8 @@
   }
 
   function activateView(tab: RepoTab | undefined) {
+    ++selectionEpoch;
+    pendingSelections.clear();
     closeFileDiff();
     discardConfirmation = null;
     amendRequest += 1;
@@ -570,6 +584,8 @@
 
   async function openPulls() {
     pullsActive = true;
+    ++selectionEpoch;
+    pendingSelections.clear();
     contextMenu = null;
     labelPopup = null;
     inlinePrompt = null;
@@ -912,6 +928,7 @@
   function selectWip() {
     if (!repository) return;
     closeFileDiff();
+    ++selectionEpoch;
     selected = WIP_SELECTION;
     selectedWorktreeFiles = [];
     detail = null;
@@ -919,6 +936,66 @@
     detailLoading = false;
     saveActiveTab();
     void refreshWorktree();
+  }
+
+  async function applyResolvedSelection(
+    repoId: string,
+    path: string,
+    target: ResolvedSelection,
+    expectedSelectionEpoch: number,
+  ) {
+    if (
+      repository?.repo_id !== repoId ||
+      activePath !== path ||
+      selectionEpoch !== expectedSelectionEpoch
+    ) return;
+    if (target.kind === "wip") {
+      selectWip();
+      return;
+    }
+
+    let rowIndex: number | null;
+    try {
+      rowIndex = await api.rowOf(repoId, target.oid);
+    } catch (failure) {
+      if (repository?.repo_id === repoId && activePath === path && selectionEpoch === expectedSelectionEpoch) {
+        error = nativeError(failure);
+      }
+      return;
+    }
+    if (
+      repository?.repo_id !== repoId ||
+      activePath !== path ||
+      selectionEpoch !== expectedSelectionEpoch
+    ) return;
+    if (rowIndex === null) {
+      error = { code: "unknown_commit", message: "The selected commit is not in the refreshed history." };
+      return;
+    }
+
+    const repoToken = epoch;
+    const offset = Math.floor(rowIndex / PAGE_SIZE) * PAGE_SIZE;
+    if (!cache.has(offset)) await loadPage(repoId, offset, repoToken);
+    if (
+      repository?.repo_id !== repoId ||
+      activePath !== path ||
+      epoch !== repoToken ||
+      selectionEpoch !== expectedSelectionEpoch
+    ) return;
+    const row = cache.row(rowIndex);
+    if (!row || row.commit_id !== target.oid) {
+      error ??= { code: "history_page", message: "Could not load the selected commit's history row." };
+      return;
+    }
+
+    const nextScrollTop = Math.max(
+      0,
+      rowIndex * ROW_HEIGHT - Math.floor((viewportHeight - ROW_HEIGHT) / 2),
+    );
+    if (viewport) viewport.scrollTop = nextScrollTop;
+    scrollTop = nextScrollTop;
+    revision++;
+    void selectCommit(target.oid);
   }
 
   async function runStage(paths?: string[]) {
@@ -1116,7 +1193,7 @@
     );
   }
 
-  async function refreshRepository(event: { repo_id: string; generation: number }) {
+  async function refreshRepository(event: { repo_id: string; generation: number }, force = false) {
     const owner = tabs.find(tab => tab.repository?.repo_id === event.repo_id);
     if (!windowVisible) {
       if (owner) {
@@ -1131,9 +1208,9 @@
       caches.delete(owner.path);
       return;
     }
-    if (!repository || event.repo_id !== repository.repo_id || event.generation <= eventGeneration) return;
+    if (!repository || event.repo_id !== repository.repo_id || (!force && event.generation <= eventGeneration)) return;
     const repoId = repository.repo_id;
-    eventGeneration = event.generation;
+    eventGeneration = Math.max(eventGeneration, event.generation);
     const token = ++epoch;
     const selectedAtRefresh = selected;
     const selectionToken = selectionEpoch;
@@ -1164,6 +1241,27 @@
       }
       saveActiveTab();
       opening = false;
+      const pendingSelection = pendingSelections.get(repoId);
+      if (pendingSelection) {
+        const resolution = resolvePendingSelection(pendingSelection, {
+          repoId,
+          path: activePath ?? "",
+          selectionEpoch,
+          generation: result.generation,
+          head: result.refs.find(ref => ref.kind === "head" && ref.is_head)?.target ?? null,
+        });
+        if (resolution.pending) pendingSelections.set(repoId, resolution.pending);
+        else pendingSelections.delete(repoId);
+        if (resolution.selection) {
+          await applyResolvedSelection(
+            repoId,
+            pendingSelection.path,
+            resolution.selection,
+            pendingSelection.selectionEpoch,
+          );
+          return;
+        }
+      }
       if (selectedAtRefresh && selectedAtRefresh !== WIP_SELECTION && selectionToken === selectionEpoch) {
         try {
           const nextDetail = await api.detail(repoId, selectedAtRefresh);
@@ -1262,6 +1360,21 @@
     return tabs.find(tab => tab.repository?.repo_id === repoId)?.name ?? tablessRepos.get(repoId) ?? repoId;
   }
 
+  function selectionIntentForJob(kind: string): SelectionIntent | null {
+    if (kind === "cherry-pick-no-commit" || kind === "revert-no-commit") return { kind: "wip" };
+    if (
+      kind === "checkout" ||
+      kind === "checkout-remote" ||
+      kind === "checkout-commit" ||
+      kind === "cherry-pick" ||
+      kind === "revert" ||
+      kind === "merge" ||
+      kind === "rebase" ||
+      kind === "stash-and-checkout"
+    ) return { kind: "head" };
+    return null;
+  }
+
   function startJob(event: JobStartedEvent) {
     if (event.background) {
       backgroundFetchingRepoIds = beginBackgroundFetch(
@@ -1273,6 +1386,35 @@
     requestingRepoIds = requestingRepoIds.filter(repoId => repoId !== event.repo_id);
     runningJobs.set(event.job_id, event.repo_id);
     runningRepoIds = [...new Set(runningJobs.values())];
+    const intent = selectionIntentForJob(event.kind);
+    if (
+      intent &&
+      repository?.repo_id === event.repo_id &&
+      activePath
+    ) {
+      const current = pendingSelections.get(event.repo_id);
+      if (current) {
+        const attached = pendingSelectionStarted(current, event);
+        if (attached.jobId === event.job_id) pendingSelections.set(event.repo_id, attached);
+      } else {
+        const pending = createPendingSelection({
+          repoId: event.repo_id,
+          path: activePath,
+          jobKind: event.kind,
+          selectionEpoch,
+          beforeHead: refs.find(ref => ref.kind === "head" && ref.is_head)?.target ?? null,
+          beforeGeneration: generation,
+          intent,
+        });
+        pendingSelections.set(event.repo_id, pendingSelectionStarted(pending, event));
+      }
+    } else {
+      const current = pendingSelections.get(event.repo_id);
+      if (current) {
+        const attached = pendingSelectionStarted(current, event);
+        if (attached.jobId === event.job_id) pendingSelections.set(event.repo_id, attached);
+      }
+    }
     snackbarStore.jobStarted(event, repositoryNameFor(event.repo_id));
   }
 
@@ -1283,6 +1425,34 @@
       runningRepoIds = [...new Set(runningJobs.values())];
     }
     snackbarStore.jobFinished(event, repositoryNameFor(event.repo_id));
+    const pendingSelection = pendingSelections.get(event.repo_id);
+    if (pendingSelection) {
+      const selectConflicts = pendingSelection.intent.kind === "wip"
+        && (event.kind === "cherry-pick-no-commit" || event.kind === "revert-no-commit")
+        && !event.ok
+        && event.message.includes("conflicted file");
+      const completed = finishPendingSelection(pendingSelection, event, selectConflicts);
+      if (completed === null) {
+        pendingSelections.delete(event.repo_id);
+      } else if (completed !== pendingSelection) {
+        pendingSelections.set(event.repo_id, completed);
+        if (completed.complete) {
+          if (
+            activePath === completed.path &&
+            repository?.repo_id === event.repo_id &&
+            selectionEpoch === completed.selectionEpoch &&
+            !pullsActive
+          ) {
+            void refreshRepository({
+              repo_id: event.repo_id,
+              generation: Math.max(eventGeneration, completed.beforeGeneration),
+            }, true);
+          } else {
+            pendingSelections.delete(event.repo_id);
+          }
+        }
+      }
+    }
     closeTabless(event.repo_id);
     if (event.kind === "discard" && event.ok && fileDiffSource?.kind === "worktree_unstaged") {
       const paths = Array.isArray(event.action?.payload?.paths)
@@ -1657,16 +1827,37 @@
     label: string,
     enqueue: (repoId: string) => Promise<string>,
     allowDuringOperation = false,
+    selectionIntent?: SelectionIntent,
   ) {
     if (!repository || activeRepoRunning || (operation !== null && !allowDuringOperation)) return;
     const repo = repository;
     label = safeRefLabel(label);
+    const selectionPlan = selectionIntent && activePath
+      ? createPendingSelection({
+        repoId: repo.repo_id,
+        path: activePath,
+        jobKind: kind,
+        selectionEpoch,
+        beforeHead: refs.find(ref => ref.kind === "head" && ref.is_head)?.target ?? null,
+        beforeGeneration: generation,
+        intent: selectionIntent,
+      })
+      : null;
+    if (selectionPlan) pendingSelections.set(repo.repo_id, selectionPlan);
     requestingRepoIds = [...new Set([...requestingRepoIds, repo.repo_id])];
     let enqueued = false;
     try {
-      await enqueue(repo.repo_id);
+      const jobId = await enqueue(repo.repo_id);
       enqueued = true;
+      const current = pendingSelections.get(repo.repo_id);
+      if (selectionPlan && current?.selectionEpoch === selectionPlan.selectionEpoch) {
+        pendingSelections.set(repo.repo_id, pendingSelectionJobId(current, jobId));
+      }
     } catch (failure) {
+      const current = pendingSelections.get(repo.repo_id);
+      if (selectionPlan && current?.selectionEpoch === selectionPlan.selectionEpoch) {
+        pendingSelections.delete(repo.repo_id);
+      }
       showOperationError(repo, kind, label, failure);
     } finally {
       if (!enqueued) requestingRepoIds = requestingRepoIds.filter(repoId => repoId !== repo.repo_id);
@@ -1729,13 +1920,25 @@
       remoteCheckoutPrompt = { local, remote: ref, x: bounds.left, y: bounds.bottom };
       return;
     }
-    void enqueueCustom("checkout-remote", `Checkout ${safeRefLabel(ref.name)}`, repoId => api.checkoutRemote(repoId, ref.name));
+    void enqueueCustom(
+      "checkout-remote",
+      `Checkout ${safeRefLabel(ref.name)}`,
+      repoId => api.checkoutRemote(repoId, ref.name),
+      false,
+      { kind: "head" },
+    );
   }
 
   function doubleClickRef(event: Event, ref: RefInfo) {
     event.preventDefault();
     if (ref.kind === "local" && !ref.is_head) {
-      void enqueueCustom("checkout", `Checkout ${safeRefLabel(ref.name)}`, repoId => api.checkoutLocal(repoId, ref.name));
+      void enqueueCustom(
+        "checkout",
+        `Checkout ${safeRefLabel(ref.name)}`,
+        repoId => api.checkoutLocal(repoId, ref.name),
+        false,
+        { kind: "head" },
+      );
     } else if (ref.kind === "remote") {
       startRemoteCheckout(ref, event);
     }
@@ -1751,7 +1954,7 @@
       ref: source,
       oid: target.kind === "commit" ? target.oid : source?.target ?? "",
       name: kind === "rename" ? source?.name ?? "" : "new-branch",
-      checkout: false,
+      checkout: true,
       message: "",
     };
   }
@@ -1769,6 +1972,8 @@
     if (prompt.kind === "create") {
       await enqueueCustom("create-branch", `Create branch ${safeRefLabel(prompt.name)}`, repoId =>
         api.createBranch(repoId, prompt.name, prompt.oid, prompt.checkout),
+        false,
+        prompt.checkout ? { kind: "head" } : undefined,
       );
     } else if (prompt.ref?.kind === "local") {
       await enqueueCustom("rename-branch", `Rename ${safeRefLabel(prompt.ref.name)}`, repoId =>
@@ -1815,16 +2020,38 @@
       if (id === "checkout-commit" && window.confirm(`Checkout commit ${target.oid.slice(0, 7)} in detached HEAD?`)) {
         await enqueueCustom("checkout-commit", `Checkout commit ${target.oid.slice(0, 7)}`, repoId =>
           api.checkoutCommit(repoId, target.oid),
+          false,
+          { kind: "commit", oid: target.oid },
         );
       } else if (id === "create-branch") {
         startInlinePrompt("create", target);
       } else if (id === "cherry-pick") {
         await enqueueCustom("cherry-pick", `Cherry-pick ${target.oid.slice(0, 7)}`, repoId =>
           api.cherryPick(repoId, target.oid),
+          false,
+          { kind: "head" },
+        );
+      } else if (id === "cherry-pick-no-commit") {
+        await enqueueCustom(
+          "cherry-pick-no-commit",
+          `Cherry-pick changes from ${target.oid.slice(0, 7)}`,
+          repoId => api.cherryPickNoCommit(repoId, target.oid),
+          false,
+          { kind: "wip" },
         );
       } else if (id === "revert-commit") {
         await enqueueCustom("revert", `Revert ${target.oid.slice(0, 7)}`, repoId =>
           api.revert(repoId, target.oid),
+          false,
+          { kind: "head" },
+        );
+      } else if (id === "revert-no-commit") {
+        await enqueueCustom(
+          "revert-no-commit",
+          `Revert changes from ${target.oid.slice(0, 7)}`,
+          repoId => api.revertNoCommit(repoId, target.oid),
+          false,
+          { kind: "wip" },
         );
       } else if (id === "reset-soft" || id === "reset-mixed" || id === "reset-hard") {
         const mode = id.slice("reset-".length) as "soft" | "mixed" | "hard";
@@ -1847,14 +2074,24 @@
     if (id === "merge-into-current" && (ref.kind === "local" || ref.kind === "remote")) {
       await enqueueCustom("merge", `Merge ${safeRefLabel(ref.name)} into ${currentBranch ? safeRefLabel(currentBranch) : "current branch"}`, repoId =>
         api.mergeIntoCurrent(repoId, ref.name),
+        false,
+        { kind: "head" },
       );
     } else if (id === "rebase-current-onto" && (ref.kind === "local" || ref.kind === "remote")) {
       await enqueueCustom("rebase", `Rebase ${currentBranch ? safeRefLabel(currentBranch) : "current branch"} onto ${safeRefLabel(ref.name)}`, repoId =>
         api.rebaseCurrentOnto(repoId, ref.name),
+        false,
+        { kind: "head" },
       );
     } else if (id === "checkout") {
       if (ref.kind === "local") {
-        await enqueueCustom("checkout", `Checkout ${safeRefLabel(ref.name)}`, repoId => api.checkoutLocal(repoId, ref.name));
+        await enqueueCustom(
+          "checkout",
+          `Checkout ${safeRefLabel(ref.name)}`,
+          repoId => api.checkoutLocal(repoId, ref.name),
+          false,
+          { kind: "head" },
+        );
       } else if (ref.kind === "remote") {
         startRemoteCheckout(ref);
       }
@@ -1970,6 +2207,8 @@
       if (targetKind && target && repository?.repo_id === entry.repo_id) {
         await enqueueCustom("stash-and-checkout", action.label, repoId =>
           api.stashAndCheckout(repoId, targetKind, target),
+          false,
+          { kind: "head" },
         );
       }
     }
@@ -2529,7 +2768,13 @@
               aria-label={row ? `${safeRefLabel(row.summary)}, ${safeRefLabel(row.author)}, ${row.commit_id.slice(0, 7)}` : "Loading commit"}
               aria-pressed={!!row && row.commit_id === selected}
               onclick={() => { if (row) void selectCommit(row.commit_id); }}
-              oncontextmenu={(event) => { if (row) showContextMenu(event, { kind: "commit", oid: row.commit_id }); }}>
+              oncontextmenu={(event) => {
+                if (row) showContextMenu(event, {
+                  kind: "commit",
+                  oid: row.commit_id,
+                  isMergeCommit: row.parents.length > 1,
+                });
+              }}>
               <span class="row-refs">{#if row}{@const labels = splitRowLabels(mergeCommitRefLabels(row.ref_labels, refs))}{#each labels.shown as label}
                 <span class="ref-badge" class:current={label.refs.some(ref => ref.is_head)} role="button" tabindex="0" aria-label={label.currentBranch ? `${label.name}, current branch` : `Checkout ${label.name}`} title={`${label.fullNames.join(", ")}${label.currentBranch ? " (current branch)" : ""}`}
                   onkeydown={(event) => {
@@ -2757,7 +3002,7 @@
     <div class="branch-prompt remote-checkout-prompt" style:left="{remoteCheckoutPrompt.x}px" style:top="{remoteCheckoutPrompt.y}px" role="dialog" aria-label="Choose remote branch checkout">
       <p>Local {safeRefLabel(remoteCheckoutPrompt.local.name)} is at {remoteCheckoutPrompt.local.target?.slice(0, 7)}, {safeRefLabel(remoteCheckoutPrompt.remote.name)} is at {remoteCheckoutPrompt.remote.target?.slice(0, 7)}.</p>
       <div>
-        <button disabled={activeRepoMutationsDisabled} onclick={() => { const local = remoteCheckoutPrompt!.local; remoteCheckoutPrompt = null; void enqueueCustom("checkout", `Checkout ${safeRefLabel(local.name)}`, repoId => api.checkoutLocal(repoId, local.name)); }}>Checkout local</button>
+        <button disabled={activeRepoMutationsDisabled} onclick={() => { const local = remoteCheckoutPrompt!.local; remoteCheckoutPrompt = null; void enqueueCustom("checkout", `Checkout ${safeRefLabel(local.name)}`, repoId => api.checkoutLocal(repoId, local.name), false, { kind: "head" }); }}>Checkout local</button>
         <button disabled={activeRepoMutationsDisabled} onclick={() => { const prompt = remoteCheckoutPrompt!; remoteCheckoutPrompt = null; void enqueueCustom("reset-local-to-remote", `Reset ${safeRefLabel(prompt.local.name)} to ${safeRefLabel(prompt.remote.name)}`, repoId => api.resetLocalToRemote(repoId, prompt.local.name, prompt.remote.name, prompt.local.target!)); }}>Reset local to {safeRefLabel(remoteCheckoutPrompt.remote.name)}</button>
         <button onclick={() => { remoteCheckoutPrompt = null; }}>Cancel</button>
       </div>

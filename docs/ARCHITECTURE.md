@@ -53,7 +53,7 @@ string }`.
 | `close_repo` | `repoId` | Releases the repository handle and its job queue. |
 | `get_refs` | `repoId` | `{ refs, stashes, operation, conflicted_files, stash_conflict, generation }`. |
 | `get_worktree_status` | `repoId` | `{ staged, unstaged, untracked, conflicted, conflicted_markers, truncated, generation }`. |
-| `get_graph_page` | `repoId`, `offset`, `limit` | `{ rows, total, max_lane, generation }`; limit must be 1–500. |
+| `get_graph_page` | `repoId`, `offset`, `limit` | `{ rows, total, commit_count, max_lane, generation }`; `total` includes virtual stash rows, while `commit_count` counts commits only; limit must be 1–500. |
 | `get_commit_detail` | `repoId`, full `commitId` | Commit message, author, Unix timestamp, parents and changed paths. |
 | `get_file_diff` | `repoId`, `source`, `path`, optional `oldPath`, optional `force` | Text/binary and size metadata, diff lines, hunks and added/removed counts. |
 
@@ -77,10 +77,13 @@ present. It is refreshed when a repository opens, after operations, when
 relevant Git metadata changes, and on relevant UI activation/selection. It is
 not computed while paging history.
 
-Graph pages contain rows with commit metadata, reference labels, a lane, parent
-IDs and parent edges. Edges connect the row to its parents, including lanes that
-continue through a page boundary. `max_lane` is the widest lane index in the
-snapshot.
+Graph pages contain discriminated commit and stash rows, metadata, reference
+labels, a lane, parent IDs and parent edges. Stashes are virtual rows placed by
+their reflog date above the first older commit, clamped above their base commit.
+Their first-parent edge is dotted and remains connected through intermediate
+rows and page boundaries; stash index and untracked parents are not graph rows.
+`total` counts all rows and `commit_count` excludes stashes. `max_lane` is the
+widest lane index in the snapshot.
 
 Commit detail accepts a full 40- or 64-character hexadecimal object ID in the
 current snapshot (or a known stash), not a revision expression. Changed paths
@@ -221,11 +224,13 @@ Repository and worktree generations let the frontend discard stale responses.
 
 ## Layout, refresh and performance
 
-The reader walks reachable commits from reference targets in topological order
-and keeps a compact snapshot of commit rows, parent indexes and lane
-assignments. Lane-occupancy checkpoints are stored every 256 rows; graph edges
-are reconstructed only for the requested page. Page sizes are bounded at 500,
-and the frontend keeps a bounded page cache.
+The reader walks reachable commits from reference targets and stash base
+commits in topological order and keeps a compact snapshot of commit rows,
+virtual stash rows, parent indexes and lane assignments. Stash-only row
+metadata is stored separately so commit rows do not carry stash fields.
+Lane-occupancy checkpoints are stored every 256 rows; graph edges are
+reconstructed only for the requested page. Page sizes are bounded at 500, and
+the frontend keeps a bounded page cache.
 
 When refs move, Gitreal rebuilds the graph snapshot. A status-only refresh
 updates status and operation state without rebuilding unchanged graph lanes.

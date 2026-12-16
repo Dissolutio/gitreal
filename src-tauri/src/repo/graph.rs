@@ -8,6 +8,7 @@ const CHECKPOINT_INTERVAL: usize = 256;
 pub(crate) struct LaneCheckpoint {
     pub row: usize,
     pub lanes: Vec<Option<u32>>,
+    pub dotted_lanes: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -17,8 +18,12 @@ pub(crate) struct LaneLayout {
     pub max_lane: usize,
 }
 
-pub(crate) fn assign_lanes(parents: &[Vec<u32>]) -> LaneLayout {
+pub(crate) fn assign_lanes_with_stashes(
+    parents: &[Vec<u32>],
+    stash_rows: &[(usize, usize)],
+) -> LaneLayout {
     let mut lanes: Vec<Option<u32>> = Vec::new();
+    let mut dotted_lanes: Vec<u8> = Vec::new();
     let mut assigned = Vec::with_capacity(parents.len());
     let mut checkpoints = Vec::new();
     let mut max_lane = 0;
@@ -28,6 +33,7 @@ pub(crate) fn assign_lanes(parents: &[Vec<u32>]) -> LaneLayout {
             checkpoints.push(LaneCheckpoint {
                 row: row_index,
                 lanes: lanes.clone(),
+                dotted_lanes: dotted_lanes.clone(),
             });
         }
 
@@ -36,9 +42,11 @@ pub(crate) fn assign_lanes(parents: &[Vec<u32>]) -> LaneLayout {
             .iter()
             .position(|id| *id == Some(row_index))
             .unwrap_or_else(|| vacant_lane(&mut lanes));
+        dotted_lanes.resize(lanes.len(), 0);
         assigned.push(lane as u32);
         max_lane = max_lane.max(lane);
         lanes[lane] = None;
+        dotted_lanes[lane] = 0;
 
         for (parent_index, parent) in row_parents.iter().copied().enumerate() {
             let existing = lanes.iter().position(|id| *id == Some(parent));
@@ -63,10 +71,18 @@ pub(crate) fn assign_lanes(parents: &[Vec<u32>]) -> LaneLayout {
                 }
             };
             max_lane = max_lane.max(target);
+            dotted_lanes.resize(lanes.len(), 0);
+            if stash_rows
+                .binary_search_by_key(&(row_index as usize), |(row, _)| *row)
+                .is_ok()
+            {
+                dotted_lanes[target] = 1;
+            }
         }
 
         while lanes.last() == Some(&None) {
             lanes.pop();
+            dotted_lanes.pop();
         }
     }
 
@@ -82,6 +98,7 @@ pub(crate) fn page_edges(
     layout: &LaneLayout,
     start: usize,
     end: usize,
+    stash_rows: &[(usize, usize)],
     id_for_row: impl Fn(u32) -> Arc<str>,
 ) -> Vec<Vec<GraphEdge>> {
     if start >= end {
@@ -93,6 +110,7 @@ pub(crate) fn page_edges(
         .get(start / CHECKPOINT_INTERVAL)
         .expect("every non-empty page has an earlier lane checkpoint");
     let mut lanes = checkpoint.lanes.clone();
+    let mut dotted_lanes = checkpoint.dotted_lanes.clone();
     let mut lane_by_row: HashMap<_, _> = lanes
         .iter()
         .enumerate()
@@ -108,11 +126,13 @@ pub(crate) fn page_edges(
             .remove(&row_index)
             .unwrap_or_else(|| vacant_lane(&mut lanes));
         debug_assert_eq!(layout.lanes[row_index as usize], lane as u32);
+        dotted_lanes.resize(lanes.len(), 0);
         if lane_ids.len() < lanes.len() {
             lane_ids.resize_with(lanes.len(), || None);
         }
         lanes[lane] = None;
         lane_ids[lane] = None;
+        dotted_lanes[lane] = 0;
 
         let include_edges = row_index as usize >= start;
         let mut edges = if include_edges {
@@ -128,6 +148,7 @@ pub(crate) fn page_edges(
                     from_lane: index,
                     to_lane: index,
                     parent_id: lane_ids[index].as_ref().unwrap().clone(),
+                    dotted: dotted_lanes[index] != 0,
                 })
             }));
         }
@@ -161,11 +182,19 @@ pub(crate) fn page_edges(
                     target
                 }
             };
+            dotted_lanes.resize(lanes.len(), 0);
+            let dotted = stash_rows
+                .binary_search_by_key(&(row_index as usize), |(row, _)| *row)
+                .is_ok();
+            if dotted {
+                dotted_lanes[target] = 1;
+            }
             if include_edges {
                 edges.push(GraphEdge {
                     from_lane: lane,
                     to_lane: target,
                     parent_id: lane_ids[target].as_ref().unwrap().clone(),
+                    dotted,
                 });
             }
         }
@@ -173,6 +202,7 @@ pub(crate) fn page_edges(
         while lanes.last() == Some(&None) {
             lanes.pop();
             lane_ids.pop();
+            dotted_lanes.pop();
         }
         if include_edges {
             page.push(edges);
@@ -211,15 +241,17 @@ mod tests {
         let ids: Vec<_> = (0..history.len())
             .map(|index| ObjectId::from_hex(format!("{:040x}", index + 1).as_bytes()).unwrap())
             .collect();
-        let layout = assign_lanes(&parents);
-        let edges = page_edges(&parents, &layout, 0, history.len(), |index| {
+        let layout = assign_lanes_with_stashes(&parents, &[]);
+        let edges = page_edges(&parents, &layout, 0, history.len(), &[], |index| {
             Arc::from(ids[index as usize].to_string())
         });
         let rows: Vec<_> = history
             .iter()
             .enumerate()
             .map(|(index, (id, parents))| GraphRow {
-                commit_id: (*id).into(),
+                identity: crate::model::GraphRowKind::Commit {
+                    commit_id: (*id).into(),
+                },
                 lane: layout.lanes[index] as usize,
                 parent_edges: edges[index].clone(),
                 ref_labels: vec![],
@@ -346,8 +378,8 @@ mod tests {
         let ids: Vec<_> = (0..row_count)
             .map(|index| ObjectId::from_hex(format!("{:040x}", index + 1).as_bytes()).unwrap())
             .collect();
-        let layout = assign_lanes(&parents);
-        let all = page_edges(&parents, &layout, 0, row_count, |index| {
+        let layout = assign_lanes_with_stashes(&parents, &[]);
+        let all = page_edges(&parents, &layout, 0, row_count, &[], |index| {
             Arc::from(ids[index as usize].to_string())
         });
         for size in 1..=row_count {
@@ -359,6 +391,56 @@ mod tests {
                         &layout,
                         start,
                         (start + size).min(row_count),
+                        &[],
+                        |index| Arc::from(ids[index as usize].to_string()),
+                    )
+                })
+                .collect();
+            assert_eq!(all, paged);
+        }
+    }
+
+    #[test]
+    fn stash_dotted_parent_edge_continues_across_lane_checkpoints() {
+        let row_count = 600;
+        let parents: Vec<Vec<_>> = (0..row_count)
+            .map(|index| {
+                if index == 0 {
+                    vec![(row_count - 1) as u32]
+                } else if index + 1 < row_count {
+                    vec![(index + 1) as u32]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        let ids: Vec<_> = (0..row_count)
+            .map(|index| ObjectId::from_hex(format!("{:040x}", index + 1).as_bytes()).unwrap())
+            .collect();
+        let layout = assign_lanes_with_stashes(&parents, &[(0, 0)]);
+        let all = page_edges(&parents, &layout, 0, row_count, &[(0, 0)], |index| {
+            Arc::from(ids[index as usize].to_string())
+        });
+        let base_id = ids[row_count - 1].to_string();
+        assert!(all[0][0].dotted);
+        for row_edges in &all[1..row_count - 1] {
+            assert!(
+                row_edges
+                    .iter()
+                    .any(|edge| { edge.parent_id.as_ref() == base_id && edge.dotted })
+            );
+        }
+
+        for size in [1, 17, 256, 500] {
+            let paged: Vec<_> = (0..row_count)
+                .step_by(size)
+                .flat_map(|start| {
+                    page_edges(
+                        &parents,
+                        &layout,
+                        start,
+                        (start + size).min(row_count),
+                        &[(0, 0)],
                         |index| Arc::from(ids[index as usize].to_string()),
                     )
                 })
@@ -378,7 +460,7 @@ mod tests {
                 }
             })
             .collect();
-        let layout = assign_lanes(&parents);
+        let layout = assign_lanes_with_stashes(&parents, &[]);
         assert_eq!(layout.lanes.len(), 50_000);
         assert!(layout.lanes.iter().all(|lane| *lane == 0));
     }

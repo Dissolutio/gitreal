@@ -132,9 +132,8 @@ export interface WorktreeStatus {
 export interface RepoChangedEvent { repo_id: string; generation: number }
 export interface WorktreeChangedEvent { repo_id: string; generation: number }
 export interface RepoErrorEvent { repo_id: string; message: string }
-export interface GraphEdge { from_lane: number; to_lane: number; parent_id: string }
-export interface GraphRow {
-  commit_id: string;
+export interface GraphEdge { from_lane: number; to_lane: number; parent_id: string; dotted: boolean }
+interface GraphRowBase {
   lane: number;
   parent_edges: GraphEdge[];
   ref_labels: string[];
@@ -143,7 +142,17 @@ export interface GraphRow {
   date: number;
   parents: string[];
 }
-export interface GraphPage { rows: GraphRow[]; total: number; max_lane: number; generation: number }
+export type GraphRow = GraphRowBase & (
+  | { kind: "commit"; commit_id: string }
+  | { kind: "stash"; stash_oid: string; index: number }
+);
+export interface GraphPage {
+  rows: GraphRow[];
+  total: number;
+  commit_count: number;
+  max_lane: number;
+  generation: number;
+}
 export interface ChangedPath {
   path: string;
   status: "added" | "modified" | "deleted" | "renamed";

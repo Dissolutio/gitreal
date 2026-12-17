@@ -300,6 +300,8 @@ export const api = {
     call<string>("checkout_remote", { repoId, remoteBranch }),
   resetLocalToRemote: (repoId: string, branch: string, remoteBranch: string, expectedLocalOid: string) =>
     call<string>("reset_local_to_remote", { repoId, branch, remoteBranch, expectedLocalOid }),
+  resetAndCheckout: (repoId: string, branch: string, remoteBranch: string, expectedLocalOid: string) =>
+    call<string>("reset_and_checkout", { repoId, branch, remoteBranch, expectedLocalOid }),
   checkoutCommit: (repoId: string, oid: string) =>
     call<string>("checkout_commit", { repoId, oid }),
   createBranch: (repoId: string, name: string, atOid: string, checkout: boolean) =>

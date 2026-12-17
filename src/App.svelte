@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
   import Tabs from "./Tabs.svelte";
   import GraphCanvas from "./GraphCanvas.svelte";
@@ -143,6 +143,8 @@
   let fileDiffRequest = 0;
   let total = $state(0);
   let commitCount = $state(0);
+  /** Whether the cached pages start with the virtual WIP row (see `keepRowsInPlace`). */
+  let hasWip = false;
   let maxLane = $state(0);
   let initialLoaded = $state(false);
   let scrollTop = $state(0);
@@ -201,6 +203,11 @@
   );
   const currentBranch = $derived(refs.find(ref => ref.kind === "local" && ref.is_head)?.name ?? null);
   const wipSelected = $derived(selected === WIP_SELECTION);
+  /** What `selected` holds when this history row is selected. */
+  function rowSelectionId(row: GraphRow): string {
+    return row.kind === "stash" ? row.stash_oid : row.kind === "wip" ? WIP_SELECTION : row.commit_id;
+  }
+  const changedFilesLabel = (count: number) => `${count} changed file${count === 1 ? "" : "s"}`;
   const selectedStash = $derived(stashes.find(stash => stash.oid === selected) ?? null);
   const changedFileCount = $derived(worktreeFileCount(worktreeStatus));
   const summaryCounterTone = $derived(summaryTone(draftSummary.length));
@@ -286,6 +293,7 @@
     tab.amend = amend;
     tab.total = total;
     tab.commitCount = commitCount;
+    tab.hasWip = hasWip;
     tab.initialLoaded = initialLoaded;
     tab.maxLane = maxLane;
     tab.generation = generation;
@@ -331,6 +339,7 @@
     detailLoading = false;
     total = tab?.total ?? 0;
     commitCount = tab?.commitCount ?? 0;
+    hasWip = tab?.hasWip ?? false;
     initialLoaded = tab?.initialLoaded ?? false;
     maxLane = tab?.maxLane ?? 0;
     generation = tab?.generation ?? 0;
@@ -864,12 +873,17 @@
       if (token !== epoch) return;
       if (page.generation < generation) return;
       generation = page.generation;
+      // The WIP row shifts every other row by one; keep the user's rows where they were.
+      const wipToggled = initialLoaded && page.has_wip !== hasWip;
+      const scrollBefore = viewport?.scrollTop ?? scrollTop;
+      hasWip = page.has_wip;
       cache.set(offset, page.rows);
       total = page.total;
       commitCount = page.commit_count;
       maxLane = page.max_lane;
       initialLoaded = true;
       saveActiveTab();
+      if (wipToggled && scrollBefore > 0) void keepRowsInPlace(scrollBefore, page.has_wip ? ROW_HEIGHT : -ROW_HEIGHT);
     } catch (failure) {
       if (token !== epoch) return;
       failed.add(offset);
@@ -877,6 +891,16 @@
     } finally {
       if (token === epoch) { pending.delete(offset); revision++; }
     }
+  }
+
+  /** After the WIP row appears or disappears, scroll by its height so the same rows stay in view. At the very top the view stays put, so the WIP row is visible. */
+  async function keepRowsInPlace(from: number, delta: number) {
+    await tick();
+    if (!viewport) return;
+    const next = Math.max(0, from + delta);
+    viewport.scrollTop = next;
+    scrollTop = viewport.scrollTop;
+    saveActiveTab();
   }
 
   $effect(() => {
@@ -958,6 +982,10 @@
       selectionEpoch !== expectedSelectionEpoch
     ) return;
     if (target.kind === "wip") {
+      // The WIP row is row 0; bring it into view like a selected commit.
+      if (viewport) viewport.scrollTop = 0;
+      scrollTop = 0;
+      revision++;
       selectWip();
       return;
     }
@@ -2894,14 +2922,6 @@
         ondblclick={() => { if (columnsInitialized) commitRefsWidth(DEFAULT_REFS_WIDTH); }}
         onkeydown={handleRefsKeydown}
       ></span></span><span>GRAPH</span><span>COMMIT MESSAGE</span><span>AUTHOR</span><span>DATE</span></div></div>
-    {#if repository && hasWorktreeChanges(worktreeStatus)}
-      <button class="wip-row" class:selected={wipSelected} style:--graph-width="{graphWidth}px" style:transform="translateX(-{scrollLeft}px)" onclick={selectWip}>
-        <span class="row-refs"><span class="wip-label">// WIP</span></span>
-        <span class="wip-graph" aria-hidden="true"><span class="wip-dots"></span>●</span>
-        <span class="commit-message">✎ &nbsp; {changedFileCount} changed file{changedFileCount === 1 ? "" : "s"}</span>
-        <span class="commit-author"></span><span class="commit-date"></span>
-      </button>
-    {/if}
     <div class="history-scroll" bind:this={viewport} onscroll={onScroll} aria-label="Commit history" aria-busy={opening || (!!repository && !initialLoaded)}>
       {#if !repository}
         <div class="empty-state">
@@ -2918,13 +2938,13 @@
       {:else}
         <div class="history-spacer" style:height="{total * ROW_HEIGHT}px" style:--graph-width="{graphWidth}px">
           {#each visibleRows as row, i (range.start + i)}
-            <button class="commit-row" class:stash-row={row?.kind === "stash"} class:selected={row && (row.kind === "stash" ? row.stash_oid : row.commit_id) === selected} class:placeholder={!row}
+            <button class="commit-row" class:stash-row={row?.kind === "stash"} class:wip-row={row?.kind === "wip"} class:selected={row && rowSelectionId(row) === selected} class:placeholder={!row}
               style:top="{(range.start + i) * ROW_HEIGHT}px" disabled={!row}
-              aria-label={row ? `${row.kind === "stash" ? `Stash ${row.index + 1}, ` : ""}${safeRefLabel(row.summary)}, ${safeRefLabel(row.author)}, ${(row.kind === "stash" ? row.stash_oid : row.commit_id).slice(0, 7)}` : "Loading history row"}
-              aria-pressed={!!row && (row.kind === "stash" ? row.stash_oid : row.commit_id) === selected}
-              onclick={() => { if (row) void selectCommit(row.kind === "stash" ? row.stash_oid : row.commit_id); }}
+              aria-label={row ? (row.kind === "wip" ? `Working tree, ${changedFilesLabel(changedFileCount)}` : `${row.kind === "stash" ? `Stash ${row.index + 1}, ` : ""}${safeRefLabel(row.summary)}, ${safeRefLabel(row.author)}, ${rowSelectionId(row).slice(0, 7)}`) : "Loading history row"}
+              aria-pressed={!!row && rowSelectionId(row) === selected}
+              onclick={() => { if (row?.kind === "wip") selectWip(); else if (row) void selectCommit(rowSelectionId(row)); }}
               oncontextmenu={(event) => {
-                if (!row) return;
+                if (!row || row.kind === "wip") return;
                 if (row.kind === "stash") {
                   const stash = stashes.find(item => item.oid === row.stash_oid);
                   if (stash) showStashContextMenu(event, stash);
@@ -2943,7 +2963,7 @@
                 const stash = stashes.find(item => item.oid === row.stash_oid);
                 if (stash) void runStashTarget(stash, "apply");
               }}>
-              <span class="row-refs">{#if row}{@const labels = splitRowLabels(mergeCommitRefLabels(row.ref_labels, refs))}{#each labels.shown as label}
+              <span class="row-refs">{#if row?.kind === "wip"}<span class="wip-label">// WIP</span>{:else if row}{@const labels = splitRowLabels(mergeCommitRefLabels(row.ref_labels, refs))}{#each labels.shown as label}
                 <span class="ref-badge" class:current={label.refs.some(ref => ref.is_head)} role="button" tabindex="0" aria-label={label.currentBranch ? `${label.name}, current branch` : `Checkout ${label.name}`} title={`${label.fullNames.join(", ")}${label.currentBranch ? " (current branch)" : ""}`}
                   onkeydown={(event) => {
                     if (event.key === "Enter" || event.key === " ") {
@@ -2965,13 +2985,13 @@
                   onclick={(event) => showHiddenLabels(event, labels.hidden)}
                   onkeydown={(event) => { if (event.key === "Enter" || event.key === " ") showHiddenLabels(event, labels.hidden); }}>+{labels.hidden.length}</span>
               {/if}{/if}</span>
-              <span></span><span class="commit-message">{safeRefLabel(row?.summary ?? "Loading history…")}{#if row?.kind === "commit" && row.parents.length > 1}<span class="merge-label">MERGE</span>{/if}</span>
-              <span class="commit-author">{safeRefLabel(row?.author ?? "")}</span><span class="commit-date">{row ? date(row.date) : ""}</span>
+              <span></span><span class="commit-message">{#if row?.kind === "wip"}✎ &nbsp; {changedFilesLabel(changedFileCount)}{:else}{safeRefLabel(row?.summary ?? "Loading history…")}{/if}{#if row?.kind === "commit" && row.parents.length > 1}<span class="merge-label">MERGE</span>{/if}</span>
+              <span class="commit-author">{safeRefLabel(row?.author ?? "")}</span><span class="commit-date">{row && row.kind !== "wip" ? date(row.date) : ""}</span>
             </button>
           {/each}
         </div>
         <div class="canvas-position" style:width="{graphWidth}px" style:top="{scrollTop}px">
-          <GraphCanvas rows={visibleRows} start={range.start} {scrollTop} height={viewportHeight} {selected} width={graphWidth} laneWidth={maxLaneWidth} laneViewportWidth={graphLaneWidth} visible={windowVisible} />
+          <GraphCanvas rows={visibleRows} start={range.start} {scrollTop} height={viewportHeight} {selected} {wipSelected} width={graphWidth} laneWidth={maxLaneWidth} laneViewportWidth={graphLaneWidth} visible={windowVisible} />
         </div>
         {#if !initialLoaded}<div class="loading-history">Loading repository history…</div>{/if}
       {/if}

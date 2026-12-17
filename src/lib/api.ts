@@ -132,7 +132,7 @@ export interface WorktreeStatus {
 export interface RepoChangedEvent { repo_id: string; generation: number }
 export interface WorktreeChangedEvent { repo_id: string; generation: number }
 export interface RepoErrorEvent { repo_id: string; message: string }
-export interface GraphEdge { from_lane: number; to_lane: number; parent_id: string; dotted: boolean }
+export interface GraphEdge { from_lane: number; to_lane: number; parent_id: string; dotted: boolean; dashed: boolean }
 interface GraphRowBase {
   lane: number;
   parent_edges: GraphEdge[];
@@ -145,11 +145,14 @@ interface GraphRowBase {
 export type GraphRow = GraphRowBase & (
   | { kind: "commit"; commit_id: string }
   | { kind: "stash"; stash_oid: string; index: number }
+  | { kind: "wip" }
 );
 export interface GraphPage {
   rows: GraphRow[];
   total: number;
   commit_count: number;
+  /** True when row 0 is the virtual WIP row; `total` counts it, `commit_count` does not. */
+  has_wip: boolean;
   max_lane: number;
   generation: number;
 }

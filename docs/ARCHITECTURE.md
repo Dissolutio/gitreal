@@ -53,7 +53,7 @@ string }`.
 | `close_repo` | `repoId` | Releases the repository handle and its job queue. |
 | `get_refs` | `repoId` | `{ refs, stashes, operation, conflicted_files, stash_conflict, generation }`. |
 | `get_worktree_status` | `repoId` | `{ staged, unstaged, untracked, conflicted, conflicted_markers, truncated, generation }`. |
-| `get_graph_page` | `repoId`, `offset`, `limit` | `{ rows, total, commit_count, max_lane, generation }`; `total` includes virtual stash rows, while `commit_count` counts commits only; limit must be 1–500. |
+| `get_graph_page` | `repoId`, `offset`, `limit` | `{ rows, total, commit_count, has_wip, max_lane, generation }`; `total` includes virtual stash and WIP rows, while `commit_count` counts commits only; limit must be 1–500. |
 | `get_commit_detail` | `repoId`, full `commitId` | Commit message, author, Unix timestamp, parents and changed paths. |
 | `get_file_diff` | `repoId`, `source`, `path`, optional `oldPath`, optional `force` | Text/binary and size metadata, diff lines, hunks and added/removed counts. |
 
@@ -82,8 +82,21 @@ labels, a lane, parent IDs and parent edges. Stashes are virtual rows placed by
 their reflog date above the first older commit, clamped above their base commit.
 Their first-parent edge is dotted and remains connected through intermediate
 rows and page boundaries; stash index and untracked parents are not graph rows.
-`total` counts all rows and `commit_count` excludes stashes. `max_lane` is the
-widest lane index in the snapshot.
+`total` counts all rows and `commit_count` excludes stashes and the WIP row.
+`max_lane` is the widest lane index in the snapshot.
+
+While the worktree has changes (the same condition as the frontend's
+`hasWorktreeChanges`: any staged, unstaged, untracked or conflicted entry) the
+snapshot has one virtual WIP row (`kind: "wip"`, no object ID) at index 0, above
+every stash row, and `has_wip` is true. Its only parent is the `HEAD` commit
+(attached or detached); with an unborn HEAD it has no parent. Its edge is
+dashed (`dashed: true`, stash edges are `dotted`). The row is laid out in the
+lane HEAD would take without it, so the dashed line is reserved from the WIP row
+down to HEAD's own dot and stashes and other branches route around it.
+Joining an existing lane never changes that lane's style. A dirty/clean flip
+rebuilds the snapshot and emits `repo-changed`; a change in the number of
+changed files does not, because the UI shows that count from worktree status.
+`get_commit_detail` and `row_of` never match the WIP row.
 
 Commit detail accepts a full 40- or 64-character hexadecimal object ID in the
 current snapshot (or a known stash), not a revision expression. Changed paths

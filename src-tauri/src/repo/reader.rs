@@ -56,6 +56,39 @@ struct RepositoryState {
     generation: u64,
 }
 
+impl RepositoryState {
+    fn has_wip(&self) -> bool {
+        has_worktree_changes(&self.worktree_status)
+    }
+}
+
+/// Same condition as the frontend's `hasWorktreeChanges`.
+fn has_worktree_changes(status: &WorktreeStatus) -> bool {
+    !(status.staged.is_empty()
+        && status.unstaged.is_empty()
+        && status.untracked.is_empty()
+        && status.conflicted.is_empty())
+}
+
+struct WorktreeRefresh {
+    generation: u64,
+    /// Set when the history rows changed (the WIP row appeared or disappeared).
+    graph_generation: Option<u64>,
+}
+
+fn emit_worktree_refresh(event_sink: &dyn EventSink, repo_id: &str, refresh: WorktreeRefresh) {
+    if let Some(generation) = refresh.graph_generation {
+        event_sink.repo_changed(RepoChanged {
+            repo_id: repo_id.to_owned(),
+            generation,
+        });
+    }
+    event_sink.worktree_changed(WorktreeChanged {
+        repo_id: repo_id.to_owned(),
+        generation: refresh.generation,
+    });
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct StashConflict {
     stash_oid: Option<String>,
@@ -67,6 +100,8 @@ struct Snapshot {
     parents: Vec<Vec<u32>>,
     ids: HashSet<gix::ObjectId>,
     stash_rows: Vec<(usize, usize)>,
+    /// Row 0 is the virtual WIP row, parented on HEAD (no parent when HEAD is unborn).
+    has_wip: bool,
     commit_count: usize,
     layout: LaneLayout,
 }
@@ -193,10 +228,9 @@ impl Backend {
                 }
                 if changes.status {
                     match repository.refresh_worktree_status() {
-                        Ok(Some(generation)) => event_sink.worktree_changed(WorktreeChanged {
-                            repo_id: event_repo_id.clone(),
-                            generation,
-                        }),
+                        Ok(Some(refresh)) => {
+                            emit_worktree_refresh(&*event_sink, &event_repo_id, refresh)
+                        }
                         Ok(None) => {}
                         Err(error) => watcher_error = Some(error.message),
                     }
@@ -1044,10 +1078,9 @@ impl Backend {
                         }
                     }
                     match repository.refresh_worktree_status() {
-                        Ok(Some(generation)) => event_sink.worktree_changed(WorktreeChanged {
-                            repo_id: event_repo_id.clone(),
-                            generation,
-                        }),
+                        Ok(Some(refresh)) => {
+                            emit_worktree_refresh(&*event_sink, &event_repo_id, refresh)
+                        }
                         Ok(None) => {}
                         Err(error) => event_sink.repo_error(RepoError {
                             repo_id: event_repo_id.clone(),
@@ -1122,11 +1155,8 @@ impl Backend {
 
     pub fn get_worktree_status(&self, repo_id: &str) -> Result<WorktreeStatus> {
         let repository = self.repository(repo_id)?;
-        if let Some(generation) = repository.refresh_worktree_status()? {
-            self.event_sink.worktree_changed(WorktreeChanged {
-                repo_id: repo_id.to_owned(),
-                generation,
-            });
+        if let Some(refresh) = repository.refresh_worktree_status()? {
+            emit_worktree_refresh(&*self.event_sink, repo_id, refresh);
         }
         repository
             .state
@@ -1195,6 +1225,9 @@ impl Backend {
         let oid = gix::ObjectId::from_hex(commit_id.as_bytes()).map_err(BackendError::git)?;
         let repository = self.repository(repo_id)?;
         let (snapshot, _) = repository.snapshot()?;
+        if oid.is_null() {
+            return Ok(None);
+        }
         Ok(snapshot.rows.iter().position(|row| row.id == oid))
     }
 
@@ -1331,7 +1364,7 @@ impl Backend {
 }
 
 impl Repository {
-    fn refresh_worktree_status(&self) -> Result<Option<u64>> {
+    fn refresh_worktree_status(&self) -> Result<Option<WorktreeRefresh>> {
         if self.closed.load(Ordering::Acquire) {
             return Ok(None);
         }
@@ -1353,8 +1386,19 @@ impl Repository {
         }
         status.generation = previous.generation.saturating_add(1);
         let generation = status.generation;
+        // The WIP graph row exists only while the tree is dirty, so a dirty/clean flip
+        // changes the history rows; the count of changed files does not.
+        let wip_changed = has_worktree_changes(previous) != has_worktree_changes(&status);
         state.worktree_status = status;
-        Ok(Some(generation))
+        let graph_generation = wip_changed.then(|| {
+            state.snapshot = None;
+            state.generation = state.generation.saturating_add(1);
+            state.generation
+        });
+        Ok(Some(WorktreeRefresh {
+            generation,
+            graph_generation,
+        }))
     }
 
     fn snapshot(&self) -> Result<(Arc<Snapshot>, u64)> {
@@ -1374,7 +1418,13 @@ impl Repository {
                 return Ok((snapshot, generation));
             }
             let repo = gix::open(&self.path).map_err(BackendError::git)?;
-            let snapshot = Arc::new(build_snapshot(&repo, &refs, &stashes)?);
+            // A dirty/clean flip bumps the generation, which the check below notices.
+            let has_wip = self
+                .state
+                .read()
+                .map_err(|_| BackendError::new("internal_error", "Repository state unavailable"))?
+                .has_wip();
+            let snapshot = Arc::new(build_snapshot(&repo, &refs, &stashes, has_wip)?);
             let mut state = self
                 .state
                 .write()
@@ -1469,8 +1519,13 @@ impl Repository {
             }
             return Ok(None);
         }
+        let has_wip = self
+            .state
+            .read()
+            .map_err(|_| BackendError::new("internal_error", "Repository state unavailable"))?
+            .has_wip();
         let snapshot = (!graph_unchanged || !stashes_unchanged)
-            .then(|| build_snapshot(&repo, &refs, &stashes))
+            .then(|| build_snapshot(&repo, &refs, &stashes, has_wip))
             .transpose()?;
         let mut state = self
             .state
@@ -1501,6 +1556,7 @@ fn build_snapshot(
     repo: &gix::Repository,
     refs: &[RefInfo],
     stashes: &[StashInfo],
+    has_wip: bool,
 ) -> Result<Snapshot> {
     let roots: HashSet<_> = refs
         .iter()
@@ -1551,10 +1607,47 @@ fn build_snapshot(
             ));
         }
     }
-    let (rows, parent_ids, ids, stash_rows) = insert_stash_rows(raw_rows, stashes)?;
+    // The `HEAD` pseudo-ref holds the checked-out commit, attached or detached; it is
+    // absent from a ref list only when HEAD is unborn.
+    let head = refs
+        .iter()
+        .find(|reference| reference.kind == "head")
+        .and_then(|reference| reference.target.as_ref())
+        .map(|id| gix::ObjectId::from_hex(id.as_bytes()).map_err(BackendError::git))
+        .transpose()?;
+    assemble_snapshot(raw_rows, stashes, head, has_wip)
+}
+
+/// Places stash rows and the optional WIP row around the commits and assigns lanes.
+fn assemble_snapshot(
+    raw_rows: Vec<(Vec<gix::ObjectId>, SnapshotRow)>,
+    stashes: &[StashInfo],
+    head: Option<gix::ObjectId>,
+    has_wip: bool,
+) -> Result<Snapshot> {
+    let (mut rows, mut parent_ids, ids, mut stash_rows) = insert_stash_rows(raw_rows, stashes)?;
+    if has_wip {
+        // The WIP row sits above every stash row; it has no object, so it carries the null id.
+        rows.insert(
+            0,
+            SnapshotRow {
+                id: gix::ObjectId::null(gix::hash::Kind::Sha1),
+                ref_labels: Vec::new(),
+                summary: String::new(),
+                author: String::new(),
+                date: 0,
+            },
+        );
+        parent_ids.insert(0, head.into_iter().collect());
+        for (row, _) in &mut stash_rows {
+            *row += 1;
+        }
+    }
+    let first_commit_or_stash = usize::from(has_wip);
     let positions: HashMap<_, _> = rows
         .iter()
         .enumerate()
+        .skip(first_commit_or_stash)
         .filter(|(index, _)| {
             stash_rows
                 .binary_search_by_key(index, |(row, _)| *row)
@@ -1562,7 +1655,7 @@ fn build_snapshot(
         })
         .map(|(index, row)| (row.id, index as u32))
         .collect();
-    let parents: Vec<Vec<u32>> = parent_ids
+    let mut parents: Vec<Vec<u32>> = parent_ids
         .iter()
         .map(|parent_ids| {
             parent_ids
@@ -1571,13 +1664,28 @@ fn build_snapshot(
                 .collect()
         })
         .collect();
-    let layout = assign_lanes_with_stashes(&parents, &stash_rows);
+    let wip_lane = if has_wip {
+        // Lay the graph out once with a parentless WIP row, which reserves nothing, to
+        // learn the lane HEAD would take. The real layout then keeps the WIP row in that
+        // lane so its dashed line runs straight down onto HEAD's dot.
+        let head_row = parents[0].first().copied();
+        let wip_parents = std::mem::take(&mut parents[0]);
+        let lane = head_row.map(|head_row| {
+            assign_lanes_with_stashes(&parents, &stash_rows, None).lanes[head_row as usize]
+        });
+        parents[0] = wip_parents;
+        Some(lane.unwrap_or(0))
+    } else {
+        None
+    };
+    let layout = assign_lanes_with_stashes(&parents, &stash_rows, wip_lane);
     Ok(Snapshot {
-        commit_count: rows.len() - stash_rows.len(),
+        commit_count: rows.len() - stash_rows.len() - first_commit_or_stash,
         rows,
         parents,
         ids,
         stash_rows,
+        has_wip,
         layout,
     })
 }
@@ -1662,6 +1770,7 @@ impl Snapshot {
             start,
             end,
             &self.stash_rows,
+            self.has_wip,
             |index| Arc::from(self.rows[index as usize].id.to_string()),
         );
         let rows = self.rows[start..end]
@@ -1671,17 +1780,21 @@ impl Snapshot {
             .map(|((offset, row), parent_edges)| {
                 let index = start + offset;
                 GraphRow {
-                    identity: match self
-                        .stash_rows
-                        .binary_search_by_key(&index, |(row, _)| *row)
-                    {
-                        Ok(stash_index) => GraphRowKind::Stash {
-                            stash_oid: row.id.to_string(),
-                            index: self.stash_rows[stash_index].1,
-                        },
-                        Err(_) => GraphRowKind::Commit {
-                            commit_id: row.id.to_string(),
-                        },
+                    identity: if self.has_wip && index == 0 {
+                        GraphRowKind::Wip
+                    } else {
+                        match self
+                            .stash_rows
+                            .binary_search_by_key(&index, |(row, _)| *row)
+                        {
+                            Ok(stash_index) => GraphRowKind::Stash {
+                                stash_oid: row.id.to_string(),
+                                index: self.stash_rows[stash_index].1,
+                            },
+                            Err(_) => GraphRowKind::Commit {
+                                commit_id: row.id.to_string(),
+                            },
+                        }
                     },
                     lane: self.layout.lanes[index] as usize,
                     parent_edges,
@@ -1700,6 +1813,7 @@ impl Snapshot {
             rows,
             total: self.rows.len(),
             commit_count: self.commit_count,
+            has_wip: self.has_wip,
             max_lane: self.layout.max_lane,
             generation,
         }
@@ -2355,7 +2469,7 @@ mod tests {
             .iter()
             .map(|parents| parents.iter().map(|parent| positions[parent]).collect())
             .collect();
-        let layout = assign_lanes_with_stashes(&parents, stash_rows);
+        let layout = assign_lanes_with_stashes(&parents, stash_rows, None);
         (parents, layout)
     }
 
@@ -2394,9 +2508,15 @@ mod tests {
         let stash_row = stash_rows[0].0;
         let base_row = rows.iter().position(|row| row.id == test_oid(3)).unwrap();
         assert_eq!(parents[stash_row], [base_row as u32]);
-        let edges = page_edges(&parents, &layout, 0, rows.len(), &stash_rows, |index| {
-            Arc::from(rows[index as usize].id.to_string())
-        });
+        let edges = page_edges(
+            &parents,
+            &layout,
+            0,
+            rows.len(),
+            &stash_rows,
+            false,
+            |index| Arc::from(rows[index as usize].id.to_string()),
+        );
         let base_id = test_oid(3).to_string();
         let mut lane = layout.lanes[stash_row] as usize;
         for row_edges in &edges[stash_row..base_row] {
@@ -2450,6 +2570,7 @@ mod tests {
             parents,
             ids,
             stash_rows,
+            has_wip: false,
             commit_count,
             layout,
         }
@@ -2468,6 +2589,220 @@ mod tests {
         from_lane: usize,
         to_lane: usize,
         parent_id: String,
+    }
+
+    /// Commits given as `(oid number, parent oid numbers, date)`, newest first.
+    fn topo_commits(commits: &[(usize, &[usize], i64)]) -> Vec<(Vec<gix::ObjectId>, SnapshotRow)> {
+        commits
+            .iter()
+            .map(|(id, parents, date)| {
+                (
+                    parents.iter().map(|parent| test_oid(*parent)).collect(),
+                    SnapshotRow {
+                        id: test_oid(*id),
+                        ref_labels: Vec::new(),
+                        summary: format!("commit {id}"),
+                        author: "Author".into(),
+                        date: *date,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn wip_snapshot(
+        commits: &[(usize, &[usize], i64)],
+        stashes: &[StashInfo],
+        head: Option<usize>,
+        has_wip: bool,
+    ) -> GraphPage {
+        let snapshot =
+            assemble_snapshot(topo_commits(commits), stashes, head.map(test_oid), has_wip).unwrap();
+        snapshot.graph_page(0, snapshot.rows.len(), 1)
+    }
+
+    /// Lane edges that pass through `row` on the way down to the row below.
+    fn lane_edges(row: &GraphRow, parent: usize) -> Vec<&crate::model::GraphEdge> {
+        let parent = test_oid(parent).to_string();
+        row.parent_edges
+            .iter()
+            .filter(|edge| edge.parent_id.as_ref() == parent && edge.from_lane == edge.to_lane)
+            .collect()
+    }
+
+    #[test]
+    fn wip_row_sits_above_stashes_and_its_edge_ends_on_head() {
+        // Two stashes newer than every commit, both based on HEAD (commit 2).
+        let stashes = [
+            test_stash(1, 101, 2, 150, "older stash"),
+            test_stash(0, 100, 2, 200, "newer stash"),
+        ];
+        let page = wip_snapshot(
+            &[(1, &[2], 100), (2, &[3], 50), (3, &[], 10)],
+            &stashes,
+            Some(2),
+            true,
+        );
+        let kinds: Vec<_> = page
+            .rows
+            .iter()
+            .map(|row| match row.identity {
+                GraphRowKind::Wip => "wip",
+                GraphRowKind::Stash { .. } => "stash",
+                GraphRowKind::Commit { .. } => "commit",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            ["wip", "stash", "stash", "commit", "commit", "commit"]
+        );
+        assert_eq!(page.total, 6);
+        assert_eq!(page.commit_count, 3);
+        assert!(page.has_wip);
+        let head_row = &page.rows[4];
+        assert_eq!(head_row.commit_id(), Some(test_oid(2).to_string().as_str()));
+        let wip = &page.rows[0];
+        assert_eq!(wip.parents, [test_oid(2).to_string()]);
+        assert_eq!(wip.lane, head_row.lane);
+        assert_eq!(wip.parent_edges.len(), 1);
+        assert!(wip.parent_edges[0].dashed && !wip.parent_edges[0].dotted);
+        assert_eq!(wip.parent_edges[0].to_lane, head_row.lane);
+        // The reserved lane stays dashed all the way down, even though the stashes
+        // join it; they and the other commit route around it.
+        for row in &page.rows[1..4] {
+            let reserved = lane_edges(row, 2);
+            assert_eq!(reserved.len(), 1, "{:?}", row.parent_edges);
+            assert_eq!(reserved[0].from_lane, head_row.lane);
+            assert!(reserved[0].dashed && !reserved[0].dotted);
+            assert_ne!(row.lane, head_row.lane);
+        }
+        for stash in &page.rows[1..3] {
+            let own = stash
+                .parent_edges
+                .iter()
+                .find(|edge| edge.from_lane == stash.lane)
+                .unwrap();
+            assert!(own.dotted && !own.dashed);
+            assert_eq!(own.to_lane, head_row.lane);
+        }
+        // Nothing continues past HEAD in its lane except HEAD's own parent.
+        assert!(lane_edges(head_row, 2).is_empty());
+    }
+
+    #[test]
+    fn wip_keeps_head_in_a_non_zero_lane() {
+        // main: 1 -> 2 -> 4, feature (checked out): 3 -> 4. Feature takes lane 1.
+        let history = [
+            (1, &[2][..], 40),
+            (2, &[4], 30),
+            (3, &[4], 20),
+            (4, &[], 10),
+        ];
+        let without = wip_snapshot(&history, &[], Some(3), false);
+        assert_eq!(without.rows[2].lane, 1);
+
+        let page = wip_snapshot(&history, &[], Some(3), true);
+        let head_row = &page.rows[3];
+        assert_eq!(head_row.commit_id(), Some(test_oid(3).to_string().as_str()));
+        assert_eq!(head_row.lane, 1);
+        assert_eq!(page.rows[0].lane, 1);
+        assert_eq!(page.rows[0].parent_edges[0].to_lane, 1);
+        // Everything else keeps the lane it had without the WIP row.
+        for (with, without) in page.rows[1..].iter().zip(&without.rows) {
+            assert_eq!(with.lane, without.lane);
+        }
+        for row in &page.rows[1..3] {
+            let reserved = lane_edges(row, 3);
+            assert_eq!(reserved.len(), 1);
+            assert_eq!(reserved[0].from_lane, 1);
+            assert!(reserved[0].dashed);
+        }
+    }
+
+    #[test]
+    fn wip_displaces_a_branch_whose_lane_runs_through_head() {
+        // HEAD (2) is the parent of the newer commit 1, which would normally share its lane.
+        let page = wip_snapshot(&[(1, &[2], 20), (2, &[], 10)], &[], Some(2), true);
+        assert_eq!(page.rows[2].lane, page.rows[0].lane);
+        assert_ne!(page.rows[1].lane, page.rows[0].lane);
+        let own = &page.rows[1].parent_edges;
+        assert!(own.iter().any(|edge| {
+            edge.from_lane == page.rows[1].lane && edge.to_lane == page.rows[2].lane && !edge.dashed
+        }));
+    }
+
+    #[test]
+    fn wip_on_detached_head_is_parented_on_that_commit() {
+        // HEAD (2) is behind the branch tip (1).
+        let page = wip_snapshot(&[(1, &[2], 20), (2, &[], 10)], &[], Some(2), true);
+        assert!(matches!(page.rows[0].identity, GraphRowKind::Wip));
+        assert_eq!(page.rows[0].parents, [test_oid(2).to_string()]);
+        assert_eq!(
+            page.rows[0].parent_edges[0].parent_id.as_ref(),
+            test_oid(2).to_string()
+        );
+        assert_eq!(page.commit_count, 2);
+    }
+
+    #[test]
+    fn wip_on_unborn_head_has_no_parent() {
+        let page = wip_snapshot(&[], &[], None, true);
+        assert_eq!((page.total, page.commit_count), (1, 0));
+        let wip = &page.rows[0];
+        assert!(matches!(wip.identity, GraphRowKind::Wip));
+        assert_eq!(wip.lane, 0);
+        assert!(wip.parents.is_empty());
+        assert!(wip.parent_edges.is_empty());
+        let serialized = serde_json::to_value(wip).unwrap();
+        assert_eq!(serialized["kind"], "wip");
+        assert!(serialized.get("commit_id").is_none());
+    }
+
+    #[test]
+    fn clean_tree_has_no_wip_row() {
+        let page = wip_snapshot(&[(1, &[2], 20), (2, &[], 10)], &[], Some(1), false);
+        assert!(!page.has_wip);
+        assert_eq!((page.total, page.commit_count), (2, 2));
+        assert!(
+            page.rows
+                .iter()
+                .all(|row| matches!(row.identity, GraphRowKind::Commit { .. }))
+        );
+        assert!(
+            page.rows
+                .iter()
+                .flat_map(|row| &row.parent_edges)
+                .all(|edge| !edge.dashed)
+        );
+    }
+
+    #[test]
+    fn wip_pages_match_the_full_layout_for_every_page_size() {
+        let history = [
+            (1, &[2][..], 40),
+            (2, &[4], 30),
+            (3, &[4], 20),
+            (4, &[], 10),
+        ];
+        let stashes = [test_stash(0, 100, 4, 35, "stash")];
+        let snapshot =
+            assemble_snapshot(topo_commits(&history), &stashes, Some(test_oid(3)), true).unwrap();
+        let all = snapshot.graph_page(0, snapshot.rows.len(), 1);
+        for size in 1..=snapshot.rows.len() {
+            let paged: Vec<_> = (0..snapshot.rows.len())
+                .step_by(size)
+                .flat_map(|start| {
+                    snapshot
+                        .graph_page(start, (start + size).min(snapshot.rows.len()), 1)
+                        .rows
+                })
+                .collect();
+            for (a, b) in all.rows.iter().zip(&paged) {
+                assert_eq!(a.lane, b.lane);
+                assert_eq!(a.parent_edges, b.parent_edges);
+            }
+            assert_eq!(all.rows.len(), paged.len());
+        }
     }
 
     #[derive(Clone)]
@@ -2513,13 +2848,14 @@ mod tests {
             });
         }
         let ids = rows.iter().map(|row| row.id).collect();
-        let layout = assign_lanes_with_stashes(&parents, &[]);
+        let layout = assign_lanes_with_stashes(&parents, &[], None);
         let commit_count = rows.len();
         Snapshot {
             rows,
             parents,
             ids,
             stash_rows: Vec::new(),
+            has_wip: false,
             commit_count,
             layout,
         }

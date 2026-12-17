@@ -1025,7 +1025,10 @@ fn watcher_emits_for_conflicting_merge_start_and_abort_without_ref_changes() {
 
     let before_abort = merge.generation;
     git(&fixture.path, &["merge", "--abort"]);
-    let aborted = wait_for_change(&backend, &id, &events, before_abort);
+    // The conflicted tree also flips the WIP row, which can emit an extra event first.
+    let aborted = wait_for_settled(&backend, &id, &events, before_abort, |refs| {
+        refs.operation.is_none()
+    });
     assert_eq!(aborted.operation, None);
 }
 
@@ -1103,12 +1106,122 @@ fn metadata_watcher_debounces_bursts_and_ignores_worktree_files() {
     ));
     assert_eq!(backend.get_refs(&id).unwrap().generation, settled);
 
+    // Staging is a metadata change that makes the tree dirty, so the WIP row appears.
     git(&fixture.path, &["add", "tracked.txt"]);
+    let dirty = wait_for_change(&backend, &id, &events, settled);
+    assert!(backend.get_graph_page(&id, 0, 1).unwrap().has_wip);
+
+    // More changed files in an already dirty tree leave the history rows alone.
+    fs::write(fixture.path.join("second.txt"), "second").unwrap();
+    git(&fixture.path, &["add", "second.txt"]);
     assert!(matches!(
         events.recv_timeout(Duration::from_millis(350)),
         Err(mpsc::RecvTimeoutError::Timeout)
     ));
-    assert_eq!(backend.get_refs(&id).unwrap().generation, settled);
+    assert_eq!(backend.get_refs(&id).unwrap().generation, dirty.generation);
+}
+
+fn wip_events(events: &mpsc::Receiver<RecordedEvent>) -> usize {
+    let mut count = 0;
+    while let Ok(event) = events.recv_timeout(Duration::from_millis(300)) {
+        match event {
+            RecordedEvent::Changed(_) => count += 1,
+            RecordedEvent::Error(error) => panic!("unexpected repository error: {}", error.message),
+        }
+    }
+    count
+}
+
+#[test]
+fn wip_row_appears_and_disappears_with_the_dirty_state_only() {
+    let fixture = Fixture::new();
+    fixture.commit("Root", "root");
+    let head = fixture.commit_file("second.txt", "Second", "two");
+    let (backend, events) = observed_backend();
+    let id = fixture.open(&backend);
+    let clean = backend.get_graph_page(&id, 0, 10).unwrap();
+    assert!(!clean.has_wip);
+    assert_eq!((clean.total, clean.commit_count), (2, 2));
+    assert_eq!(backend.row_of(&id, &head).unwrap(), Some(0));
+    let clean_generation = clean.generation;
+
+    // Dirty: one rebuild, one WIP row at index 0 parented on HEAD.
+    fs::write(fixture.path.join("scratch.txt"), "1").unwrap();
+    backend.get_worktree_status(&id).unwrap();
+    assert_eq!(wip_events(&events), 1);
+    let dirty = backend.get_graph_page(&id, 0, 10).unwrap();
+    assert!(dirty.generation > clean_generation);
+    assert!(dirty.has_wip);
+    assert_eq!((dirty.total, dirty.commit_count), (3, 2));
+    let wip = serde_json::to_value(&dirty.rows[0]).unwrap();
+    assert_eq!(wip["kind"], "wip");
+    assert_eq!(wip["parents"], serde_json::json!([head]));
+    assert_eq!(dirty.rows[0].parent_edges[0].parent_id.as_ref(), head);
+    assert!(dirty.rows[0].parent_edges[0].dashed);
+    assert_eq!(dirty.rows[1].commit_id(), Some(head.as_str()));
+    assert_eq!(dirty.rows[1].lane, dirty.rows[0].lane);
+    assert_eq!(backend.row_of(&id, &head).unwrap(), Some(1));
+    assert_eq!(backend.row_of(&id, &"0".repeat(40)).unwrap(), None);
+    // Pages past the WIP row still line up with the full snapshot.
+    let tail = backend.get_graph_page(&id, 1, 10).unwrap();
+    assert_eq!(tail.rows.len(), 2);
+    assert_eq!(tail.rows[0].commit_id(), Some(head.as_str()));
+    assert!(backend.get_commit_detail(&id, &head).is_ok());
+
+    // More dirty files: no rebuild, no history event.
+    fs::write(fixture.path.join("scratch-two.txt"), "2").unwrap();
+    backend.get_worktree_status(&id).unwrap();
+    assert_eq!(wip_events(&events), 0);
+    assert_eq!(
+        backend.get_graph_page(&id, 0, 10).unwrap().generation,
+        dirty.generation
+    );
+
+    // Clean again: one rebuild, no WIP row.
+    fs::remove_file(fixture.path.join("scratch.txt")).unwrap();
+    fs::remove_file(fixture.path.join("scratch-two.txt")).unwrap();
+    backend.get_worktree_status(&id).unwrap();
+    assert_eq!(wip_events(&events), 1);
+    let clean_again = backend.get_graph_page(&id, 0, 10).unwrap();
+    assert!(!clean_again.has_wip);
+    assert_eq!((clean_again.total, clean_again.commit_count), (2, 2));
+    assert_eq!(clean_again.rows[0].commit_id(), Some(head.as_str()));
+}
+
+#[test]
+fn wip_row_follows_head_when_it_moves_detached_or_unborn() {
+    let fixture = Fixture::new();
+    let backend = Backend::default();
+    let unborn = fixture.open(&backend);
+    fs::write(fixture.path.join("new.txt"), "new").unwrap();
+    backend.get_worktree_status(&unborn).unwrap();
+    let page = backend.get_graph_page(&unborn, 0, 10).unwrap();
+    assert!((page.total, page.commit_count) == (1, 0) && page.has_wip);
+    assert!(page.rows[0].parents.is_empty() && page.rows[0].parent_edges.is_empty());
+    git(&fixture.path, &["add", "new.txt"]);
+    git(&fixture.path, &["commit", "-m", "First"]);
+    let first = git(&fixture.path, &["rev-parse", "HEAD"]);
+    let second = fixture.commit_file("two.txt", "Second", "2");
+    git(&fixture.path, &["checkout", "--detach", &first]);
+    fs::write(fixture.path.join("new.txt"), "edited").unwrap();
+
+    let (backend, events) = observed_backend();
+    let id = fixture.open(&backend);
+    let page = backend.get_graph_page(&id, 0, 10).unwrap();
+    assert!(page.has_wip);
+    assert_eq!(page.rows[0].parents, std::slice::from_ref(&first));
+    // The branch tip main (second) sits above the detached HEAD (first).
+    assert_eq!(page.rows[1].commit_id(), Some(second.as_str()));
+    assert_eq!(page.rows[2].commit_id(), Some(first.as_str()));
+    assert_eq!(page.rows[0].lane, page.rows[2].lane);
+
+    // Moving HEAD moves the WIP parent without the tree changing.
+    let before = backend.get_refs(&id).unwrap().generation;
+    git(&fixture.path, &["checkout", "--detach", &second]);
+    wait_for_change(&backend, &id, &events, before);
+    let page = backend.get_graph_page(&id, 0, 10).unwrap();
+    assert_eq!(page.rows[0].parents, std::slice::from_ref(&second));
+    assert_eq!(page.rows[1].commit_id(), Some(second.as_str()));
 }
 
 #[test]

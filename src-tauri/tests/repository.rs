@@ -35,6 +35,20 @@ impl EventSink for EventRecorder {
     fn job_finished(&self, _: JobFinished) {}
 }
 
+struct JobFinishedRecorder(mpsc::Sender<JobFinished>);
+
+impl EventSink for JobFinishedRecorder {
+    fn repo_changed(&self, _: RepoChanged) {}
+
+    fn repo_error(&self, _: RepoError) {}
+
+    fn job_started(&self, _: JobStarted) {}
+
+    fn job_finished(&self, event: JobFinished) {
+        let _ = self.0.send(event);
+    }
+}
+
 struct Fixture {
     directory: TempDir,
     path: PathBuf,
@@ -267,7 +281,11 @@ fn git_mismatch(backend: &Backend, repo_id: &str, path: &Path) -> Option<String>
         .map(str::to_owned)
         .collect();
     let page = backend.get_graph_page(repo_id, 0, 500).unwrap();
-    let actual_commits: Vec<_> = page.rows.iter().map(|row| row.commit_id.clone()).collect();
+    let actual_commits: Vec<_> = page
+        .rows
+        .iter()
+        .map(|row| row.commit_id().unwrap().to_owned())
+        .collect();
     let mut sorted_actual = actual_commits.clone();
     let mut sorted_expected = expected_commits;
     sorted_actual.sort();
@@ -362,6 +380,25 @@ fn observed_backend() -> (Backend, mpsc::Receiver<RecordedEvent>) {
     )
 }
 
+fn backend_with_job_events(fixture: &Fixture) -> (Backend, String, mpsc::Receiver<JobFinished>) {
+    let (sender, receiver) = mpsc::channel();
+    let backend = Backend::with_event_sink(Arc::new(JobFinishedRecorder(sender)));
+    let repo_id = fixture.open(&backend);
+    (backend, repo_id, receiver)
+}
+
+fn wait_for_job_finished(receiver: &mpsc::Receiver<JobFinished>, job_id: &str) -> JobFinished {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let event = receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("timed out waiting for job completion");
+        if event.job_id == job_id {
+            return event;
+        }
+    }
+}
+
 fn commit_file(fixture: &Fixture, name: &str, content: &str, message: &str) -> String {
     fs::write(fixture.path.join(name), content).unwrap();
     git(&fixture.path, &["add", name]);
@@ -407,16 +444,20 @@ fn refs_paging_details_and_live_refresh() {
     );
     let all = backend.get_graph_page(&id, 0, 500).unwrap();
     assert_eq!(all.total, 3);
-    assert!(all.rows.iter().any(|row| row.commit_id == tag_only));
+    assert!(
+        all.rows
+            .iter()
+            .any(|row| row.commit_id() == Some(tag_only.as_str()))
+    );
     let positions: HashMap<_, _> = all
         .rows
         .iter()
         .enumerate()
-        .map(|(i, r)| (&r.commit_id, i))
+        .map(|(i, row)| (row.commit_id().unwrap(), i))
         .collect();
     for (index, row) in all.rows.iter().enumerate() {
         for parent in &row.parents {
-            assert!(positions[parent] > index);
+            assert!(positions[parent.as_str()] > index);
         }
         let page = backend.get_graph_page(&id, index, 1).unwrap();
         assert_eq!(
@@ -817,6 +858,136 @@ fn operation_state_and_conflicts_refresh_for_merge_rebase_cherry_pick_and_revert
 }
 
 #[test]
+fn cherry_pick_no_commit_stages_changes_without_creating_a_commit() {
+    let fixture = Fixture::new();
+    fixture.commit("Root", "base");
+    git(&fixture.path, &["checkout", "-b", "feature"]);
+    let picked = fixture.commit("Feature", "picked");
+    git(&fixture.path, &["checkout", "main"]);
+    let head_before = git(&fixture.path, &["rev-parse", "HEAD"]);
+    let (backend, repo_id, events) = backend_with_job_events(&fixture);
+    let page = backend.get_graph_page(&repo_id, 0, 500).unwrap();
+    let expected_row = page
+        .rows
+        .iter()
+        .position(|row| row.commit_id() == Some(picked.as_str()))
+        .unwrap();
+    assert_eq!(
+        backend.row_of(&repo_id, &picked).unwrap(),
+        Some(expected_row)
+    );
+
+    let job_id = backend.cherry_pick_no_commit(&repo_id, &picked).unwrap();
+    let finished = wait_for_job_finished(&events, &job_id);
+    assert!(finished.ok, "{}", finished.message);
+    assert_eq!(
+        finished.message,
+        format!("Applied changes from {}", &picked[..7])
+    );
+    assert_eq!(git(&fixture.path, &["rev-parse", "HEAD"]), head_before);
+    assert_eq!(git(&fixture.path, &["show", ":tracked.txt"]), "picked");
+    assert_eq!(
+        fs::read_to_string(fixture.path.join("tracked.txt")).unwrap(),
+        "picked"
+    );
+    assert!(
+        backend
+            .get_worktree_status(&repo_id)
+            .unwrap()
+            .staged
+            .iter()
+            .any(|file| file.path == "tracked.txt")
+    );
+}
+
+#[test]
+fn cherry_pick_no_commit_conflict_is_reported_in_wip_without_an_operation() {
+    let fixture = Fixture::new();
+    fixture.commit("Root", "base");
+    git(&fixture.path, &["checkout", "-b", "feature"]);
+    let picked = fixture.commit("Feature", "feature");
+    git(&fixture.path, &["checkout", "main"]);
+    fixture.commit("Main", "main");
+    let (backend, repo_id, events) = backend_with_job_events(&fixture);
+
+    let job_id = backend.cherry_pick_no_commit(&repo_id, &picked).unwrap();
+    let finished = wait_for_job_finished(&events, &job_id);
+    assert!(!finished.ok);
+    assert!(finished.message.contains("resolve them in WIP"));
+    let refs = backend.get_refs(&repo_id).unwrap();
+    assert_eq!(refs.operation, None);
+    assert!(
+        backend
+            .get_worktree_status(&repo_id)
+            .unwrap()
+            .conflicted
+            .iter()
+            .any(|file| file.path == "tracked.txt")
+    );
+    assert!(!fixture.path.join(".git/CHERRY_PICK_HEAD").exists());
+}
+
+#[test]
+fn revert_no_commit_stages_changes_without_creating_a_commit() {
+    let fixture = Fixture::new();
+    fixture.commit("Root", "base");
+    let reverted = fixture.commit("Target", "target");
+    let head_before = git(&fixture.path, &["rev-parse", "HEAD"]);
+    let (backend, repo_id, events) = backend_with_job_events(&fixture);
+
+    let job_id = backend.revert_no_commit(&repo_id, &reverted).unwrap();
+    let finished = wait_for_job_finished(&events, &job_id);
+    assert!(finished.ok, "{}", finished.message);
+    assert_eq!(
+        finished.message,
+        format!("Reverted changes from {}; not committed", &reverted[..7])
+    );
+    assert_eq!(git(&fixture.path, &["rev-parse", "HEAD"]), head_before);
+    assert_eq!(git(&fixture.path, &["show", ":tracked.txt"]), "base");
+    assert_eq!(
+        fs::read_to_string(fixture.path.join("tracked.txt")).unwrap(),
+        "base"
+    );
+    assert!(
+        backend
+            .get_worktree_status(&repo_id)
+            .unwrap()
+            .staged
+            .iter()
+            .any(|file| file.path == "tracked.txt")
+    );
+}
+
+#[test]
+fn revert_no_commit_conflict_keeps_the_revert_operation_visible() {
+    let fixture = Fixture::new();
+    fixture.commit("Root", "base");
+    let reverted = fixture.commit("Target", "target");
+    fixture.commit("Main", "main");
+    let (backend, repo_id, events) = backend_with_job_events(&fixture);
+
+    let job_id = backend.revert_no_commit(&repo_id, &reverted).unwrap();
+    let finished = wait_for_job_finished(&events, &job_id);
+    assert!(!finished.ok);
+    assert!(finished.message.contains("Revert stopped"));
+    let refs = backend.get_refs(&repo_id).unwrap();
+    assert_eq!(
+        refs.operation.as_ref().map(|operation| operation.kind),
+        Some("revert")
+    );
+    assert_eq!(refs.conflicted_files, 1);
+    assert!(
+        backend
+            .get_worktree_status(&repo_id)
+            .unwrap()
+            .conflicted
+            .iter()
+            .any(|file| file.path == "tracked.txt")
+    );
+    assert!(fixture.path.join(".git/REVERT_HEAD").exists());
+}
+
+#[test]
 fn watcher_emits_for_conflicting_merge_start_and_abort_without_ref_changes() {
     let fixture = Fixture::new();
     fixture.commit("Root", "root");
@@ -969,7 +1140,10 @@ fn close_stops_watcher_and_deleted_repo_keeps_last_snapshot() {
     }
     let still_cached = backend.get_graph_page(&failed_id, 0, 10).unwrap();
     assert_eq!(still_cached.generation, last_good.generation);
-    assert_eq!(still_cached.rows[0].commit_id, last_good.rows[0].commit_id);
+    assert_eq!(
+        still_cached.rows[0].commit_id(),
+        last_good.rows[0].commit_id()
+    );
 }
 
 #[test]
@@ -1011,8 +1185,8 @@ fn unborn_detached_bare_and_validation() {
     git(&fixture.path, &["branch", "-D", "main"]);
     let id = fixture.open(&backend);
     assert_eq!(
-        backend.get_graph_page(&id, 0, 10).unwrap().rows[0].commit_id,
-        commit
+        backend.get_graph_page(&id, 0, 10).unwrap().rows[0].commit_id(),
+        Some(commit.as_str())
     );
     assert!(
         backend
@@ -1126,7 +1300,7 @@ fn shallow_boundary_and_deleted_paths() {
         graph
             .rows
             .iter()
-            .find(|row| row.commit_id == second)
+            .find(|row| row.commit_id() == Some(second.as_str()))
             .unwrap()
             .parents
             .is_empty()
@@ -1173,7 +1347,7 @@ fn topological_order_handles_skewed_dates_and_multiple_tips() {
     let position = |id: &str| {
         page.rows
             .iter()
-            .position(|row| row.commit_id == id)
+            .position(|row| row.commit_id() == Some(id))
             .unwrap()
     };
     assert!(position(&main) < position(&root));
@@ -1211,7 +1385,7 @@ fn merged_and_unmerged_branches_keep_stable_lanes() {
     let lanes: HashMap<_, _> = graph
         .rows
         .iter()
-        .map(|row| (row.commit_id.as_str(), row.lane))
+        .map(|row| (row.commit_id().unwrap(), row.lane))
         .collect();
     assert_eq!(lanes[feature_one.as_str()], lanes[feature_two.as_str()]);
     assert_eq!(lanes[unmerged_one.as_str()], lanes[unmerged_two.as_str()]);

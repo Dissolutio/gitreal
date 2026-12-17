@@ -1,6 +1,6 @@
 use crate::{
     model::{BackendError, Result},
-    repo::jobs::{JobPrecondition, JobSpec},
+    repo::jobs::{CREATED_STASH_REF_PLACEHOLDER, JobPrecondition, JobSpec, STASH_REF_PLACEHOLDER},
 };
 use std::path::{Path, PathBuf};
 
@@ -15,12 +15,14 @@ pub fn merge_into_current(path: PathBuf, source: &str) -> Result<JobSpec> {
         vec![
             "merge".into(),
             "--no-ff".into(),
+            "--no-autostash".into(),
             "--no-edit".into(),
             source.into(),
         ],
         format!("Merged {source}"),
     );
     spec.preconditions.push(JobPrecondition::NoOperation);
+    spec.preconditions.push(JobPrecondition::WorkingTreeClean);
     Ok(spec)
 }
 
@@ -30,7 +32,7 @@ pub fn rebase_current_onto(path: PathBuf, target: &str) -> Result<JobSpec> {
         "rebase",
         format!("Rebase onto {target}"),
         path,
-        vec!["rebase".into(), target.into()],
+        vec!["rebase".into(), "--no-autostash".into(), target.into()],
         format!("Rebased onto {target}"),
     );
     spec.preconditions.push(JobPrecondition::NoOperation);
@@ -48,6 +50,21 @@ pub fn cherry_pick(path: PathBuf, oid: &str) -> Result<JobSpec> {
         format!("Cherry-picked {}", short_oid(oid)),
     );
     spec.preconditions.push(JobPrecondition::NoOperation);
+    spec.preconditions.push(JobPrecondition::WorkingTreeClean);
+    Ok(spec)
+}
+
+pub fn cherry_pick_no_commit(path: PathBuf, oid: &str) -> Result<JobSpec> {
+    validate_commit(path.as_path(), oid, "Cherry-pick")?;
+    let mut spec = JobSpec::new(
+        "cherry-pick-no-commit",
+        format!("Cherry-pick changes from {}", short_oid(oid)),
+        path,
+        vec!["cherry-pick".into(), "--no-commit".into(), oid.into()],
+        format!("Applied changes from {}", short_oid(oid)),
+    );
+    spec.preconditions.push(JobPrecondition::NoOperation);
+    spec.preconditions.push(JobPrecondition::WorkingTreeClean);
     Ok(spec)
 }
 
@@ -61,6 +78,21 @@ pub fn revert(path: PathBuf, oid: &str) -> Result<JobSpec> {
         format!("Reverted {}", short_oid(oid)),
     );
     spec.preconditions.push(JobPrecondition::NoOperation);
+    spec.preconditions.push(JobPrecondition::WorkingTreeClean);
+    Ok(spec)
+}
+
+pub fn revert_no_commit(path: PathBuf, oid: &str) -> Result<JobSpec> {
+    validate_commit(path.as_path(), oid, "Revert")?;
+    let mut spec = JobSpec::new(
+        "revert-no-commit",
+        format!("Revert changes from {}", short_oid(oid)),
+        path,
+        vec!["revert".into(), "--no-commit".into(), oid.into()],
+        format!("Reverted changes from {}; not committed", short_oid(oid)),
+    );
+    spec.preconditions.push(JobPrecondition::NoOperation);
+    spec.preconditions.push(JobPrecondition::WorkingTreeClean);
     Ok(spec)
 }
 
@@ -141,40 +173,115 @@ pub fn skip_operation(path: PathBuf, kind: &str) -> Result<JobSpec> {
     Ok(spec)
 }
 
-pub fn stash_apply(path: PathBuf, index: usize) -> JobSpec {
+pub fn stash_apply(path: PathBuf, oid: &str) -> Result<JobSpec> {
     let mut spec = stash_spec(
         path,
         "stash-apply",
         "Apply stash",
         "apply",
-        index,
+        oid,
         "Applied stash",
-    );
+    )?;
     spec.preconditions.push(JobPrecondition::NoOperation);
-    spec
+    spec.preconditions.push(JobPrecondition::WorkingTreeClean);
+    Ok(spec)
 }
 
-pub fn stash_pop(path: PathBuf, index: usize) -> JobSpec {
-    let mut spec = stash_spec(path, "stash-pop", "Pop stash", "pop", index, "Popped stash");
+pub fn stash_pop(path: PathBuf, oid: &str) -> Result<JobSpec> {
+    let mut spec = stash_spec(path, "stash-pop", "Pop stash", "pop", oid, "Popped stash")?;
     spec.preconditions.push(JobPrecondition::NoOperation);
-    spec
+    spec.preconditions.push(JobPrecondition::WorkingTreeClean);
+    Ok(spec)
 }
 
-pub fn stash_drop(path: PathBuf, index: usize, expected_oid: &str) -> Result<JobSpec> {
-    validate_oid(expected_oid)?;
+pub fn stash_drop(path: PathBuf, oid: &str) -> Result<JobSpec> {
+    validate_oid(oid)?;
     let mut spec = stash_spec(
         path,
         "stash-drop",
         "Drop stash",
         "drop",
-        index,
+        oid,
         "Dropped stash",
-    );
+    )?;
     spec.preconditions.push(JobPrecondition::StashOid {
-        index,
-        expected: expected_oid.into(),
+        expected: oid.into(),
     });
     spec.preconditions.push(JobPrecondition::NoOperation);
+    Ok(spec)
+}
+
+pub fn stash_with_target(path: PathBuf, oid: &str, pop: bool, message: &str) -> Result<JobSpec> {
+    validate_oid(oid)?;
+    crate::repo::branch_ops::validate_stash_message(message)?;
+    let action = if pop { "pop" } else { "apply" };
+    let mut spec = JobSpec::new(
+        if pop { "stash-pop" } else { "stash-apply" },
+        format!("Stash changes and {action} selected stash"),
+        path,
+        vec![
+            "stash".into(),
+            "push".into(),
+            "-u".into(),
+            "-m".into(),
+            message.into(),
+        ],
+        format!("Stashed changes and {action} selected stash"),
+    );
+    spec.additional_steps.push(vec![
+        "stash".into(),
+        action.into(),
+        STASH_REF_PLACEHOLDER.into(),
+    ]);
+    spec.step_labels = vec!["Stash changes".into(), format!("{action} selected stash")];
+    spec.stash_oid = Some(oid.into());
+    spec.stash_popped = pop;
+    spec.stash_conflict_step = Some(1);
+    spec.preconditions.push(JobPrecondition::StashOid {
+        expected: oid.into(),
+    });
+    spec.preconditions.push(JobPrecondition::NoOperation);
+    spec.preconditions.push(JobPrecondition::WorkingTreeDirty);
+    spec.capture_stash = true;
+    Ok(spec)
+}
+
+pub fn stash_and_continue(path: PathBuf, operation: JobSpec, message: &str) -> Result<JobSpec> {
+    crate::repo::branch_ops::validate_stash_message(message)?;
+    let mut spec = JobSpec::new(
+        operation.kind,
+        operation.label,
+        path,
+        vec![
+            "stash".into(),
+            "push".into(),
+            "-u".into(),
+            "-m".into(),
+            message.into(),
+        ],
+        operation.success_message,
+    );
+    spec.additional_steps.push(operation.args);
+    spec.additional_steps.push(vec![
+        "stash".into(),
+        "pop".into(),
+        CREATED_STASH_REF_PLACEHOLDER.into(),
+    ]);
+    spec.step_labels = vec![
+        "Stash changes".into(),
+        "Continue operation".into(),
+        "Restore stashed changes".into(),
+    ];
+    spec.preconditions = operation
+        .preconditions
+        .into_iter()
+        .filter(|precondition| !matches!(precondition, JobPrecondition::WorkingTreeClean))
+        .collect();
+    spec.preconditions.push(JobPrecondition::WorkingTreeDirty);
+    spec.stash_message = Some(message.into());
+    spec.stash_popped = true;
+    spec.capture_stash = true;
+    spec.stash_conflict_step = Some(2);
     Ok(spec)
 }
 
@@ -316,17 +423,21 @@ fn stash_spec(
     kind: &str,
     label: &str,
     action: &str,
-    index: usize,
+    oid: &str,
     success: &str,
-) -> JobSpec {
-    let stash = format!("stash@{{{index}}}");
-    JobSpec::new(
+) -> Result<JobSpec> {
+    validate_oid(oid)?;
+    let mut spec = JobSpec::new(
         kind,
-        format!("{label} {index}"),
+        label,
         path,
-        vec!["stash".into(), action.into(), stash],
-        format!("{success} {index}"),
-    )
+        vec!["stash".into(), action.into(), STASH_REF_PLACEHOLDER.into()],
+        success,
+    );
+    spec.stash_oid = Some(oid.into());
+    spec.stash_popped = action == "pop";
+    spec.stash_conflict_step = Some(0);
+    Ok(spec)
 }
 
 fn short_oid(oid: &str) -> &str {
@@ -359,12 +470,45 @@ mod tests {
 
     #[test]
     fn builds_fixed_argv_for_history_operations() {
-        let path = PathBuf::from("/repo");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_path_buf();
+        let run_git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&path)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Test Author"]);
+        run_git(&["config", "user.email", "author@example.test"]);
+        std::fs::write(path.join("file.txt"), "contents").unwrap();
+        run_git(&["add", "file.txt"]);
+        run_git(&["commit", "-m", "commit"]);
+        let oid = run_git(&["rev-parse", "HEAD"]);
         let merge = merge_into_current(path.clone(), "feature").unwrap();
-        assert_eq!(merge.args, ["merge", "--no-ff", "--no-edit", "feature"]);
-        let reset = reset_current(path.clone(), &"a".repeat(40), "hard", &"b".repeat(40)).unwrap();
-        assert_eq!(reset.args, ["reset", "--hard", &"a".repeat(40)]);
-        assert!(reset_current(path, &"a".repeat(40), "other", &"b".repeat(40)).is_err());
+        assert_eq!(
+            merge.args,
+            ["merge", "--no-ff", "--no-autostash", "--no-edit", "feature"]
+        );
+        let cherry_pick = cherry_pick_no_commit(path.clone(), &oid).unwrap();
+        assert_eq!(
+            cherry_pick.args,
+            ["cherry-pick", "--no-commit", oid.as_str()]
+        );
+        let revert = revert_no_commit(path.clone(), &oid).unwrap();
+        assert_eq!(revert.args, ["revert", "--no-commit", oid.as_str()]);
+        let reset = reset_current(path.clone(), &oid, "hard", &"b".repeat(40)).unwrap();
+        assert_eq!(reset.args, ["reset", "--hard", oid.as_str()]);
+        assert!(reset_current(path, &oid, "other", &"b".repeat(40)).is_err());
     }
 
     #[cfg(target_os = "linux")]

@@ -4,7 +4,7 @@ use std::{
     ffi::OsString,
     fs,
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         Arc,
@@ -16,6 +16,8 @@ use std::{
 };
 
 pub const JOB_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub const STASH_REF_PLACEHOLDER: &str = "__GITREAL_STASH_REF__";
+pub const CREATED_STASH_REF_PLACEHOLDER: &str = "__GITREAL_CREATED_STASH_REF__";
 static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_DISCARD_BACKUP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -36,7 +38,19 @@ pub struct JobSpec {
     pub success_message: String,
     pub timeout: Duration,
     pub background: bool,
+    pub stash_oid: Option<String>,
+    pub stash_popped: bool,
+    pub stash_message: Option<String>,
+    pub capture_stash: bool,
+    pub stash_conflict_step: Option<usize>,
+    pub allow_unmerged_entries: bool,
     program: OsString,
+}
+
+#[derive(Clone, Copy)]
+pub struct JobCompletion {
+    pub success: bool,
+    pub failed_step: usize,
 }
 
 pub struct DiscardRequest {
@@ -53,10 +67,15 @@ pub enum JobPrecondition {
     BranchOid { branch: String, expected: String },
     CurrentBranch { branch: String },
     WorkingTreeClean,
+    WorkingTreeDirty,
+    NoUnmergedEntries,
+    HasUnmergedEntries,
+    NoConflictMarkers,
+    NoStagedConflictMarkers,
     HeadOid { expected: String },
     NoOperation,
     OperationIs { kind: String },
-    StashOid { index: usize, expected: String },
+    StashOid { expected: String },
     HeadNotPushed { upstream: String },
 }
 
@@ -85,6 +104,12 @@ impl JobSpec {
             success_message: success_message.into(),
             timeout: JOB_TIMEOUT,
             background: false,
+            stash_oid: None,
+            stash_popped: false,
+            stash_message: None,
+            capture_stash: false,
+            stash_conflict_step: None,
+            allow_unmerged_entries: false,
             program: OsString::from("git"),
         }
     }
@@ -100,7 +125,7 @@ enum QueueMessage {
         id: JobId,
         spec: JobSpec,
         cancelled: Arc<AtomicBool>,
-        after_job: Box<dyn FnOnce() + Send>,
+        after_job: Box<dyn FnOnce(JobCompletion) + Send>,
     },
 }
 
@@ -239,7 +264,17 @@ impl JobQueue {
                         }
                         _ => run_git(&spec, user_environment.as_ref(), &job_cancelled),
                     };
-                    after_job();
+                    let completion = match &result {
+                        Ok(output) => JobCompletion {
+                            success: output.success,
+                            failed_step: output.failed_step,
+                        },
+                        Err(_) => JobCompletion {
+                            success: false,
+                            failed_step: 0,
+                        },
+                    };
+                    after_job(completion);
                     let (ok, message, stderr_tail, action) = match result {
                         Ok(output) if output.success => {
                             let message = if let Some(message) = output.success_message {
@@ -264,17 +299,20 @@ impl JobQueue {
                         Ok(output) => {
                             let diagnostic = format!("{}\n{}", output.stdout, output.stderr);
                             let stderr_tail = output_tail(&diagnostic);
-                            let conflicts = if is_history_operation(&spec.kind) {
+                            let conflicts = if is_history_operation(&spec.kind)
+                                || spec.stash_oid.is_some()
+                                || spec.capture_stash
+                            {
                                 conflicted_file_count(&spec, user_environment.as_ref())
                             } else {
                                 0
                             };
                             if conflicts > 0 {
-                                let operation =
-                                    match crate::repo::history_ops::detect_operation(&spec.cwd)
+                                let detected_operation =
+                                    crate::repo::history_ops::detect_operation(&spec.cwd)
                                         .ok()
-                                        .flatten()
-                                    {
+                                        .flatten();
+                                let operation = match detected_operation {
                                         Some("rebase") => "Rebase",
                                         Some("merge") => "Merge",
                                         Some("cherry-pick") => "Cherry-pick",
@@ -291,9 +329,28 @@ impl JobQueue {
                                     label: "Open in VSCode".into(),
                                     payload: serde_json::json!({}),
                                 };
+                                let message = if spec.capture_stash && output.failed_step == 1 {
+                                    format!(
+                                        "{operation} stopped: {conflicts} {noun}. Your changes are saved in stash '{}'",
+                                        spec.stash_message.as_deref().unwrap_or("Before operation")
+                                    )
+                                } else if spec.stash_oid.is_some() || spec.capture_stash {
+                                    format!("Stash didn't apply cleanly: {conflicts} {noun}")
+                                } else if spec.kind == "cherry-pick-no-commit"
+                                        && detected_operation.is_none()
+                                {
+                                    // Git leaves unmerged index entries but no CHERRY_PICK_HEAD
+                                    // for `cherry-pick --no-commit`; a conflicted
+                                    // `revert --no-commit` does write REVERT_HEAD.
+                                    format!(
+                                        "Cherry-pick left {conflicts} {noun}; resolve them in WIP"
+                                    )
+                                } else {
+                                    format!("{operation} stopped: {conflicts} {noun}")
+                                };
                                 (
                                     false,
-                                    format!("{operation} stopped: {conflicts} {noun}"),
+                                    message,
                                     stderr_tail,
                                     Some(action),
                                 )
@@ -310,13 +367,15 @@ impl JobQueue {
                                 } else {
                                     message
                                 };
-                                let action = spec.action_on_failure.clone().filter(|action| {
-                                    (action.kind == "stash_and_retry"
-                                        && is_local_changes_failure(&diagnostic))
-                                        || (action.kind == "force_delete"
-                                            && diagnostic
-                                                .to_ascii_lowercase()
-                                                .contains("not fully merged"))
+                                let action = output.action.or_else(|| {
+                                    spec.action_on_failure.clone().filter(|action| {
+                                        (action.kind == "stash_and_retry"
+                                            && is_local_changes_failure(&diagnostic))
+                                            || (action.kind == "force_delete"
+                                                && diagnostic
+                                                    .to_ascii_lowercase()
+                                                    .contains("not fully merged"))
+                                    })
                                 });
                                 (false, message, stderr_tail, action)
                             }
@@ -356,7 +415,7 @@ impl JobQueue {
     pub fn enqueue(
         &self,
         spec: JobSpec,
-        after_job: impl FnOnce() + Send + 'static,
+        after_job: impl FnOnce(JobCompletion) + Send + 'static,
     ) -> std::io::Result<JobId> {
         let id = format!("job-{}", NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed));
         let job_cancelled = Arc::new(AtomicBool::new(false));
@@ -449,6 +508,94 @@ fn run_git(
     cancelled: &AtomicBool,
 ) -> Result<GitOutput, String> {
     for precondition in &spec.preconditions {
+        match precondition {
+            JobPrecondition::NoUnmergedEntries | JobPrecondition::HasUnmergedEntries => {
+                let paths = unmerged_paths(spec, user_environment, cancelled)?;
+                let failed = match precondition {
+                    JobPrecondition::NoUnmergedEntries => !paths.is_empty(),
+                    JobPrecondition::HasUnmergedEntries => paths.is_empty(),
+                    _ => unreachable!(),
+                };
+                if failed {
+                    let message = if matches!(precondition, JobPrecondition::NoUnmergedEntries) {
+                        format!(
+                            "Resolve or undo the {} conflicted file{} first",
+                            paths.len(),
+                            if paths.len() == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        "There are no conflicted files to resolve".into()
+                    };
+                    let mut output = precondition_failure(message, None);
+                    if matches!(precondition, JobPrecondition::NoUnmergedEntries) {
+                        output.action = Some(JobAction {
+                            kind: "focus_conflict_banner".into(),
+                            label: "Show conflicts".into(),
+                            payload: serde_json::json!({}),
+                        });
+                    }
+                    return Ok(output);
+                }
+                continue;
+            }
+            JobPrecondition::NoConflictMarkers => {
+                let paths = unmerged_paths(spec, user_environment, cancelled)?;
+                let markers = conflict_marker_lines(&spec.cwd, &paths);
+                if !markers.is_empty() {
+                    return Ok(precondition_failure(
+                        format!(
+                            "Remove conflict markers before marking resolved:\n{}",
+                            markers.join("\n")
+                        ),
+                        None,
+                    ));
+                }
+                continue;
+            }
+            JobPrecondition::NoStagedConflictMarkers => {
+                let result = run_git_args(
+                    &spec.program,
+                    &spec.cwd,
+                    &["diff".into(), "--cached".into(), "--check".into()],
+                    spec.timeout,
+                    &spec.envs,
+                    user_environment,
+                    Some(cancelled),
+                )?;
+                let diagnostic = format!("{}\n{}", result.stdout, result.stderr);
+                let markers = staged_conflict_marker_lines(&diagnostic);
+                if !markers.is_empty() {
+                    return Ok(precondition_failure(
+                        format!(
+                            "Remove leftover conflict markers before committing:\n{}",
+                            markers.join("\n")
+                        ),
+                        result.exit_code,
+                    ));
+                }
+                if !result.success
+                    && diagnostic
+                        .lines()
+                        .any(|line| line.starts_with("fatal:") || line.starts_with("error:"))
+                {
+                    return Ok(precondition_failure(
+                        "Could not check staged changes for conflict markers".into(),
+                        result.exit_code,
+                    ));
+                }
+                continue;
+            }
+            JobPrecondition::StashOid { expected } => {
+                if resolve_stash_ref(spec, expected, user_environment, cancelled)?.is_none() {
+                    return Ok(precondition_failure(
+                        "That stash changed; refresh".into(),
+                        None,
+                    ));
+                }
+                continue;
+            }
+            _ => {}
+        }
         let metadata_failure = match precondition {
             JobPrecondition::NoOperation => crate::repo::history_ops::detect_operation(&spec.cwd)
                 .map_err(|error| error.message)?
@@ -515,16 +662,26 @@ fn run_git(
                 ],
                 Some(String::new()),
             ),
+            JobPrecondition::WorkingTreeDirty => (
+                vec![
+                    "-c".into(),
+                    "core.fsmonitor=false".into(),
+                    "status".into(),
+                    "--porcelain".into(),
+                ],
+                None,
+            ),
             JobPrecondition::HeadOid { expected } => (
                 vec!["rev-parse".into(), "HEAD".into()],
                 Some(expected.clone()),
             ),
-            JobPrecondition::StashOid { index, expected } => (
-                vec!["rev-parse".into(), format!("stash@{{{index}}}")],
-                Some(expected.clone()),
-            ),
             JobPrecondition::NoOperation
             | JobPrecondition::OperationIs { .. }
+            | JobPrecondition::NoUnmergedEntries
+            | JobPrecondition::HasUnmergedEntries
+            | JobPrecondition::NoConflictMarkers
+            | JobPrecondition::NoStagedConflictMarkers
+            | JobPrecondition::StashOid { .. }
             | JobPrecondition::HeadNotPushed { .. } => continue,
         };
         let result = run_git_args(
@@ -536,12 +693,13 @@ fn run_git(
             user_environment,
             Some(cancelled),
         )?;
-        let actual = if matches!(precondition, JobPrecondition::WorkingTreeClean) {
-            result.stdout.trim_end()
-        } else {
-            result.stdout.trim()
+        let actual = result.stdout.trim_end();
+        let satisfied = match precondition {
+            JobPrecondition::WorkingTreeClean => result.success && actual.is_empty(),
+            JobPrecondition::WorkingTreeDirty => result.success && !actual.is_empty(),
+            _ => result.success && expected.as_deref() == Some(actual.trim()),
         };
-        if !result.success || expected.as_deref() != Some(actual) {
+        if !satisfied {
             let message = match precondition {
                 JobPrecondition::BranchOid { .. } => {
                     "Local branch changed since the operation was requested".into()
@@ -550,12 +708,19 @@ fn run_git(
                     "The checked-out branch changed since the operation was requested".into()
                 }
                 JobPrecondition::WorkingTreeClean => "The working tree is not clean".into(),
+                JobPrecondition::WorkingTreeDirty => {
+                    "The working tree is clean; refresh and retry".into()
+                }
                 JobPrecondition::HeadOid { .. } => {
                     "HEAD changed since the operation was requested".into()
                 }
-                JobPrecondition::StashOid { .. } => "Stash changed since it was selected".into(),
                 JobPrecondition::NoOperation
                 | JobPrecondition::OperationIs { .. }
+                | JobPrecondition::NoUnmergedEntries
+                | JobPrecondition::HasUnmergedEntries
+                | JobPrecondition::NoConflictMarkers
+                | JobPrecondition::NoStagedConflictMarkers
+                | JobPrecondition::StashOid { .. }
                 | JobPrecondition::HeadNotPushed { .. } => {
                     unreachable!()
                 }
@@ -568,11 +733,36 @@ fn run_git(
     steps.push(spec.args.clone());
     steps.extend(spec.additional_steps.iter().cloned());
     let mut last_output = None;
+    let mut created_stash_oid = None;
     for (index, args) in steps.iter().enumerate() {
+        let previous_stash_oid = if spec.capture_stash && index == 0 {
+            stash_head_oid(spec, user_environment, cancelled)?
+        } else {
+            None
+        };
+        let mut resolved_args = args.clone();
+        for argument in &mut resolved_args {
+            if argument == STASH_REF_PLACEHOLDER {
+                let expected = spec
+                    .stash_oid
+                    .as_deref()
+                    .ok_or_else(|| "That stash changed; refresh".to_owned())?;
+                *argument = resolve_stash_ref(spec, expected, user_environment, cancelled)?
+                    .ok_or_else(|| "That stash changed; refresh".to_owned())?;
+            } else if argument == CREATED_STASH_REF_PLACEHOLDER {
+                let expected = created_stash_oid.as_deref().ok_or_else(|| {
+                    "The saved changes could not be found in the stash list".to_owned()
+                })?;
+                *argument = resolve_stash_ref(spec, expected, user_environment, cancelled)?
+                    .ok_or_else(|| {
+                        "The saved changes could not be found in the stash list".to_owned()
+                    })?;
+            }
+        }
         let output = run_git_args(
             &spec.program,
             &spec.cwd,
-            args,
+            &resolved_args,
             spec.timeout,
             &spec.envs,
             user_environment,
@@ -639,6 +829,16 @@ fn run_git(
                 success_message: None,
                 ..output
             });
+        }
+        if spec.capture_stash && index == 0 {
+            let current_stash_oid = stash_head_oid(spec, user_environment, cancelled)?;
+            if current_stash_oid == previous_stash_oid {
+                return Ok(precondition_failure(
+                    "Git did not save the working tree in a stash".into(),
+                    Some(1),
+                ));
+            }
+            created_stash_oid = current_stash_oid;
         }
         last_output = Some(output);
     }
@@ -1046,6 +1246,116 @@ fn precondition_failure(message: String, exit_code: Option<i32>) -> GitOutput {
     }
 }
 
+fn unmerged_paths(
+    spec: &JobSpec,
+    user_environment: Option<&crate::shell_env::UserEnvironment>,
+    cancelled: &AtomicBool,
+) -> Result<Vec<String>, String> {
+    let output = run_git_args(
+        &spec.program,
+        &spec.cwd,
+        &[
+            "diff".into(),
+            "--name-only".into(),
+            "--diff-filter=U".into(),
+            "-z".into(),
+        ],
+        spec.timeout,
+        &spec.envs,
+        user_environment,
+        Some(cancelled),
+    )?;
+    if !output.success {
+        return Err(output.stderr);
+    }
+    Ok(output
+        .stdout
+        .as_bytes()
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect())
+}
+
+fn resolve_stash_ref(
+    spec: &JobSpec,
+    expected_oid: &str,
+    user_environment: Option<&crate::shell_env::UserEnvironment>,
+    cancelled: &AtomicBool,
+) -> Result<Option<String>, String> {
+    let output = run_git_args(
+        &spec.program,
+        &spec.cwd,
+        &["stash".into(), "list".into(), "--format=%H".into()],
+        spec.timeout,
+        &spec.envs,
+        user_environment,
+        Some(cancelled),
+    )?;
+    if !output.success {
+        return Err(output.stderr);
+    }
+    Ok(output
+        .stdout
+        .lines()
+        .position(|oid| oid.eq_ignore_ascii_case(expected_oid))
+        .map(|index| format!("stash@{{{index}}}")))
+}
+
+fn stash_head_oid(
+    spec: &JobSpec,
+    user_environment: Option<&crate::shell_env::UserEnvironment>,
+    cancelled: &AtomicBool,
+) -> Result<Option<String>, String> {
+    let output = run_git_args(
+        &spec.program,
+        &spec.cwd,
+        &["rev-parse".into(), "--verify".into(), "refs/stash".into()],
+        spec.timeout,
+        &spec.envs,
+        user_environment,
+        Some(cancelled),
+    )?;
+    Ok(output.success.then(|| output.stdout.trim().to_owned()))
+}
+
+fn conflict_marker_lines(cwd: &Path, paths: &[String]) -> Vec<String> {
+    let mut markers = Vec::new();
+    for path in paths {
+        let full_path = cwd.join(path);
+        if !matches!(
+            fs::symlink_metadata(&full_path).map(|metadata| metadata.file_type().is_file()),
+            Ok(true)
+        ) {
+            continue;
+        }
+        let Ok(contents) = fs::read(full_path) else {
+            continue;
+        };
+        for (index, line) in contents.split(|byte| *byte == b'\n').enumerate() {
+            if line.starts_with(b"<<<<<<<")
+                || line.starts_with(b"=======")
+                || line.starts_with(b">>>>>>>")
+            {
+                markers.push(format!("{path}:{}", index + 1));
+            }
+        }
+    }
+    markers
+}
+
+fn staged_conflict_marker_lines(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let location = line.strip_suffix(": leftover conflict marker")?;
+            let (path, line_number) = location.rsplit_once(':')?;
+            (!path.is_empty() && line_number.parse::<usize>().is_ok())
+                .then(|| format!("{path}:{line_number}"))
+        })
+        .collect()
+}
+
 fn output_tail(output: &str) -> String {
     output
         .lines()
@@ -1061,7 +1371,15 @@ fn output_tail(output: &str) -> String {
 fn is_history_operation(kind: &str) -> bool {
     matches!(
         kind,
-        "merge" | "rebase" | "cherry-pick" | "revert" | "continue-operation" | "skip-operation"
+        "pull"
+            | "merge"
+            | "rebase"
+            | "cherry-pick"
+            | "revert"
+            | "cherry-pick-no-commit"
+            | "revert-no-commit"
+            | "continue-operation"
+            | "skip-operation"
     )
 }
 
@@ -1072,6 +1390,8 @@ fn is_operation_in_progress(kind: &str) -> bool {
             | "rebase"
             | "cherry-pick"
             | "revert"
+            | "cherry-pick-no-commit"
+            | "revert-no-commit"
             | "continue-operation"
             | "abort-operation"
             | "skip-operation"
@@ -1545,7 +1865,7 @@ mod tests {
                     vec!["commit".into(), "-m".into(), "test hook".into()],
                     "Committed",
                 ),
-                || {},
+                |_| {},
             )
             .unwrap();
         let finished = receive_finished(&receiver);
@@ -1580,7 +1900,7 @@ mod tests {
     fn individual_running_jobs_can_be_cancelled_and_reaped() {
         let (sink, receiver) = sink();
         let queue = JobQueue::new("repo-test".into(), sink);
-        let job_id = queue.enqueue(slow_spec("5"), || {}).unwrap();
+        let job_id = queue.enqueue(slow_spec("5"), |_| {}).unwrap();
         match receiver.recv_timeout(Duration::from_secs(2)).unwrap() {
             RecordedJobEvent::Started(event) => assert_eq!(event.job_id, job_id),
             RecordedJobEvent::Finished(_) => panic!("job finished before it started"),
@@ -1631,7 +1951,7 @@ mod tests {
         let (sink, receiver) = sink();
         let queue = JobQueue::new("one".into(), sink);
         let ids = (0..3)
-            .map(|_| queue.enqueue(slow_spec("0.05"), || {}).unwrap())
+            .map(|_| queue.enqueue(slow_spec("0.05"), |_| {}).unwrap())
             .collect::<Vec<_>>();
         let mut observed = Vec::new();
         while observed.len() < 6 {
@@ -1652,8 +1972,8 @@ mod tests {
     fn queue_remains_busy_for_running_and_waiting_jobs() {
         let (sink, receiver) = sink();
         let queue = JobQueue::new("one".into(), sink);
-        queue.enqueue(slow_spec("0.1"), || {}).unwrap();
-        queue.enqueue(slow_spec("0.1"), || {}).unwrap();
+        queue.enqueue(slow_spec("0.1"), |_| {}).unwrap();
+        queue.enqueue(slow_spec("0.1"), |_| {}).unwrap();
         assert!(queue.is_busy());
         receive_finished(&receiver);
         assert!(queue.is_busy());
@@ -1671,7 +1991,7 @@ mod tests {
         let queue = JobQueue::new("one".into(), sink);
         let mut spec = slow_spec("0.05");
         spec.kind = "fetch".into();
-        queue.enqueue(spec, || {}).unwrap();
+        queue.enqueue(spec, |_| {}).unwrap();
         assert!(queue.has_pending_fetch());
         receive_finished(&receiver);
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -1687,7 +2007,7 @@ mod tests {
         let queue = JobQueue::new("one".into(), sink);
         let mut spec = slow_spec("0.05");
         spec.kind = "merge".into();
-        queue.enqueue(spec, || {}).unwrap();
+        queue.enqueue(spec, |_| {}).unwrap();
         assert!(queue.has_pending_history_operation());
         receive_finished(&receiver);
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -1702,7 +2022,7 @@ mod tests {
         let (sink, receiver) = sink();
         let first = JobQueue::new("one".into(), Arc::clone(&sink));
         let second = JobQueue::new("two".into(), sink);
-        first.enqueue(slow_spec("0.3"), || {}).unwrap();
+        first.enqueue(slow_spec("0.3"), |_| {}).unwrap();
         loop {
             if let RecordedJobEvent::Started(event) =
                 receiver.recv_timeout(Duration::from_secs(2)).unwrap()
@@ -1711,7 +2031,7 @@ mod tests {
                 break;
             }
         }
-        second.enqueue(slow_spec("0.3"), || {}).unwrap();
+        second.enqueue(slow_spec("0.3"), |_| {}).unwrap();
         let mut second_started = false;
         while !second_started {
             match receiver.recv_timeout(Duration::from_secs(2)).unwrap() {
@@ -1733,7 +2053,7 @@ mod tests {
         let queue = JobQueue::new("timeout".into(), sink);
         let mut spec = slow_spec("10");
         spec.timeout = Duration::from_millis(100);
-        queue.enqueue(spec, || {}).unwrap();
+        queue.enqueue(spec, |_| {}).unwrap();
         let finished = receive_finished(&receiver);
         assert!(!finished.ok);
         assert_eq!(finished.message, "Git operation timed out");
@@ -1755,7 +2075,7 @@ mod tests {
         ];
         spec.timeout = Duration::from_millis(100);
         let started = Instant::now();
-        queue.enqueue(spec, || {}).unwrap();
+        queue.enqueue(spec, |_| {}).unwrap();
         let finished = receive_finished(&receiver);
         assert!(!finished.ok);
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -1830,7 +2150,7 @@ mod tests {
             ],
             "Pushed",
         );
-        queue.enqueue(spec, || {}).unwrap();
+        queue.enqueue(spec, |_| {}).unwrap();
         let finished = receive_finished(&receiver);
 
         assert!(!finished.ok);
@@ -1841,7 +2161,7 @@ mod tests {
     fn closing_a_queue_cancels_waiting_jobs_but_finishes_the_running_job() {
         let (sink, receiver) = sink();
         let queue = JobQueue::new("closing".into(), sink);
-        let running = queue.enqueue(slow_spec("0.2"), || {}).unwrap();
+        let running = queue.enqueue(slow_spec("0.2"), |_| {}).unwrap();
         loop {
             if let RecordedJobEvent::Started(event) =
                 receiver.recv_timeout(Duration::from_secs(2)).unwrap()
@@ -1850,7 +2170,7 @@ mod tests {
                 break;
             }
         }
-        let queued = queue.enqueue(slow_spec("0.2"), || {}).unwrap();
+        let queued = queue.enqueue(slow_spec("0.2"), |_| {}).unwrap();
         queue.cancel_queued();
         let first = receive_finished(&receiver);
         let second = receive_finished(&receiver);

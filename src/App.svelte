@@ -17,10 +17,20 @@
   import { branchMenuItems, commitMenuItems, hiddenLabelItems, labelIcons, mergeCommitRefLabels, refIcon, splitRowLabels, stashMenuItems, worktreeMenuItems, type CommitRefLabel, type MenuItem } from "./lib/menus";
   import { safeRefLabel } from "./lib/display";
   import { validateBranchName } from "./lib/refnames";
-  import { formatRelativeDate, indexStashes, placeVisibleStashes } from "./lib/stashes";
+  import { formatRelativeDate } from "./lib/stashes";
   import { updateStore, type UpdateSnackbarEntry } from "./lib/update";
   import { createAutoFetchDebouncer, type AutoFetchReason } from "./lib/autoFetch";
   import { beginBackgroundFetch, finishFetch } from "./lib/autoFetchStatus";
+  import {
+    createPendingSelection,
+    finishPendingSelection,
+    pendingSelectionJobId,
+    pendingSelectionStarted,
+    resolvePendingSelection,
+    type PendingSelection,
+    type ResolvedSelection,
+    type SelectionIntent,
+  } from "./lib/pendingSelection";
   import { canCommit, discardConfirmationText, discardDisabled, groupWorktreeFiles, hasWorktreeChanges, selectFile, shouldConfirmDiscard, summaryTone, worktreeFileCount } from "./lib/worktree";
   import { terminalButtonEmoji, terminalEmojis, terminalSettingChoice, terminalToggleShortcut } from "./lib/terminal";
   import { createLaunchSpinner, type LaunchButton, type LaunchCompletion } from "./lib/launchSpinner";
@@ -40,9 +50,11 @@
     type ColumnWidths,
   } from "./lib/columns";
 
-  type MenuTarget = { kind: "ref"; ref: RefInfo } | { kind: "commit"; oid: string } | { kind: "stash"; stash: StashInfo } | { kind: "worktree"; file: FileChange; staged: boolean; paths: string[] };
+  type MenuTarget = { kind: "ref"; ref: RefInfo } | { kind: "commit"; oid: string; isMergeCommit: boolean } | { kind: "stash"; stash: StashInfo } | { kind: "worktree"; file: FileChange; staged: boolean; paths: string[] };
   type DiscardConfirmation = { repoId: string; files: FileChange[]; all: boolean; truncated: boolean; dontAskAgain: boolean };
   type PromptState = { kind: "create" | "rename"; x: number; y: number; ref?: RefInfo; oid: string; name: string; checkout: boolean; message: string };
+  type StashTargetPrompt = { repoId: string; stash: StashInfo; action: "apply" | "pop"; name: string };
+  type StashContinuePrompt = { repoId: string; kind: string; target: string; label: string; name: string; selectionIntent?: SelectionIntent };
   type ColumnDrag = {
     column: ColumnName;
     pointerId: number;
@@ -73,6 +85,7 @@
   let selectedWorktreeFiles = $state<string[]>([]);
   let operation = $state<OperationInfo | null>(null);
   let conflictedFiles = $state(0);
+  let stashConflict = $state(false);
   let filter = $state("");
   let collapsed = $state<Record<string, boolean>>({});
   let opening = $state(false);
@@ -108,6 +121,10 @@
   let remoteCheckoutPrompt = $state<{ local: RefInfo; remote: RefInfo; x: number; y: number } | null>(null);
   let stashPopover = $state(false);
   let stashIncludeUntracked = $state(false);
+  let stashName = $state("");
+  let stashTargetPrompt = $state<StashTargetPrompt | null>(null);
+  let stashContinuePrompt = $state<StashContinuePrompt | null>(null);
+  let conflictBannerElement = $state<HTMLDivElement | null>(null);
   let runningRepoIds = $state<string[]>([]);
   let requestingRepoIds = $state<string[]>([]);
   let backgroundFetchingRepoIds = $state<string[]>([]);
@@ -125,6 +142,7 @@
   let fileDiffError = $state<string | null>(null);
   let fileDiffRequest = 0;
   let total = $state(0);
+  let commitCount = $state(0);
   let maxLane = $state(0);
   let initialLoaded = $state(false);
   let scrollTop = $state(0);
@@ -153,7 +171,8 @@
   let amendRequest = 0;
   let cache = new PageCache<GraphRow>();
   const caches = new Map<string, PageCache<GraphRow>>();
-  const operationStates = new Map<string, { operation: OperationInfo | null; conflictedFiles: number }>();
+  const operationStates = new Map<string, { operation: OperationInfo | null; conflictedFiles: number; stashConflict: boolean }>();
+  const pendingSelections = new Map<string, PendingSelection>();
   const pending = new Set<number>();
   const failed = new Set<number>();
   /** Repositories opened without a tab, only for one fetch. */
@@ -174,8 +193,15 @@
     runningRepoIds.includes(repository.repo_id) || requestingRepoIds.includes(repository.repo_id)
   ));
   const activeRepoMutationsDisabled = $derived(activeRepoRunning || operation !== null);
+  const hasUnmergedConflicts = $derived(conflictedFiles > 0);
+  const conflictBannerMessage = $derived(
+    stashConflict
+      ? `Stash didn't apply cleanly: ${conflictedFiles} conflicted files`
+      : `Unresolved conflicts — ${conflictedFiles} conflicted files`,
+  );
   const currentBranch = $derived(refs.find(ref => ref.kind === "local" && ref.is_head)?.name ?? null);
   const wipSelected = $derived(selected === WIP_SELECTION);
+  const selectedStash = $derived(stashes.find(stash => stash.oid === selected) ?? null);
   const changedFileCount = $derived(worktreeFileCount(worktreeStatus));
   const summaryCounterTone = $derived(summaryTone(draftSummary.length));
   const commitEnabled = $derived(canCommit(worktreeStatus, draftSummary));
@@ -209,6 +235,7 @@
         running: activeRepoRunning,
         currentBranch,
         operationInProgress: operation !== null,
+        isMergeCommit: contextMenu.target.isMergeCommit,
       });
     }
     const ref = contextMenu.target.ref;
@@ -238,23 +265,11 @@
   });
   const maxLaneWidth = $derived(Math.max(168, 32 + maxLane * 15));
   const graphLaneWidth = $derived(Math.min(360, maxLaneWidth));
-  const stashIndex = $derived(indexStashes(stashes));
-  const maxStashStack = $derived(
-    Array.from(stashIndex.values()).reduce((maximum, group) => Math.max(maximum, group.length), 0),
-  );
-  const graphWidth = $derived(graphLaneWidth + (maxStashStack ? 18 + maxStashStack * 14 : 0));
+  const graphWidth = $derived(graphLaneWidth);
   $effect(() => {
     if (!columnsInitialized || columnWidthsPersisted) return;
     applyColumnWidths(responsiveColumnDefaults(windowWidth));
   });
-  const stashPlacements = $derived(placeVisibleStashes(
-    stashIndex,
-    visibleRows,
-    range.start,
-    scrollTop,
-    viewportHeight,
-    graphLaneWidth + 10,
-  ));
   const filtered = $derived(refs.filter(ref => ref.name.toLowerCase().includes(filter.toLowerCase())));
   const head = $derived(refs.find(ref => ref.kind === "local" && ref.is_head)?.name ?? refs.find(ref => ref.is_head)?.name ?? "Detached HEAD");
   const date = (timestamp: number) => new Date(timestamp * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
@@ -270,6 +285,7 @@
     tab.draftDescription = draftDescription;
     tab.amend = amend;
     tab.total = total;
+    tab.commitCount = commitCount;
     tab.initialLoaded = initialLoaded;
     tab.maxLane = maxLane;
     tab.generation = generation;
@@ -290,6 +306,8 @@
   }
 
   function activateView(tab: RepoTab | undefined) {
+    ++selectionEpoch;
+    pendingSelections.clear();
     closeFileDiff();
     discardConfirmation = null;
     amendRequest += 1;
@@ -305,12 +323,14 @@
     const status = tab ? operationStates.get(tab.path) : undefined;
     operation = status?.operation ?? null;
     conflictedFiles = status?.conflictedFiles ?? 0;
+    stashConflict = status?.stashConflict ?? false;
     error = null;
     detailError = null;
     selected = tab?.selected ?? null;
     detail = tab?.detail ?? null;
     detailLoading = false;
     total = tab?.total ?? 0;
+    commitCount = tab?.commitCount ?? 0;
     initialLoaded = tab?.initialLoaded ?? false;
     maxLane = tab?.maxLane ?? 0;
     generation = tab?.generation ?? 0;
@@ -570,6 +590,8 @@
 
   async function openPulls() {
     pullsActive = true;
+    ++selectionEpoch;
+    pendingSelections.clear();
     contextMenu = null;
     labelPopup = null;
     inlinePrompt = null;
@@ -661,6 +683,7 @@
       operationStates.set(next.path, {
         operation: loaded.operation,
         conflictedFiles: loaded.conflicted_files,
+        stashConflict: loaded.stash_conflict,
       });
       if (activePath === next.path) activateView(tab);
       if (activePath === next.path) scheduleWorktreeRefresh();
@@ -843,6 +866,7 @@
       generation = page.generation;
       cache.set(offset, page.rows);
       total = page.total;
+      commitCount = page.commit_count;
       maxLane = page.max_lane;
       initialLoaded = true;
       saveActiveTab();
@@ -912,6 +936,7 @@
   function selectWip() {
     if (!repository) return;
     closeFileDiff();
+    ++selectionEpoch;
     selected = WIP_SELECTION;
     selectedWorktreeFiles = [];
     detail = null;
@@ -919,6 +944,66 @@
     detailLoading = false;
     saveActiveTab();
     void refreshWorktree();
+  }
+
+  async function applyResolvedSelection(
+    repoId: string,
+    path: string,
+    target: ResolvedSelection,
+    expectedSelectionEpoch: number,
+  ) {
+    if (
+      repository?.repo_id !== repoId ||
+      activePath !== path ||
+      selectionEpoch !== expectedSelectionEpoch
+    ) return;
+    if (target.kind === "wip") {
+      selectWip();
+      return;
+    }
+
+    let rowIndex: number | null;
+    try {
+      rowIndex = await api.rowOf(repoId, target.oid);
+    } catch (failure) {
+      if (repository?.repo_id === repoId && activePath === path && selectionEpoch === expectedSelectionEpoch) {
+        error = nativeError(failure);
+      }
+      return;
+    }
+    if (
+      repository?.repo_id !== repoId ||
+      activePath !== path ||
+      selectionEpoch !== expectedSelectionEpoch
+    ) return;
+    if (rowIndex === null) {
+      error = { code: "unknown_commit", message: "The selected commit is not in the refreshed history." };
+      return;
+    }
+
+    const repoToken = epoch;
+    const offset = Math.floor(rowIndex / PAGE_SIZE) * PAGE_SIZE;
+    if (!cache.has(offset)) await loadPage(repoId, offset, repoToken);
+    if (
+      repository?.repo_id !== repoId ||
+      activePath !== path ||
+      epoch !== repoToken ||
+      selectionEpoch !== expectedSelectionEpoch
+    ) return;
+    const row = cache.row(rowIndex);
+    if (!row || row.kind !== "commit" || row.commit_id !== target.oid) {
+      error ??= { code: "history_page", message: "Could not load the selected commit's history row." };
+      return;
+    }
+
+    const nextScrollTop = Math.max(
+      0,
+      rowIndex * ROW_HEIGHT - Math.floor((viewportHeight - ROW_HEIGHT) / 2),
+    );
+    if (viewport) viewport.scrollTop = nextScrollTop;
+    scrollTop = nextScrollTop;
+    revision++;
+    void selectCommit(target.oid);
   }
 
   async function runStage(paths?: string[]) {
@@ -1116,7 +1201,7 @@
     );
   }
 
-  async function refreshRepository(event: { repo_id: string; generation: number }) {
+  async function refreshRepository(event: { repo_id: string; generation: number }, force = false) {
     const owner = tabs.find(tab => tab.repository?.repo_id === event.repo_id);
     if (!windowVisible) {
       if (owner) {
@@ -1131,9 +1216,9 @@
       caches.delete(owner.path);
       return;
     }
-    if (!repository || event.repo_id !== repository.repo_id || event.generation <= eventGeneration) return;
+    if (!repository || event.repo_id !== repository.repo_id || (!force && event.generation <= eventGeneration)) return;
     const repoId = repository.repo_id;
-    eventGeneration = event.generation;
+    eventGeneration = Math.max(eventGeneration, event.generation);
     const token = ++epoch;
     const selectedAtRefresh = selected;
     const selectionToken = selectionEpoch;
@@ -1150,9 +1235,11 @@
       stashes = result.stashes;
       operation = result.operation;
       conflictedFiles = result.conflicted_files;
+      stashConflict = result.stash_conflict;
       operationStates.set(repository.path, {
         operation: result.operation,
         conflictedFiles: result.conflicted_files,
+        stashConflict: result.stash_conflict,
       });
       generation = Math.max(event.generation, result.generation);
       const tab = tabs.find(item => item.repository?.repo_id === repoId);
@@ -1164,6 +1251,27 @@
       }
       saveActiveTab();
       opening = false;
+      const pendingSelection = pendingSelections.get(repoId);
+      if (pendingSelection) {
+        const resolution = resolvePendingSelection(pendingSelection, {
+          repoId,
+          path: activePath ?? "",
+          selectionEpoch,
+          generation: result.generation,
+          head: result.refs.find(ref => ref.kind === "head" && ref.is_head)?.target ?? null,
+        });
+        if (resolution.pending) pendingSelections.set(repoId, resolution.pending);
+        else pendingSelections.delete(repoId);
+        if (resolution.selection) {
+          await applyResolvedSelection(
+            repoId,
+            pendingSelection.path,
+            resolution.selection,
+            pendingSelection.selectionEpoch,
+          );
+          return;
+        }
+      }
       if (selectedAtRefresh && selectedAtRefresh !== WIP_SELECTION && selectionToken === selectionEpoch) {
         try {
           const nextDetail = await api.detail(repoId, selectedAtRefresh);
@@ -1262,6 +1370,21 @@
     return tabs.find(tab => tab.repository?.repo_id === repoId)?.name ?? tablessRepos.get(repoId) ?? repoId;
   }
 
+  function selectionIntentForJob(kind: string): SelectionIntent | null {
+    if (kind === "cherry-pick-no-commit" || kind === "revert-no-commit") return { kind: "wip" };
+    if (
+      kind === "checkout" ||
+      kind === "checkout-remote" ||
+      kind === "checkout-commit" ||
+      kind === "cherry-pick" ||
+      kind === "revert" ||
+      kind === "merge" ||
+      kind === "rebase" ||
+      kind === "stash-and-checkout"
+    ) return { kind: "head" };
+    return null;
+  }
+
   function startJob(event: JobStartedEvent) {
     if (event.background) {
       backgroundFetchingRepoIds = beginBackgroundFetch(
@@ -1273,6 +1396,35 @@
     requestingRepoIds = requestingRepoIds.filter(repoId => repoId !== event.repo_id);
     runningJobs.set(event.job_id, event.repo_id);
     runningRepoIds = [...new Set(runningJobs.values())];
+    const intent = selectionIntentForJob(event.kind);
+    if (
+      intent &&
+      repository?.repo_id === event.repo_id &&
+      activePath
+    ) {
+      const current = pendingSelections.get(event.repo_id);
+      if (current) {
+        const attached = pendingSelectionStarted(current, event);
+        if (attached.jobId === event.job_id) pendingSelections.set(event.repo_id, attached);
+      } else {
+        const pending = createPendingSelection({
+          repoId: event.repo_id,
+          path: activePath,
+          jobKind: event.kind,
+          selectionEpoch,
+          beforeHead: refs.find(ref => ref.kind === "head" && ref.is_head)?.target ?? null,
+          beforeGeneration: generation,
+          intent,
+        });
+        pendingSelections.set(event.repo_id, pendingSelectionStarted(pending, event));
+      }
+    } else {
+      const current = pendingSelections.get(event.repo_id);
+      if (current) {
+        const attached = pendingSelectionStarted(current, event);
+        if (attached.jobId === event.job_id) pendingSelections.set(event.repo_id, attached);
+      }
+    }
     snackbarStore.jobStarted(event, repositoryNameFor(event.repo_id));
   }
 
@@ -1283,6 +1435,34 @@
       runningRepoIds = [...new Set(runningJobs.values())];
     }
     snackbarStore.jobFinished(event, repositoryNameFor(event.repo_id));
+    const pendingSelection = pendingSelections.get(event.repo_id);
+    if (pendingSelection) {
+      const selectConflicts = pendingSelection.intent.kind === "wip"
+        && (event.kind === "cherry-pick-no-commit" || event.kind === "revert-no-commit")
+        && !event.ok
+        && event.message.includes("conflicted file");
+      const completed = finishPendingSelection(pendingSelection, event, selectConflicts);
+      if (completed === null) {
+        pendingSelections.delete(event.repo_id);
+      } else if (completed !== pendingSelection) {
+        pendingSelections.set(event.repo_id, completed);
+        if (completed.complete) {
+          if (
+            activePath === completed.path &&
+            repository?.repo_id === event.repo_id &&
+            selectionEpoch === completed.selectionEpoch &&
+            !pullsActive
+          ) {
+            void refreshRepository({
+              repo_id: event.repo_id,
+              generation: Math.max(eventGeneration, completed.beforeGeneration),
+            }, true);
+          } else {
+            pendingSelections.delete(event.repo_id);
+          }
+        }
+      }
+    }
     closeTabless(event.repo_id);
     if (event.kind === "discard" && event.ok && fileDiffSource?.kind === "worktree_unstaged") {
       const paths = Array.isArray(event.action?.payload?.paths)
@@ -1657,16 +1837,37 @@
     label: string,
     enqueue: (repoId: string) => Promise<string>,
     allowDuringOperation = false,
+    selectionIntent?: SelectionIntent,
   ) {
     if (!repository || activeRepoRunning || (operation !== null && !allowDuringOperation)) return;
     const repo = repository;
     label = safeRefLabel(label);
+    const selectionPlan = selectionIntent && activePath
+      ? createPendingSelection({
+        repoId: repo.repo_id,
+        path: activePath,
+        jobKind: kind,
+        selectionEpoch,
+        beforeHead: refs.find(ref => ref.kind === "head" && ref.is_head)?.target ?? null,
+        beforeGeneration: generation,
+        intent: selectionIntent,
+      })
+      : null;
+    if (selectionPlan) pendingSelections.set(repo.repo_id, selectionPlan);
     requestingRepoIds = [...new Set([...requestingRepoIds, repo.repo_id])];
     let enqueued = false;
     try {
-      await enqueue(repo.repo_id);
+      const jobId = await enqueue(repo.repo_id);
       enqueued = true;
+      const current = pendingSelections.get(repo.repo_id);
+      if (selectionPlan && current?.selectionEpoch === selectionPlan.selectionEpoch) {
+        pendingSelections.set(repo.repo_id, pendingSelectionJobId(current, jobId));
+      }
     } catch (failure) {
+      const current = pendingSelections.get(repo.repo_id);
+      if (selectionPlan && current?.selectionEpoch === selectionPlan.selectionEpoch) {
+        pendingSelections.delete(repo.repo_id);
+      }
       showOperationError(repo, kind, label, failure);
     } finally {
       if (!enqueued) requestingRepoIds = requestingRepoIds.filter(repoId => repoId !== repo.repo_id);
@@ -1729,13 +1930,25 @@
       remoteCheckoutPrompt = { local, remote: ref, x: bounds.left, y: bounds.bottom };
       return;
     }
-    void enqueueCustom("checkout-remote", `Checkout ${safeRefLabel(ref.name)}`, repoId => api.checkoutRemote(repoId, ref.name));
+    void enqueueCustom(
+      "checkout-remote",
+      `Checkout ${safeRefLabel(ref.name)}`,
+      repoId => api.checkoutRemote(repoId, ref.name),
+      false,
+      { kind: "head" },
+    );
   }
 
   function doubleClickRef(event: Event, ref: RefInfo) {
     event.preventDefault();
     if (ref.kind === "local" && !ref.is_head) {
-      void enqueueCustom("checkout", `Checkout ${safeRefLabel(ref.name)}`, repoId => api.checkoutLocal(repoId, ref.name));
+      void enqueueCustom(
+        "checkout",
+        `Checkout ${safeRefLabel(ref.name)}`,
+        repoId => api.checkoutLocal(repoId, ref.name),
+        false,
+        { kind: "head" },
+      );
     } else if (ref.kind === "remote") {
       startRemoteCheckout(ref, event);
     }
@@ -1751,7 +1964,7 @@
       ref: source,
       oid: target.kind === "commit" ? target.oid : source?.target ?? "",
       name: kind === "rename" ? source?.name ?? "" : "new-branch",
-      checkout: false,
+      checkout: true,
       message: "",
     };
   }
@@ -1769,6 +1982,8 @@
     if (prompt.kind === "create") {
       await enqueueCustom("create-branch", `Create branch ${safeRefLabel(prompt.name)}`, repoId =>
         api.createBranch(repoId, prompt.name, prompt.oid, prompt.checkout),
+        false,
+        prompt.checkout ? { kind: "head" } : undefined,
       );
     } else if (prompt.ref?.kind === "local") {
       await enqueueCustom("rename-branch", `Rename ${safeRefLabel(prompt.ref.name)}`, repoId =>
@@ -1801,12 +2016,12 @@
     if (target.kind === "stash") {
       const { stash } = target;
       if (id === "stash-apply") {
-        await enqueueCustom("stash-apply", `Apply stash ${stash.index}`, repoId => api.stashApply(repoId, stash.index));
+        await runStashTarget(stash, "apply");
       } else if (id === "stash-pop-at") {
-        await enqueueCustom("stash-pop", `Pop stash ${stash.index}`, repoId => api.stashPopAt(repoId, stash.index));
+        await runStashTarget(stash, "pop");
       } else if (id === "stash-drop" && window.confirm(`Drop stash '${stash.message}'?`)) {
         await enqueueCustom("stash-drop", `Drop stash ${stash.index}`, repoId =>
-          api.stashDrop(repoId, stash.index, stash.oid),
+          api.stashDrop(repoId, stash.oid),
         );
       }
       return;
@@ -1815,16 +2030,42 @@
       if (id === "checkout-commit" && window.confirm(`Checkout commit ${target.oid.slice(0, 7)} in detached HEAD?`)) {
         await enqueueCustom("checkout-commit", `Checkout commit ${target.oid.slice(0, 7)}`, repoId =>
           api.checkoutCommit(repoId, target.oid),
+          false,
+          { kind: "commit", oid: target.oid },
         );
       } else if (id === "create-branch") {
         startInlinePrompt("create", target);
       } else if (id === "cherry-pick") {
-        await enqueueCustom("cherry-pick", `Cherry-pick ${target.oid.slice(0, 7)}`, repoId =>
-          api.cherryPick(repoId, target.oid),
+        await runHistoryOperation(
+          "cherry-pick",
+          target.oid,
+          `Cherry-pick ${target.oid.slice(0, 7)}`,
+          repoId => api.cherryPick(repoId, target.oid),
+          { kind: "head" },
+        );
+      } else if (id === "cherry-pick-no-commit") {
+        await runHistoryOperation(
+          "cherry-pick-no-commit",
+          target.oid,
+          `Cherry-pick changes from ${target.oid.slice(0, 7)}`,
+          repoId => api.cherryPickNoCommit(repoId, target.oid),
+          { kind: "wip" },
         );
       } else if (id === "revert-commit") {
-        await enqueueCustom("revert", `Revert ${target.oid.slice(0, 7)}`, repoId =>
-          api.revert(repoId, target.oid),
+        await runHistoryOperation(
+          "revert",
+          target.oid,
+          `Revert ${target.oid.slice(0, 7)}`,
+          repoId => api.revert(repoId, target.oid),
+          { kind: "head" },
+        );
+      } else if (id === "revert-no-commit") {
+        await runHistoryOperation(
+          "revert-no-commit",
+          target.oid,
+          `Revert changes from ${target.oid.slice(0, 7)}`,
+          repoId => api.revertNoCommit(repoId, target.oid),
+          { kind: "wip" },
         );
       } else if (id === "reset-soft" || id === "reset-mixed" || id === "reset-hard") {
         const mode = id.slice("reset-".length) as "soft" | "mixed" | "hard";
@@ -1845,16 +2086,30 @@
     const local = ref.kind === "local" ? ref : counterpartFor(ref);
     const remote = ref.kind === "remote" ? ref : counterpartFor(ref);
     if (id === "merge-into-current" && (ref.kind === "local" || ref.kind === "remote")) {
-      await enqueueCustom("merge", `Merge ${safeRefLabel(ref.name)} into ${currentBranch ? safeRefLabel(currentBranch) : "current branch"}`, repoId =>
-        api.mergeIntoCurrent(repoId, ref.name),
+      await runHistoryOperation(
+        "merge",
+        ref.name,
+        `Merge ${safeRefLabel(ref.name)} into ${currentBranch ? safeRefLabel(currentBranch) : "current branch"}`,
+        repoId => api.mergeIntoCurrent(repoId, ref.name),
+        { kind: "head" },
       );
     } else if (id === "rebase-current-onto" && (ref.kind === "local" || ref.kind === "remote")) {
-      await enqueueCustom("rebase", `Rebase ${currentBranch ? safeRefLabel(currentBranch) : "current branch"} onto ${safeRefLabel(ref.name)}`, repoId =>
-        api.rebaseCurrentOnto(repoId, ref.name),
+      await runHistoryOperation(
+        "rebase",
+        ref.name,
+        `Rebase ${currentBranch ? safeRefLabel(currentBranch) : "current branch"} onto ${safeRefLabel(ref.name)}`,
+        repoId => api.rebaseCurrentOnto(repoId, ref.name),
+        { kind: "head" },
       );
     } else if (id === "checkout") {
       if (ref.kind === "local") {
-        await enqueueCustom("checkout", `Checkout ${safeRefLabel(ref.name)}`, repoId => api.checkoutLocal(repoId, ref.name));
+        await enqueueCustom(
+          "checkout",
+          `Checkout ${safeRefLabel(ref.name)}`,
+          repoId => api.checkoutLocal(repoId, ref.name),
+          false,
+          { kind: "head" },
+        );
       } else if (ref.kind === "remote") {
         startRemoteCheckout(ref);
       }
@@ -1863,7 +2118,12 @@
     } else if (id === "rename" && ref.kind === "local") {
       startInlinePrompt("rename", target);
     } else if (id === "pull" && ref.kind === "local") {
-      await enqueueCustom("pull", `Pull ${safeRefLabel(ref.name)}`, repoId => api.pull(repoId));
+      await runHistoryOperation(
+        "pull",
+        ref.name,
+        `Pull ${safeRefLabel(ref.name)}`,
+        repoId => api.pull(repoId),
+      );
     } else if (id === "push" && ref.kind === "local") {
       await enqueueCustom("push", `Push ${safeRefLabel(ref.name)}`, repoId => api.push(repoId, ref.name));
     } else if (id === "delete-local" && ref.kind === "local") {
@@ -1896,7 +2156,28 @@
   }
 
   async function followUpAction(action: JobAction, entry: SnackbarEntry) {
-    if (action.kind === "undo_discard") {
+    if (action.kind === "focus_conflict_banner") {
+      conflictBannerElement?.focus();
+      conflictBannerElement?.scrollIntoView({ block: "center", behavior: "smooth" });
+    } else if (action.kind === "pop_stash") {
+      const oid = String(action.payload?.oid ?? "");
+      const tab = tabs.find(item => item.repository?.repo_id === entry.repo_id);
+      const stash = tab?.stashes.find(item => item.oid === oid);
+      if (stash && repository?.repo_id === entry.repo_id) {
+        await runStashTarget(stash, "pop");
+      } else if (oid) {
+        try {
+          await api.stashPop(entry.repo_id, oid);
+        } catch (failure) {
+          showOperationError(
+            tab?.repository ?? { repo_id: entry.repo_id, name: entry.repo_name } as Repository,
+            "stash-pop",
+            "Pop stash",
+            failure,
+          );
+        }
+      }
+    } else if (action.kind === "undo_discard") {
       const stashes = Array.isArray(action.payload?.stashes)
         ? action.payload.stashes.filter((stash): stash is string =>
           typeof stash === "string" && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(stash),
@@ -1970,18 +2251,121 @@
       if (targetKind && target && repository?.repo_id === entry.repo_id) {
         await enqueueCustom("stash-and-checkout", action.label, repoId =>
           api.stashAndCheckout(repoId, targetKind, target),
+          false,
+          { kind: "head" },
         );
       }
     }
   }
 
-  async function runStash(includeUntracked: boolean) {
+  function openStashPrompt() {
+    stashName = "";
+    stashPopover = !stashPopover;
+  }
+
+  function cancelStashPrompt() {
     stashPopover = false;
-    await enqueueCustom("stash", "Stash changes", repoId => api.stashPush(repoId, includeUntracked));
+    stashName = "";
+  }
+
+  async function submitStashPrompt(event: SubmitEvent) {
+    event.preventDefault();
+    if (!repository) return;
+    const message = stashName;
+    stashPopover = false;
+    stashName = "";
+    await enqueueCustom("stash", "Stash changes", repoId =>
+      api.stashPush(repoId, stashIncludeUntracked, message),
+    );
+  }
+
+  async function runStashTarget(stash: StashInfo, action: "apply" | "pop") {
+    if (!repository) return;
+    if (worktreeStatus && hasWorktreeChanges(worktreeStatus)) {
+      stashTargetPrompt = { repoId: repository.repo_id, stash, action, name: "" };
+      return;
+    }
+    await enqueueCustom(
+      action === "apply" ? "stash-apply" : "stash-pop",
+      `${action === "apply" ? "Apply" : "Pop"} stash ${stash.index}`,
+      repoId => action === "apply"
+        ? api.stashApply(repoId, stash.oid)
+        : api.stashPop(repoId, stash.oid),
+    );
+  }
+
+  async function submitStashTargetPrompt(event: SubmitEvent) {
+    event.preventDefault();
+    const prompt = stashTargetPrompt;
+    if (!prompt || repository?.repo_id !== prompt.repoId) {
+      stashTargetPrompt = null;
+      return;
+    }
+    stashTargetPrompt = null;
+    await enqueueCustom(
+      prompt.action === "apply" ? "stash-apply" : "stash-pop",
+      `${prompt.action === "apply" ? "Apply" : "Pop"} stash ${prompt.stash.index}`,
+      repoId => api.stashWithTarget(repoId, prompt.stash.oid, prompt.action === "pop", prompt.name),
+    );
+  }
+
+  function requestStashContinue(
+    kind: string,
+    target: string,
+    label: string,
+    selectionIntent?: SelectionIntent,
+  ) {
+    if (!repository || hasUnmergedConflicts || !worktreeStatus || !hasWorktreeChanges(worktreeStatus)) return false;
+    stashContinuePrompt = {
+      repoId: repository.repo_id,
+      kind,
+      target,
+      label,
+      name: `Before ${kind} ${target}`,
+      selectionIntent,
+    };
+    return true;
+  }
+
+  async function runHistoryOperation(
+    kind: string,
+    target: string,
+    label: string,
+    enqueue: (repoId: string) => Promise<string>,
+    selectionIntent?: SelectionIntent,
+  ) {
+    if (requestStashContinue(kind, target, label, selectionIntent)) return;
+    await enqueueCustom(kind, label, enqueue, false, selectionIntent);
+  }
+
+  async function submitStashContinuePrompt() {
+    const prompt = stashContinuePrompt;
+    if (!prompt || repository?.repo_id !== prompt.repoId) {
+      stashContinuePrompt = null;
+      return;
+    }
+    stashContinuePrompt = null;
+    await enqueueCustom(prompt.kind, prompt.label, repoId =>
+      api.stashAndContinue(repoId, prompt.kind, prompt.target, prompt.name),
+      false,
+      prompt.selectionIntent,
+    );
+  }
+
+  async function runResolveConflicts(action: "resolve" | "undo") {
+    if (!repository) return;
+    await enqueueCustom(
+      action === "resolve" ? "resolve-conflicts" : "undo-conflicts",
+      action === "resolve" ? "Mark conflicts resolved" : "Undo conflicted changes",
+      repoId => action === "resolve"
+        ? api.resolveConflicts(repoId)
+        : api.undoConflicts(repoId),
+    );
   }
 
   async function runStashPop() {
-    await enqueueCustom("stash-pop", "Pop stash", repoId => api.stashPop(repoId));
+    const newest = stashes[0];
+    if (newest) await runStashTarget(newest, "pop");
   }
 
   async function runOperationControl(action: "continue" | "skip" | "abort") {
@@ -2295,7 +2679,7 @@
             <VirtualList items={stashes} maxHeight={216}>
               {#snippet children(stash)}
                 <button class="ref-item stash-item" class:selected-stash={selected === stash.oid}
-                  title={`${stash.message} · ${new Date(stash.timestamp * 1000).toLocaleString()}`}
+                  title={`${stash.branch ? `Branch: ${stash.branch} · ` : ""}${stash.message} · ${new Date(stash.timestamp * 1000).toLocaleString()}`}
                   disabled={!repository}
                   onclick={() => { void selectCommit(stash.oid); }}
                   oncontextmenu={(event) => showStashContextMenu(event, stash)}>
@@ -2318,18 +2702,21 @@
     <div class="history-toolbar">
       <div><span class="eyebrow">REPOSITORY HISTORY</span><h2>{repository ? safeRefLabel(head) : "Commit graph"}<span class="snapshot">LIVE</span></h2></div>
       <div class="history-actions">
-        <span class="commit-count">{initialLoaded ? total.toLocaleString() : "—"} <span>commits</span></span>
+        <span class="commit-count">{initialLoaded ? commitCount.toLocaleString() : "—"} <span>commits</span></span>
         <div class="operation-toolbar">
           <div class="stash-menu">
-            <button disabled={!repository || activeRepoMutationsDisabled} onclick={() => { stashPopover = !stashPopover; }}>Stash</button>
+            <button disabled={!repository || activeRepoMutationsDisabled} onclick={openStashPrompt}>Stash</button>
             {#if stashPopover}
-              <div class="stash-popover">
+              <form class="stash-popover" onsubmit={submitStashPrompt} onkeydown={(event) => {
+                if (event.key === "Escape") { event.preventDefault(); cancelStashPrompt(); }
+              }}>
+                <label>Stash name<input bind:value={stashName} placeholder="WIP" /></label>
                 <label><input type="checkbox" bind:checked={stashIncludeUntracked} /> Include untracked files</label>
-                <button disabled={!repository || activeRepoMutationsDisabled} onclick={() => { void runStash(stashIncludeUntracked); }}>Stash changes</button>
-              </div>
+                <div><button type="button" onclick={cancelStashPrompt}>Cancel</button><button type="submit" disabled={!repository || activeRepoMutationsDisabled}>Stash changes</button></div>
+              </form>
             {/if}
           </div>
-          <button disabled={!repository || activeRepoMutationsDisabled} onclick={() => { void runStashPop(); }}>Pop</button>
+          <button disabled={!repository || !stashes.length || activeRepoMutationsDisabled} onclick={() => { void runStashPop(); }}>Pop</button>
           <div class="launch-control">
             <div class="launch-button-group">
               <button class="launch-button"
@@ -2466,13 +2853,20 @@
         </div>
       </div>
     </div>
-    {#if operation}
-      <div class="operation-banner" role="status">
-        <span>{safeRefLabel(formatOperationBanner(operation, conflictedFiles))}</span>
+    {#if operation || hasUnmergedConflicts}
+      <div bind:this={conflictBannerElement} class="operation-banner" role="status" tabindex="-1">
+        <span>{safeRefLabel(operation
+          ? formatOperationBanner(operation, conflictedFiles)
+          : conflictBannerMessage)}</span>
         <div class="operation-controls">
-          <button disabled={bannerActions?.continueDisabled} title={conflictedFiles > 0 ? "Resolve conflicts before continuing" : undefined} onclick={() => { void runOperationControl("continue"); }}>Continue</button>
-          {#if bannerActions?.skipVisible}<button disabled={bannerActions.otherActionsDisabled} onclick={() => { void runOperationControl("skip"); }}>Skip</button>{/if}
-          <button disabled={bannerActions?.otherActionsDisabled} onclick={() => { void runOperationControl("abort"); }}>Abort</button>
+          {#if operation}
+            <button disabled={bannerActions?.continueDisabled} title={conflictedFiles > 0 ? "Resolve conflicts before continuing" : undefined} onclick={() => { void runOperationControl("continue"); }}>Continue</button>
+            {#if bannerActions?.skipVisible}<button disabled={bannerActions.otherActionsDisabled} onclick={() => { void runOperationControl("skip"); }}>Skip</button>{/if}
+            <button disabled={bannerActions?.otherActionsDisabled} onclick={() => { void runOperationControl("abort"); }}>Abort</button>
+          {:else}
+            <button disabled={!repository || activeRepoRunning || !worktreeStatus || worktreeStatus.conflicted_markers} title={worktreeStatus?.conflicted_markers ? "Remove conflict markers before marking resolved" : undefined} onclick={() => { void runResolveConflicts("resolve"); }}>Mark resolved</button>
+            <button disabled={!repository || activeRepoRunning} onclick={() => { void runResolveConflicts("undo"); }}>Undo</button>
+          {/if}
           <button class="vscode-link" disabled={!repository} onclick={() => { void openRepositoryInVSCode(); }}>Open in VSCode</button>
         </div>
       </div>
@@ -2524,12 +2918,31 @@
       {:else}
         <div class="history-spacer" style:height="{total * ROW_HEIGHT}px" style:--graph-width="{graphWidth}px">
           {#each visibleRows as row, i (range.start + i)}
-            <button class="commit-row" class:selected={row?.commit_id === selected} class:placeholder={!row}
+            <button class="commit-row" class:stash-row={row?.kind === "stash"} class:selected={row && (row.kind === "stash" ? row.stash_oid : row.commit_id) === selected} class:placeholder={!row}
               style:top="{(range.start + i) * ROW_HEIGHT}px" disabled={!row}
-              aria-label={row ? `${safeRefLabel(row.summary)}, ${safeRefLabel(row.author)}, ${row.commit_id.slice(0, 7)}` : "Loading commit"}
-              aria-pressed={!!row && row.commit_id === selected}
-              onclick={() => { if (row) void selectCommit(row.commit_id); }}
-              oncontextmenu={(event) => { if (row) showContextMenu(event, { kind: "commit", oid: row.commit_id }); }}>
+              aria-label={row ? `${row.kind === "stash" ? `Stash ${row.index + 1}, ` : ""}${safeRefLabel(row.summary)}, ${safeRefLabel(row.author)}, ${(row.kind === "stash" ? row.stash_oid : row.commit_id).slice(0, 7)}` : "Loading history row"}
+              aria-pressed={!!row && (row.kind === "stash" ? row.stash_oid : row.commit_id) === selected}
+              onclick={() => { if (row) void selectCommit(row.kind === "stash" ? row.stash_oid : row.commit_id); }}
+              oncontextmenu={(event) => {
+                if (!row) return;
+                if (row.kind === "stash") {
+                  const stash = stashes.find(item => item.oid === row.stash_oid);
+                  if (stash) showStashContextMenu(event, stash);
+                } else {
+                  showContextMenu(event, {
+                    kind: "commit",
+                    oid: row.commit_id,
+                    isMergeCommit: row.parents.length > 1,
+                  });
+                }
+              }}
+              ondblclick={(event) => {
+                if (row?.kind !== "stash") return;
+                event.preventDefault();
+                event.stopPropagation();
+                const stash = stashes.find(item => item.oid === row.stash_oid);
+                if (stash) void runStashTarget(stash, "apply");
+              }}>
               <span class="row-refs">{#if row}{@const labels = splitRowLabels(mergeCommitRefLabels(row.ref_labels, refs))}{#each labels.shown as label}
                 <span class="ref-badge" class:current={label.refs.some(ref => ref.is_head)} role="button" tabindex="0" aria-label={label.currentBranch ? `${label.name}, current branch` : `Checkout ${label.name}`} title={`${label.fullNames.join(", ")}${label.currentBranch ? " (current branch)" : ""}`}
                   onkeydown={(event) => {
@@ -2552,15 +2965,13 @@
                   onclick={(event) => showHiddenLabels(event, labels.hidden)}
                   onkeydown={(event) => { if (event.key === "Enter" || event.key === " ") showHiddenLabels(event, labels.hidden); }}>+{labels.hidden.length}</span>
               {/if}{/if}</span>
-              <span></span><span class="commit-message">{safeRefLabel(row?.summary ?? "Loading commits…")}{#if row && row.parents.length > 1}<span class="merge-label">MERGE</span>{/if}</span>
+              <span></span><span class="commit-message">{safeRefLabel(row?.summary ?? "Loading history…")}{#if row?.kind === "commit" && row.parents.length > 1}<span class="merge-label">MERGE</span>{/if}</span>
               <span class="commit-author">{safeRefLabel(row?.author ?? "")}</span><span class="commit-date">{row ? date(row.date) : ""}</span>
             </button>
           {/each}
         </div>
         <div class="canvas-position" style:width="{graphWidth}px" style:top="{scrollTop}px">
-          <GraphCanvas rows={visibleRows} start={range.start} {scrollTop} height={viewportHeight} {selected} width={graphWidth} laneWidth={maxLaneWidth} laneViewportWidth={graphLaneWidth} visible={windowVisible} {stashPlacements}
-            onSelectStash={(oid) => { void selectCommit(oid); }}
-            onContextStash={(event, oid) => { const stash = stashes.find(item => item.oid === oid); if (stash) showStashContextMenu(event, stash); }} />
+          <GraphCanvas rows={visibleRows} start={range.start} {scrollTop} height={viewportHeight} {selected} width={graphWidth} laneWidth={maxLaneWidth} laneViewportWidth={graphLaneWidth} visible={windowVisible} />
         </div>
         {#if !initialLoaded}<div class="loading-history">Loading repository history…</div>{/if}
       {/if}
@@ -2588,7 +2999,7 @@
     onkeydown={(event) => handleColumnKeydown(event, "details")}
   ></div>
   <aside id="details-panel" class="details" aria-label="Commit details" aria-busy={detailLoading}>
-    <div class="details-heading"><span>{wipSelected ? "WORKTREE CHANGES" : "COMMIT DETAILS"}</span><span class="detail-symbol">{wipSelected ? "✎" : "⌘"}</span></div>
+    <div class="details-heading"><span>{wipSelected ? "WORKTREE CHANGES" : selectedStash ? "STASH DETAILS" : "COMMIT DETAILS"}</span><span class="detail-symbol">{wipSelected ? "✎" : selectedStash ? "▱" : "⌘"}</span></div>
     {#if wipSelected}
       <div class="worktree-panel">
         <div class="worktree-files">
@@ -2725,6 +3136,38 @@
     onUpdateAction={handleUpdateAction}
     onCancel={(entry) => { void api.cancelGithubJob(entry.repo_id, entry.job_id).catch(failure => { error = nativeError(failure); }); }}
   />
+  {#if stashTargetPrompt}
+    <div class="discard-confirm-backdrop">
+      <div class="discard-confirm stash-safety-dialog" role="dialog" aria-modal="true" aria-labelledby="stash-target-title" tabindex="-1"
+        onkeydown={(event) => {
+          if (event.key === "Escape") { event.preventDefault(); stashTargetPrompt = null; }
+        }}>
+        <h2 id="stash-target-title">You have uncommitted changes. Stash them first?</h2>
+        <form onsubmit={submitStashTargetPrompt}>
+          <label>Stash name<input bind:value={stashTargetPrompt.name} placeholder="WIP" /></label>
+          <div>
+            <button type="button" onclick={() => { stashTargetPrompt = null; }}>Cancel</button>
+            <button class="discard-confirm-action" type="submit" disabled={activeRepoMutationsDisabled}>Stash &amp; apply</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  {/if}
+  {#if stashContinuePrompt}
+    <div class="discard-confirm-backdrop">
+      <div class="discard-confirm stash-safety-dialog" role="dialog" aria-modal="true" aria-labelledby="stash-continue-title" tabindex="-1"
+        onkeydown={(event) => {
+          if (event.key === "Escape") { event.preventDefault(); stashContinuePrompt = null; }
+        }}>
+        <h2 id="stash-continue-title">You have uncommitted changes. Stash them first?</h2>
+        <p>Gitreal will save them as “{safeRefLabel(stashContinuePrompt.name)}”, run the operation, then restore them.</p>
+        <div>
+          <button onclick={() => { stashContinuePrompt = null; }}>Cancel</button>
+          <button class="discard-confirm-action" disabled={activeRepoMutationsDisabled} onclick={() => { void submitStashContinuePrompt(); }}>Stash &amp; continue</button>
+        </div>
+      </div>
+    </div>
+  {/if}
   {#if githubDialogMode}
     <GithubDialog
       mode={githubDialogMode}
@@ -2757,8 +3200,8 @@
     <div class="branch-prompt remote-checkout-prompt" style:left="{remoteCheckoutPrompt.x}px" style:top="{remoteCheckoutPrompt.y}px" role="dialog" aria-label="Choose remote branch checkout">
       <p>Local {safeRefLabel(remoteCheckoutPrompt.local.name)} is at {remoteCheckoutPrompt.local.target?.slice(0, 7)}, {safeRefLabel(remoteCheckoutPrompt.remote.name)} is at {remoteCheckoutPrompt.remote.target?.slice(0, 7)}.</p>
       <div>
-        <button disabled={activeRepoMutationsDisabled} onclick={() => { const local = remoteCheckoutPrompt!.local; remoteCheckoutPrompt = null; void enqueueCustom("checkout", `Checkout ${safeRefLabel(local.name)}`, repoId => api.checkoutLocal(repoId, local.name)); }}>Checkout local</button>
-        <button disabled={activeRepoMutationsDisabled} onclick={() => { const prompt = remoteCheckoutPrompt!; remoteCheckoutPrompt = null; void enqueueCustom("reset-local-to-remote", `Reset ${safeRefLabel(prompt.local.name)} to ${safeRefLabel(prompt.remote.name)}`, repoId => api.resetLocalToRemote(repoId, prompt.local.name, prompt.remote.name, prompt.local.target!)); }}>Reset local to {safeRefLabel(remoteCheckoutPrompt.remote.name)}</button>
+        <button disabled={activeRepoMutationsDisabled} onclick={() => { const local = remoteCheckoutPrompt!.local; remoteCheckoutPrompt = null; void enqueueCustom("checkout", `Checkout ${safeRefLabel(local.name)}`, repoId => api.checkoutLocal(repoId, local.name), false, { kind: "head" }); }}>Checkout local</button>
+        <button disabled={activeRepoMutationsDisabled} onclick={() => { const prompt = remoteCheckoutPrompt!; remoteCheckoutPrompt = null; void enqueueCustom("reset-and-checkout", `Reset ${safeRefLabel(prompt.local.name)} to ${safeRefLabel(prompt.remote.name)} and check it out`, repoId => api.resetAndCheckout(repoId, prompt.local.name, prompt.remote.name, prompt.local.target!), false, { kind: "head" }); }}>Reset local to {safeRefLabel(remoteCheckoutPrompt.remote.name)} and check out</button>
         <button onclick={() => { remoteCheckoutPrompt = null; }}>Cancel</button>
       </div>
     </div>

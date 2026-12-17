@@ -58,11 +58,20 @@ pub struct GraphEdge {
     pub from_lane: usize,
     pub to_lane: usize,
     pub parent_id: Arc<str>,
+    pub dotted: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum GraphRowKind {
+    Commit { commit_id: String },
+    Stash { stash_oid: String, index: usize },
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct GraphRow {
-    pub commit_id: String,
+    #[serde(flatten)]
+    pub identity: GraphRowKind,
     pub lane: usize,
     pub parent_edges: Vec<GraphEdge>,
     pub ref_labels: Vec<String>,
@@ -72,10 +81,20 @@ pub struct GraphRow {
     pub parents: Vec<String>,
 }
 
+impl GraphRow {
+    pub fn commit_id(&self) -> Option<&str> {
+        match &self.identity {
+            GraphRowKind::Commit { commit_id } => Some(commit_id),
+            GraphRowKind::Stash { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct GraphPage {
     pub rows: Vec<GraphRow>,
     pub total: usize,
+    pub commit_count: usize,
     pub max_lane: usize,
     pub generation: u64,
 }
@@ -87,6 +106,7 @@ pub struct RefsResponse {
     pub stashes: Vec<StashInfo>,
     pub operation: Option<OperationInfo>,
     pub conflicted_files: usize,
+    pub stash_conflict: bool,
     pub generation: u64,
 }
 
@@ -96,6 +116,7 @@ pub struct WorktreeStatus {
     pub unstaged: Vec<FileChange>,
     pub untracked: Vec<FileChange>,
     pub conflicted: Vec<FileChange>,
+    pub conflicted_markers: bool,
     pub truncated: bool,
     pub generation: u64,
     #[serde(skip)]
@@ -120,6 +141,7 @@ pub struct StashInfo {
     pub index: usize,
     pub oid: String,
     pub message: String,
+    pub branch: Option<String>,
     pub base_oid: String,
     pub timestamp: i64,
 }

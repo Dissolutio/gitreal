@@ -51,9 +51,9 @@ string }`.
 | --- | --- | --- |
 | `open_repo` | `path` | `{ repo_id, path, name, worktree_status }`; opens the selected repository and starts its metadata watcher. |
 | `close_repo` | `repoId` | Releases the repository handle and its job queue. |
-| `get_refs` | `repoId` | `{ refs, stashes, operation, conflicted_files, generation }`. |
-| `get_worktree_status` | `repoId` | `{ staged, unstaged, untracked, conflicted, truncated, generation }`. |
-| `get_graph_page` | `repoId`, `offset`, `limit` | `{ rows, total, max_lane, generation }`; limit must be 1–500. |
+| `get_refs` | `repoId` | `{ refs, stashes, operation, conflicted_files, stash_conflict, generation }`. |
+| `get_worktree_status` | `repoId` | `{ staged, unstaged, untracked, conflicted, conflicted_markers, truncated, generation }`. |
+| `get_graph_page` | `repoId`, `offset`, `limit` | `{ rows, total, commit_count, max_lane, generation }`; `total` includes virtual stash rows, while `commit_count` counts commits only; limit must be 1–500. |
 | `get_commit_detail` | `repoId`, full `commitId` | Commit message, author, Unix timestamp, parents and changed paths. |
 | `get_file_diff` | `repoId`, `source`, `path`, optional `oldPath`, optional `force` | Text/binary and size metadata, diff lines, hunks and added/removed counts. |
 
@@ -67,17 +67,23 @@ Git's fetch refspecs. Ahead/behind walks are capped at 10,000 commits per side;
 `operation` is null or describes merge, rebase, cherry-pick, revert or bisect
 state. The backend reads Git's operation metadata, including rebase state under
 `rebase-merge/` or `rebase-apply/`. `conflicted_files` counts unresolved index
-entries while an operation is active.
+entries even when Git has no operation metadata. Stash-apply conflict details
+are held in memory only; after restart, unresolved index entries remain visible
+as generic conflicts. `conflicted_markers` indicates that a conflicted worktree
+file still contains conflict-marker lines.
 
 Status is limited to 5,000 changed entries; `truncated` indicates more were
 present. It is refreshed when a repository opens, after operations, when
 relevant Git metadata changes, and on relevant UI activation/selection. It is
 not computed while paging history.
 
-Graph pages contain rows with commit metadata, reference labels, a lane, parent
-IDs and parent edges. Edges connect the row to its parents, including lanes that
-continue through a page boundary. `max_lane` is the widest lane index in the
-snapshot.
+Graph pages contain discriminated commit and stash rows, metadata, reference
+labels, a lane, parent IDs and parent edges. Stashes are virtual rows placed by
+their reflog date above the first older commit, clamped above their base commit.
+Their first-parent edge is dotted and remains connected through intermediate
+rows and page boundaries; stash index and untracked parents are not graph rows.
+`total` counts all rows and `commit_count` excludes stashes. `max_lane` is the
+widest lane index in the snapshot.
 
 Commit detail accepts a full 40- or 64-character hexadecimal object ID in the
 current snapshot (or a known stash), not a revision expression. Changed paths
@@ -108,8 +114,12 @@ Commands include:
 - Branch operations: `checkout_local`, `checkout_remote`, `checkout_commit`,
   `create_branch`, `rename_branch`, `delete_local`, `delete_remote`,
   `delete_local_and_remote` and `reset_local_to_remote`.
-- Stashes: `stash_push`, `stash_pop`, `stash_apply`, `stash_pop_at`,
-  `stash_drop` and `stash_and_checkout`.
+- Stashes: `stash_push`, oid-based `stash_pop`, `stash_apply`, and `stash_drop`,
+  plus `stash_and_checkout` and `stash_and_continue`. Applying or popping
+  requires a clean worktree; queued preconditions block other operations while
+  unmerged index entries exist. Conflicted stash applications can be marked
+  resolved or undone with `reset --merge`. Rebase, merge and pull disable
+  Git's implicit auto-stash behavior.
 - History operations: `merge_into_current`, `rebase_current_onto`,
   `cherry_pick`, `revert`, `reset_current`, `continue_operation`,
   `skip_operation` and `abort_operation`.
@@ -169,6 +179,24 @@ page calls an action only after its confirmation dialog, and `gh` runs it in a
 new empty directory so that it cannot touch a checkout. After a merge the page
 queues a fetch if the repository is known, opening it without a tab if needed.
 
+## User interface
+
+An action that creates something leaves the user on it: a new branch is checked
+out, a new commit is selected, and a new repository opens in a focused tab.
+Checkout, merge, rebase and commit-creating history actions select the new
+`HEAD` after repository refresh; if the commit is outside the loaded history
+page, that page is loaded before scrolling to it.
+
+Exceptions and their reasons:
+
+- If the user unchecks **Check out after creating**, branch creation leaves the
+  current branch checked out, honoring that explicit choice.
+- A commit made from the WIP panel leaves WIP selected because the user usually
+  keeps working.
+- Stashing leaves WIP selected because stashing means clearing the decks.
+- Merging a pull request on the Pull requests page leaves the user on that page
+  because they often work through several pull requests.
+
 Merge and approve dialogs warn about sensitive changed files. The globs are
 `pulls_risk_red` and `pulls_risk_amber` in the configuration file (`**` crosses
 `/`, `*` does not); matching is in `src/lib/pulls.ts`. Warnings never block.
@@ -196,11 +224,13 @@ Repository and worktree generations let the frontend discard stale responses.
 
 ## Layout, refresh and performance
 
-The reader walks reachable commits from reference targets in topological order
-and keeps a compact snapshot of commit rows, parent indexes and lane
-assignments. Lane-occupancy checkpoints are stored every 256 rows; graph edges
-are reconstructed only for the requested page. Page sizes are bounded at 500,
-and the frontend keeps a bounded page cache.
+The reader walks reachable commits from reference targets and stash base
+commits in topological order and keeps a compact snapshot of commit rows,
+virtual stash rows, parent indexes and lane assignments. Stash-only row
+metadata is stored separately so commit rows do not carry stash fields.
+Lane-occupancy checkpoints are stored every 256 rows; graph edges are
+reconstructed only for the requested page. Page sizes are bounded at 500, and
+the frontend keeps a bounded page cache.
 
 When refs move, Gitreal rebuilds the graph snapshot. A status-only refresh
 updates status and operation state without rebuilding unchanged graph lanes.

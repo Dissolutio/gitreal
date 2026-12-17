@@ -23,6 +23,7 @@ export interface CommitMenuState {
   running: boolean;
   currentBranch?: string | null;
   operationInProgress?: boolean;
+  isMergeCommit?: boolean;
 }
 
 export interface CommitRefLabel {
@@ -82,16 +83,19 @@ export function branchMenuItems(state: BranchMenuState): MenuItem[] {
 }
 
 export function commitMenuItems(state: CommitMenuState | boolean): MenuItem[] {
-  const { running, operationInProgress = false, currentBranch = null } = typeof state === "boolean"
-    ? { running: state, operationInProgress: false, currentBranch: null }
+  const { running, operationInProgress = false, currentBranch = null, isMergeCommit = false } = typeof state === "boolean"
+    ? { running: state, operationInProgress: false, currentBranch: null, isMergeCommit: false }
     : state;
   const disabled = running || operationInProgress;
+  const historyCommitDisabled = disabled || isMergeCommit;
   const branch = currentBranch ? safeRefLabel(currentBranch) : "HEAD";
   return [
     item("checkout-commit", "Checkout this commit…", disabled),
     item("create-branch", "Create branch here…", disabled),
-    item("cherry-pick", "Cherry-pick commit", disabled),
-    item("revert-commit", "Revert commit", disabled),
+    item("cherry-pick", "Cherry-pick commit", historyCommitDisabled),
+    item("cherry-pick-no-commit", "Cherry-pick changes only (no commit)", historyCommitDisabled),
+    item("revert-commit", "Revert commit", historyCommitDisabled),
+    item("revert-no-commit", "Revert changes only (no commit)", historyCommitDisabled),
     item("reset-soft", `Reset ${branch} to this commit · Soft`, disabled),
     item("reset-mixed", `Reset ${branch} to this commit · Mixed`, disabled),
     item("reset-hard", `Reset ${branch} to this commit · Hard…`, disabled, true),

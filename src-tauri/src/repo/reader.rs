@@ -1,13 +1,13 @@
 use crate::{
     model::{
         BackendError, ChangedPath, CommitDetail, FileDiff, FileDiffSource, GraphPage, GraphRow,
-        JobFinished, JobId, JobStarted, OpenRepo, OperationInfo, RefInfo, RefsResponse,
-        RepoChanged, RepoError, Result, StashInfo, WorktreeChanged, WorktreeStatus,
+        GraphRowKind, JobAction, JobFinished, JobId, JobStarted, OpenRepo, OperationInfo, RefInfo,
+        RefsResponse, RepoChanged, RepoError, Result, StashInfo, WorktreeChanged, WorktreeStatus,
     },
     repo::auto_fetch::{AutoFetchConditions, AutoFetchReason, AutoFetchScheduler},
     repo::branch_ops,
-    repo::graph::{LaneLayout, assign_lanes, page_edges},
-    repo::jobs::{JobQueue, JobSpec},
+    repo::graph::{LaneLayout, assign_lanes_with_stashes, page_edges},
+    repo::jobs::{JobPrecondition, JobQueue, JobSpec},
     repo::remote_ops,
     repo::watcher::{MetadataWatcher, WatchChanges, WatchSignal},
     repo::worktree::read_worktree_status,
@@ -50,15 +50,24 @@ struct RepositoryState {
     ref_fingerprint: RefFingerprint,
     operation: Option<OperationInfo>,
     conflicted_files: usize,
+    stash_conflict: Option<StashConflict>,
     worktree_status: WorktreeStatus,
     snapshot: Option<Arc<Snapshot>>,
     generation: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct StashConflict {
+    stash_oid: Option<String>,
+    popped: bool,
 }
 
 struct Snapshot {
     rows: Vec<SnapshotRow>,
     parents: Vec<Vec<u32>>,
     ids: HashSet<gix::ObjectId>,
+    stash_rows: Vec<(usize, usize)>,
+    commit_count: usize,
     layout: LaneLayout,
 }
 
@@ -148,6 +157,7 @@ impl Backend {
                 ref_fingerprint,
                 operation,
                 conflicted_files,
+                stash_conflict: None,
                 worktree_status,
                 snapshot: None,
                 generation: 0,
@@ -418,13 +428,47 @@ impl Backend {
 
     pub fn checkout_local(&self, repo_id: &str, branch: &str) -> Result<JobId> {
         let repository = self.repository(repo_id)?;
-        let spec = branch_ops::checkout_local(repository.path.clone(), branch)?;
+        let mut spec = branch_ops::checkout_local(repository.path.clone(), branch)?;
+        let stashes = repository
+            .state
+            .read()
+            .map_err(|_| BackendError::new("internal_error", "Repository state unavailable"))?
+            .stashes
+            .clone();
+        if let Some(action) = stash_return_action(&stashes, branch) {
+            spec.action_on_success = Some(action);
+            if let Some(stash) = stashes
+                .iter()
+                .find(|stash| stash.branch.as_deref() == Some(branch))
+            {
+                spec.success_message = format!("You left changes here: {}", stash.message);
+            }
+        }
         self.enqueue_job(repo_id, repository, spec)
     }
 
     pub fn checkout_remote(&self, repo_id: &str, remote_branch: &str) -> Result<JobId> {
         let repository = self.repository(repo_id)?;
-        let spec = branch_ops::checkout_remote(repository.path.clone(), remote_branch)?;
+        let mut spec = branch_ops::checkout_remote(repository.path.clone(), remote_branch)?;
+        let local_branch = remote_branch
+            .split_once('/')
+            .map(|(_, branch)| branch)
+            .ok_or_else(|| BackendError::new("invalid_name", "Invalid remote branch"))?;
+        let stashes = repository
+            .state
+            .read()
+            .map_err(|_| BackendError::new("internal_error", "Repository state unavailable"))?
+            .stashes
+            .clone();
+        if let Some(action) = stash_return_action(&stashes, local_branch) {
+            spec.action_on_success = Some(action);
+            if let Some(stash) = stashes
+                .iter()
+                .find(|stash| stash.branch.as_deref() == Some(local_branch))
+            {
+                spec.success_message = format!("You left changes here: {}", stash.message);
+            }
+        }
         self.enqueue_job(repo_id, repository, spec)
     }
 
@@ -437,6 +481,23 @@ impl Backend {
     ) -> Result<JobId> {
         let repository = self.repository(repo_id)?;
         let spec = branch_ops::reset_local_to_remote(
+            repository.path.clone(),
+            branch,
+            remote_branch,
+            expected_local_oid,
+        )?;
+        self.enqueue_job(repo_id, repository, spec)
+    }
+
+    pub fn reset_and_checkout(
+        &self,
+        repo_id: &str,
+        branch: &str,
+        remote_branch: &str,
+        expected_local_oid: &str,
+    ) -> Result<JobId> {
+        let repository = self.repository(repo_id)?;
+        let spec = branch_ops::reset_and_checkout(
             repository.path.clone(),
             branch,
             remote_branch,
@@ -509,9 +570,9 @@ impl Backend {
         self.enqueue_job(repo_id, repository, spec)
     }
 
-    pub fn stash_pop(&self, repo_id: &str) -> Result<JobId> {
+    pub fn stash_pop(&self, repo_id: &str, oid: &str) -> Result<JobId> {
         let repository = self.repository(repo_id)?;
-        let spec = branch_ops::stash_pop(repository.path.clone());
+        let spec = crate::repo::history_ops::stash_pop(repository.path.clone(), oid)?;
         self.enqueue_job(repo_id, repository, spec)
     }
 
@@ -631,22 +692,140 @@ impl Backend {
         self.enqueue_job(repo_id, repository, spec)
     }
 
-    pub fn stash_apply(&self, repo_id: &str, index: usize) -> Result<JobId> {
+    pub fn stash_apply(&self, repo_id: &str, oid: &str) -> Result<JobId> {
         let repository = self.repository(repo_id)?;
-        let spec = crate::repo::history_ops::stash_apply(repository.path.clone(), index);
+        let spec = crate::repo::history_ops::stash_apply(repository.path.clone(), oid)?;
         self.enqueue_job(repo_id, repository, spec)
     }
 
-    pub fn stash_pop_at(&self, repo_id: &str, index: usize) -> Result<JobId> {
+    pub fn stash_drop(&self, repo_id: &str, oid: &str) -> Result<JobId> {
         let repository = self.repository(repo_id)?;
-        let spec = crate::repo::history_ops::stash_pop(repository.path.clone(), index);
+        let spec = crate::repo::history_ops::stash_drop(repository.path.clone(), oid)?;
         self.enqueue_job(repo_id, repository, spec)
     }
 
-    pub fn stash_drop(&self, repo_id: &str, index: usize, expected_oid: &str) -> Result<JobId> {
+    pub fn stash_with_target(
+        &self,
+        repo_id: &str,
+        oid: &str,
+        pop: bool,
+        message: &str,
+    ) -> Result<JobId> {
         let repository = self.repository(repo_id)?;
-        let spec =
-            crate::repo::history_ops::stash_drop(repository.path.clone(), index, expected_oid)?;
+        let spec = crate::repo::history_ops::stash_with_target(
+            repository.path.clone(),
+            oid,
+            pop,
+            message,
+        )?;
+        self.enqueue_job(repo_id, repository, spec)
+    }
+
+    pub fn stash_and_continue(
+        &self,
+        repo_id: &str,
+        kind: &str,
+        target: &str,
+        message: &str,
+    ) -> Result<JobId> {
+        let repository = self.repository(repo_id)?;
+        let operation = match kind {
+            "pull" => remote_ops::pull(repository.path.clone())?,
+            "merge" => {
+                crate::repo::history_ops::merge_into_current(repository.path.clone(), target)?
+            }
+            "rebase" => {
+                crate::repo::history_ops::rebase_current_onto(repository.path.clone(), target)?
+            }
+            "cherry-pick" => {
+                crate::repo::history_ops::cherry_pick(repository.path.clone(), target)?
+            }
+            "cherry-pick-no-commit" => {
+                crate::repo::history_ops::cherry_pick_no_commit(repository.path.clone(), target)?
+            }
+            "revert" => crate::repo::history_ops::revert(repository.path.clone(), target)?,
+            "revert-no-commit" => {
+                crate::repo::history_ops::revert_no_commit(repository.path.clone(), target)?
+            }
+            _ => {
+                return Err(BackendError::new(
+                    "invalid_operation",
+                    "Operation cannot be run with a stash",
+                ));
+            }
+        };
+        let spec = crate::repo::history_ops::stash_and_continue(
+            repository.path.clone(),
+            operation,
+            message,
+        )?;
+        self.enqueue_job(repo_id, repository, spec)
+    }
+
+    pub fn resolve_conflicts(&self, repo_id: &str) -> Result<JobId> {
+        let repository = self.repository(repo_id)?;
+        let (paths, conflict) = {
+            let state = repository
+                .state
+                .read()
+                .map_err(|_| BackendError::new("internal_error", "Repository state unavailable"))?;
+            (
+                state
+                    .worktree_status
+                    .conflicted
+                    .iter()
+                    .map(|file| file.path.clone())
+                    .collect::<Vec<_>>(),
+                state.stash_conflict.clone(),
+            )
+        };
+        if paths.is_empty() {
+            return Err(BackendError::new(
+                "no_conflicts",
+                "There are no conflicted files to resolve",
+            ));
+        }
+        let mut args = vec!["add".into(), "--".into()];
+        args.extend(paths.into_iter().map(|path| format!(":(literal){path}")));
+        let mut spec = JobSpec::new(
+            "resolve-conflicts",
+            "Mark conflicts resolved",
+            repository.path.clone(),
+            args,
+            "Marked conflicts resolved",
+        );
+        spec.allow_unmerged_entries = true;
+        spec.preconditions.push(JobPrecondition::NoOperation);
+        spec.preconditions.push(JobPrecondition::HasUnmergedEntries);
+        spec.preconditions.push(JobPrecondition::NoConflictMarkers);
+        if let Some(conflict) = conflict.filter(|conflict| conflict.popped)
+            && let Some(oid) = conflict.stash_oid
+        {
+            spec.additional_steps.push(vec![
+                "stash".into(),
+                "drop".into(),
+                crate::repo::jobs::STASH_REF_PLACEHOLDER.into(),
+            ]);
+            spec.step_labels = vec!["Stage conflicted files".into(), "Drop applied stash".into()];
+            spec.stash_oid = Some(oid.clone());
+            spec.preconditions
+                .push(JobPrecondition::StashOid { expected: oid });
+        }
+        self.enqueue_job(repo_id, repository, spec)
+    }
+
+    pub fn undo_conflicts(&self, repo_id: &str) -> Result<JobId> {
+        let repository = self.repository(repo_id)?;
+        let mut spec = JobSpec::new(
+            "undo-conflicts",
+            "Undo conflicted changes",
+            repository.path.clone(),
+            vec!["reset".into(), "--merge".into()],
+            "Undid conflicted changes",
+        );
+        spec.allow_unmerged_entries = true;
+        spec.preconditions.push(JobPrecondition::NoOperation);
+        spec.preconditions.push(JobPrecondition::HasUnmergedEntries);
         self.enqueue_job(repo_id, repository, spec)
     }
 
@@ -668,9 +847,21 @@ impl Backend {
         self.enqueue_job(repo_id, repository, spec)
     }
 
+    pub fn cherry_pick_no_commit(&self, repo_id: &str, oid: &str) -> Result<JobId> {
+        let repository = self.repository(repo_id)?;
+        let spec = crate::repo::history_ops::cherry_pick_no_commit(repository.path.clone(), oid)?;
+        self.enqueue_job(repo_id, repository, spec)
+    }
+
     pub fn revert(&self, repo_id: &str, oid: &str) -> Result<JobId> {
         let repository = self.repository(repo_id)?;
         let spec = crate::repo::history_ops::revert(repository.path.clone(), oid)?;
+        self.enqueue_job(repo_id, repository, spec)
+    }
+
+    pub fn revert_no_commit(&self, repo_id: &str, oid: &str) -> Result<JobId> {
+        let repository = self.repository(repo_id)?;
+        let spec = crate::repo::history_ops::revert_no_commit(repository.path.clone(), oid)?;
         self.enqueue_job(repo_id, repository, spec)
     }
 
@@ -744,8 +935,18 @@ impl Backend {
         &self,
         repo_id: &str,
         repository: Arc<Repository>,
-        spec: JobSpec,
+        mut spec: JobSpec,
     ) -> Result<JobId> {
+        if !spec.allow_unmerged_entries
+            && blocked_by_unmerged_entries(&spec.kind)
+            && !spec
+                .preconditions
+                .iter()
+                .any(|condition| matches!(condition, JobPrecondition::NoUnmergedEntries))
+        {
+            spec.preconditions
+                .insert(0, JobPrecondition::NoUnmergedEntries);
+        }
         let update_installing = self
             .update_installing
             .lock()
@@ -785,9 +986,14 @@ impl Backend {
         let event_sink = Arc::clone(&self.event_sink);
         let event_repo_id = repo_id.to_owned();
         let is_fetch = spec.kind == "fetch";
+        let tracks_stash_conflict = spec.stash_conflict_step.is_some();
+        let stash_oid = spec.stash_oid.clone();
+        let stash_message = spec.stash_message.clone();
+        let stash_popped = spec.stash_popped;
+        let stash_conflict_step = spec.stash_conflict_step;
         let auto_fetch_scheduler = Arc::clone(&self.auto_fetch_scheduler);
         queue
-            .enqueue(spec, move || {
+            .enqueue(spec, move |completion| {
                 if let Some(repository) = weak_repository.upgrade() {
                     match repository.refresh(WatchChanges::ALL) {
                         Ok(Some(generation)) => event_sink.repo_changed(RepoChanged {
@@ -799,6 +1005,43 @@ impl Backend {
                             repo_id: event_repo_id.clone(),
                             message: error.message,
                         }),
+                    }
+                    if tracks_stash_conflict {
+                        let conflict_oid = {
+                            let state = repository.state.read();
+                            state.ok().and_then(|state| {
+                                if completion.success
+                                    || Some(completion.failed_step) != stash_conflict_step
+                                    || state.conflicted_files == 0
+                                    || state.operation.is_some()
+                                {
+                                    return None;
+                                }
+                                stash_oid.clone().or_else(|| {
+                                    stash_message.as_ref().and_then(|message| {
+                                        state
+                                            .stashes
+                                            .iter()
+                                            .find(|stash| stash.message == *message)
+                                            .map(|stash| stash.oid.clone())
+                                    })
+                                })
+                            })
+                        };
+                        let next_conflict = conflict_oid.map(|stash_oid| StashConflict {
+                            stash_oid: Some(stash_oid),
+                            popped: stash_popped,
+                        });
+                        if let Ok(mut state) = repository.state.write()
+                            && state.stash_conflict != next_conflict
+                        {
+                            state.stash_conflict = next_conflict;
+                            state.generation = state.generation.saturating_add(1);
+                            event_sink.repo_changed(RepoChanged {
+                                repo_id: event_repo_id.clone(),
+                                generation: state.generation,
+                            });
+                        }
                     }
                     match repository.refresh_worktree_status() {
                         Ok(Some(generation)) => event_sink.worktree_changed(WorktreeChanged {
@@ -872,6 +1115,7 @@ impl Backend {
             stashes: state.stashes.clone(),
             operation: state.operation.clone(),
             conflicted_files: state.conflicted_files,
+            stash_conflict: state.stash_conflict.is_some(),
             generation: state.generation,
         })
     }
@@ -937,6 +1181,21 @@ impl Backend {
         let start = offset.min(snapshot.rows.len());
         let end = start.saturating_add(limit).min(snapshot.rows.len());
         Ok(snapshot.graph_page(start, end, generation))
+    }
+
+    pub fn row_of(&self, repo_id: &str, commit_id: &str) -> Result<Option<usize>> {
+        if !matches!(commit_id.len(), 40 | 64)
+            || !commit_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(BackendError::new(
+                "invalid_commit_id",
+                "Expected a full hexadecimal object ID",
+            ));
+        }
+        let oid = gix::ObjectId::from_hex(commit_id.as_bytes()).map_err(BackendError::git)?;
+        let repository = self.repository(repo_id)?;
+        let (snapshot, _) = repository.snapshot()?;
+        Ok(snapshot.rows.iter().position(|row| row.id == oid))
     }
 
     pub fn get_commit_detail(&self, repo_id: &str, commit_id: &str) -> Result<CommitDetail> {
@@ -1100,22 +1359,27 @@ impl Repository {
 
     fn snapshot(&self) -> Result<(Arc<Snapshot>, u64)> {
         loop {
-            let (refs, generation, snapshot) = {
+            let (refs, stashes, generation, snapshot) = {
                 let state = self.state.read().map_err(|_| {
                     BackendError::new("internal_error", "Repository state unavailable")
                 })?;
-                (state.refs.clone(), state.generation, state.snapshot.clone())
+                (
+                    state.refs.clone(),
+                    state.stashes.clone(),
+                    state.generation,
+                    state.snapshot.clone(),
+                )
             };
             if let Some(snapshot) = snapshot {
                 return Ok((snapshot, generation));
             }
             let repo = gix::open(&self.path).map_err(BackendError::git)?;
-            let snapshot = Arc::new(build_snapshot(&repo, &refs)?);
+            let snapshot = Arc::new(build_snapshot(&repo, &refs, &stashes)?);
             let mut state = self
                 .state
                 .write()
                 .map_err(|_| BackendError::new("internal_error", "Repository state unavailable"))?;
-            if state.generation == generation && state.refs == refs {
+            if state.generation == generation && state.refs == refs && state.stashes == stashes {
                 let snapshot = state.snapshot.get_or_insert(snapshot).clone();
                 return Ok((snapshot, state.generation));
             }
@@ -1205,8 +1469,8 @@ impl Repository {
             }
             return Ok(None);
         }
-        let snapshot = (!graph_unchanged)
-            .then(|| build_snapshot(&repo, &refs))
+        let snapshot = (!graph_unchanged || !stashes_unchanged)
+            .then(|| build_snapshot(&repo, &refs, &stashes))
             .transpose()?;
         let mut state = self
             .state
@@ -1222,6 +1486,9 @@ impl Repository {
         state.ref_fingerprint = ref_fingerprint;
         state.operation = operation;
         state.conflicted_files = conflicted_files;
+        if conflicted_files == 0 {
+            state.stash_conflict = None;
+        }
         if let Some(snapshot) = snapshot {
             state.snapshot = Some(Arc::new(snapshot));
         }
@@ -1230,10 +1497,15 @@ impl Repository {
     }
 }
 
-fn build_snapshot(repo: &gix::Repository, refs: &[RefInfo]) -> Result<Snapshot> {
+fn build_snapshot(
+    repo: &gix::Repository,
+    refs: &[RefInfo],
+    stashes: &[StashInfo],
+) -> Result<Snapshot> {
     let roots: HashSet<_> = refs
         .iter()
         .filter_map(|reference| reference.target.as_ref())
+        .chain(stashes.iter().map(|stash| &stash.base_oid))
         .collect();
     let mut roots: Vec<_> = roots
         .iter()
@@ -1279,36 +1551,119 @@ fn build_snapshot(repo: &gix::Repository, refs: &[RefInfo]) -> Result<Snapshot> 
             ));
         }
     }
-    let positions: HashMap<_, _> = raw_rows
+    let (rows, parent_ids, ids, stash_rows) = insert_stash_rows(raw_rows, stashes)?;
+    let positions: HashMap<_, _> = rows
         .iter()
         .enumerate()
-        .map(|(index, (_, row))| (row.id, index as u32))
+        .filter(|(index, _)| {
+            stash_rows
+                .binary_search_by_key(index, |(row, _)| *row)
+                .is_err()
+        })
+        .map(|(index, row)| (row.id, index as u32))
         .collect();
-    let ids: HashSet<_> = positions.keys().copied().collect();
-    let parents: Vec<Vec<u32>> = raw_rows
+    let parents: Vec<Vec<u32>> = parent_ids
         .iter()
-        .map(|(parent_ids, _)| {
+        .map(|parent_ids| {
             parent_ids
                 .iter()
                 .filter_map(|id| positions.get(id).copied())
                 .collect()
         })
         .collect();
-    let rows: Vec<_> = raw_rows.into_iter().map(|(_, row)| row).collect();
-    let layout = assign_lanes(&parents);
+    let layout = assign_lanes_with_stashes(&parents, &stash_rows);
     Ok(Snapshot {
+        commit_count: rows.len() - stash_rows.len(),
         rows,
         parents,
         ids,
+        stash_rows,
         layout,
     })
 }
 
+type InsertedStashRows = (
+    Vec<SnapshotRow>,
+    Vec<Vec<gix::ObjectId>>,
+    HashSet<gix::ObjectId>,
+    Vec<(usize, usize)>,
+);
+
+fn insert_stash_rows(
+    commits: Vec<(Vec<gix::ObjectId>, SnapshotRow)>,
+    stashes: &[StashInfo],
+) -> Result<InsertedStashRows> {
+    let commit_positions: HashMap<_, _> = commits
+        .iter()
+        .enumerate()
+        .map(|(index, (_, row))| (row.id, index))
+        .collect();
+    let ids = commit_positions.keys().copied().collect();
+    let mut at_position = vec![Vec::new(); commits.len() + 1];
+    for stash in stashes {
+        let base_id =
+            gix::ObjectId::from_hex(stash.base_oid.as_bytes()).map_err(BackendError::git)?;
+        let Some(&base_position) = commit_positions.get(&base_id) else {
+            return Err(BackendError::new(
+                "invalid_stash",
+                "Stash base commit is missing from the graph",
+            ));
+        };
+        let date_position = commits
+            .iter()
+            .position(|(_, row)| row.date < stash.timestamp)
+            .unwrap_or(commits.len());
+        at_position[date_position.min(base_position)].push(stash);
+    }
+    for stashes_at_position in &mut at_position {
+        stashes_at_position.sort_by(|left, right| {
+            right
+                .timestamp
+                .cmp(&left.timestamp)
+                .then_with(|| left.index.cmp(&right.index))
+        });
+    }
+
+    let commit_count = commits.len();
+    let mut commits = commits.into_iter();
+    let mut rows = Vec::with_capacity(commit_count + stashes.len());
+    let mut parent_ids = Vec::with_capacity(commit_count + stashes.len());
+    let mut stash_rows = Vec::with_capacity(stashes.len());
+    for stashes_at_position in &at_position {
+        for stash in stashes_at_position {
+            let row_index = rows.len();
+            let stash_id =
+                gix::ObjectId::from_hex(stash.oid.as_bytes()).map_err(BackendError::git)?;
+            let base_id =
+                gix::ObjectId::from_hex(stash.base_oid.as_bytes()).map_err(BackendError::git)?;
+            rows.push(SnapshotRow {
+                id: stash_id,
+                ref_labels: Vec::new(),
+                summary: stash.message.clone(),
+                author: "Stash".into(),
+                date: stash.timestamp,
+            });
+            parent_ids.push(vec![base_id]);
+            stash_rows.push((row_index, stash.index));
+        }
+        if let Some((parents, row)) = commits.next() {
+            rows.push(row);
+            parent_ids.push(parents);
+        }
+    }
+    Ok((rows, parent_ids, ids, stash_rows))
+}
+
 impl Snapshot {
     fn graph_page(&self, start: usize, end: usize, generation: u64) -> GraphPage {
-        let parent_edges = page_edges(&self.parents, &self.layout, start, end, |index| {
-            Arc::from(self.rows[index as usize].id.to_string())
-        });
+        let parent_edges = page_edges(
+            &self.parents,
+            &self.layout,
+            start,
+            end,
+            &self.stash_rows,
+            |index| Arc::from(self.rows[index as usize].id.to_string()),
+        );
         let rows = self.rows[start..end]
             .iter()
             .enumerate()
@@ -1316,7 +1671,18 @@ impl Snapshot {
             .map(|((offset, row), parent_edges)| {
                 let index = start + offset;
                 GraphRow {
-                    commit_id: row.id.to_string(),
+                    identity: match self
+                        .stash_rows
+                        .binary_search_by_key(&index, |(row, _)| *row)
+                    {
+                        Ok(stash_index) => GraphRowKind::Stash {
+                            stash_oid: row.id.to_string(),
+                            index: self.stash_rows[stash_index].1,
+                        },
+                        Err(_) => GraphRowKind::Commit {
+                            commit_id: row.id.to_string(),
+                        },
+                    },
                     lane: self.layout.lanes[index] as usize,
                     parent_edges,
                     ref_labels: row.ref_labels.clone(),
@@ -1333,10 +1699,37 @@ impl Snapshot {
         GraphPage {
             rows,
             total: self.rows.len(),
+            commit_count: self.commit_count,
             max_lane: self.layout.max_lane,
             generation,
         }
     }
+}
+
+/// Actions that would build on top of unresolved conflicts. Everything else stays
+/// available while files are conflicted: the banner's Continue/Abort/Skip,
+/// staging and discarding to resolve them, resets, fetch and push.
+fn blocked_by_unmerged_entries(kind: &str) -> bool {
+    matches!(
+        kind,
+        "checkout"
+            | "checkout-remote"
+            | "checkout-commit"
+            | "create-branch"
+            | "stash-and-checkout"
+            | "reset-and-checkout"
+            | "merge"
+            | "rebase"
+            | "cherry-pick"
+            | "cherry-pick-no-commit"
+            | "revert"
+            | "revert-no-commit"
+            | "pull"
+            | "stash"
+            | "stash-apply"
+            | "stash-pop"
+            | "commit"
+    )
 }
 
 #[cfg(test)]
@@ -1361,13 +1754,17 @@ impl Snapshot {
                 .map(|parents| parents.capacity() * size_of::<u32>())
                 .sum::<usize>()
             + self.ids.capacity() * (size_of::<gix::ObjectId>() + 1)
+            + self.stash_rows.capacity() * size_of::<(usize, usize)>()
             + self.layout.lanes.capacity() * size_of::<u32>()
             + self.layout.checkpoints.capacity() * size_of::<crate::repo::graph::LaneCheckpoint>()
             + self
                 .layout
                 .checkpoints
                 .iter()
-                .map(|checkpoint| checkpoint.lanes.capacity() * size_of::<Option<u32>>())
+                .map(|checkpoint| {
+                    checkpoint.lanes.capacity() * size_of::<Option<u32>>()
+                        + checkpoint.dotted_lanes.capacity() * size_of::<u8>()
+                })
                 .sum::<usize>()
     }
 }
@@ -1435,7 +1832,8 @@ fn read_stashes(repo: &gix::Repository) -> Result<Vec<StashInfo>> {
             Ok(StashInfo {
                 index,
                 oid: entry.new_oid.to_string(),
-                message: entry.message.to_string(),
+                message: split_stash_message(&entry.message.to_string()).1,
+                branch: split_stash_message(&entry.message.to_string()).0,
                 base_oid,
                 timestamp: entry.signature.time.seconds,
             })
@@ -1706,19 +2104,36 @@ fn read_operation(
     } else {
         None
     };
-    let conflicted_files = if operation.is_some() {
-        let index = repo.index_or_empty().map_err(BackendError::git)?;
-        index
-            .entries()
-            .iter()
-            .filter(|entry| entry.stage_raw() != 0)
-            .map(|entry| entry.path(&index).to_vec())
-            .collect::<HashSet<_>>()
-            .len()
-    } else {
-        0
-    };
+    let index = repo.index_or_empty().map_err(BackendError::git)?;
+    let conflicted_files = index
+        .entries()
+        .iter()
+        .filter(|entry| entry.stage_raw() != 0)
+        .map(|entry| entry.path(&index).to_vec())
+        .collect::<HashSet<_>>()
+        .len();
     Ok((operation, conflicted_files))
+}
+
+fn split_stash_message(raw: &str) -> (Option<String>, String) {
+    let prefix = raw
+        .strip_prefix("On ")
+        .or_else(|| raw.strip_prefix("WIP on "));
+    if let Some((branch, message)) = prefix.and_then(|prefix| prefix.split_once(": ")) {
+        return (Some(branch.to_owned()), message.to_owned());
+    }
+    (None, raw.to_owned())
+}
+
+fn stash_return_action(stashes: &[StashInfo], branch: &str) -> Option<JobAction> {
+    let stash = stashes
+        .iter()
+        .find(|stash| stash.branch.as_deref() == Some(branch))?;
+    Some(JobAction {
+        kind: "pop_stash".into(),
+        label: "Pop".into(),
+        payload: serde_json::json!({ "oid": stash.oid }),
+    })
 }
 
 fn simple_operation(kind: &'static str) -> OperationInfo {
@@ -1876,6 +2291,178 @@ mod tests {
         git(path, &["commit-tree", tree, "-p", parent, "-m", message])
     }
 
+    fn test_oid(value: usize) -> gix::ObjectId {
+        gix::ObjectId::from_hex(format!("{value:040x}").as_bytes()).unwrap()
+    }
+
+    fn test_commits(dates: &[i64]) -> Vec<(Vec<gix::ObjectId>, SnapshotRow)> {
+        dates
+            .iter()
+            .enumerate()
+            .map(|(index, date)| {
+                let id = test_oid(index + 1);
+                let parents = (index + 1 < dates.len())
+                    .then(|| test_oid(index + 2))
+                    .into_iter()
+                    .collect();
+                (
+                    parents,
+                    SnapshotRow {
+                        id,
+                        ref_labels: Vec::new(),
+                        summary: format!("commit {}", index + 1),
+                        author: "Author".into(),
+                        date: *date,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn test_stash(
+        index: usize,
+        oid: usize,
+        base: usize,
+        timestamp: i64,
+        message: &str,
+    ) -> StashInfo {
+        StashInfo {
+            index,
+            oid: test_oid(oid).to_string(),
+            message: message.into(),
+            branch: None,
+            base_oid: test_oid(base).to_string(),
+            timestamp,
+        }
+    }
+
+    fn test_stash_layout(
+        rows: &[SnapshotRow],
+        parent_ids: &[Vec<gix::ObjectId>],
+        stash_rows: &[(usize, usize)],
+    ) -> (Vec<Vec<u32>>, LaneLayout) {
+        let positions: HashMap<_, _> = rows
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                stash_rows
+                    .binary_search_by_key(index, |(row, _)| *row)
+                    .is_err()
+            })
+            .map(|(index, row)| (row.id, index as u32))
+            .collect();
+        let parents: Vec<_> = parent_ids
+            .iter()
+            .map(|parents| parents.iter().map(|parent| positions[parent]).collect())
+            .collect();
+        let layout = assign_lanes_with_stashes(&parents, stash_rows);
+        (parents, layout)
+    }
+
+    #[test]
+    fn newest_stash_is_the_topmost_virtual_row() {
+        let stashes = [
+            test_stash(1, 101, 2, 20, "older"),
+            test_stash(0, 100, 2, 30, "newer"),
+        ];
+        let (rows, _, _, stash_rows) = insert_stash_rows(test_commits(&[10, 0]), &stashes).unwrap();
+        assert_eq!(
+            stash_rows.iter().map(|(row, _)| *row).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert_eq!(
+            rows[..2]
+                .iter()
+                .map(|row| row.summary.as_str())
+                .collect::<Vec<_>>(),
+            ["newer", "older"]
+        );
+    }
+
+    #[test]
+    fn old_branch_stash_is_placed_by_date_and_dotted_to_its_base() {
+        let stash = test_stash(0, 100, 3, 60, "old branch work");
+        let (rows, parent_ids, _, stash_rows) =
+            insert_stash_rows(test_commits(&[100, 40, 10]), &[stash]).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.summary.as_str())
+                .collect::<Vec<_>>(),
+            ["commit 1", "old branch work", "commit 2", "commit 3"]
+        );
+        let (parents, layout) = test_stash_layout(&rows, &parent_ids, &stash_rows);
+        let stash_row = stash_rows[0].0;
+        let base_row = rows.iter().position(|row| row.id == test_oid(3)).unwrap();
+        assert_eq!(parents[stash_row], [base_row as u32]);
+        let edges = page_edges(&parents, &layout, 0, rows.len(), &stash_rows, |index| {
+            Arc::from(rows[index as usize].id.to_string())
+        });
+        let base_id = test_oid(3).to_string();
+        let mut lane = layout.lanes[stash_row] as usize;
+        for row_edges in &edges[stash_row..base_row] {
+            let edge = row_edges
+                .iter()
+                .find(|edge| edge.from_lane == lane && edge.parent_id.as_ref() == base_id)
+                .expect("stash lane stays connected to its base");
+            assert!(edge.dotted);
+            lane = edge.to_lane;
+        }
+        assert_eq!(lane, layout.lanes[base_row] as usize);
+    }
+
+    #[test]
+    fn clock_skew_clamps_stash_above_its_base() {
+        let stash = test_stash(0, 100, 2, 50, "skewed stash");
+        let (rows, parent_ids, _, stash_rows) =
+            insert_stash_rows(test_commits(&[100, 200]), &[stash]).unwrap();
+        let stash_row = stash_rows[0].0;
+        let base_row = rows.iter().position(|row| row.id == test_oid(2)).unwrap();
+        assert!(stash_row < base_row);
+        assert_eq!(rows[stash_row].summary, "skewed stash");
+        assert_eq!(parent_ids[stash_row], [test_oid(2)]);
+    }
+
+    #[test]
+    fn two_stashes_on_one_base_get_separate_rows_and_connections() {
+        let stashes = [
+            test_stash(1, 101, 2, 70, "older"),
+            test_stash(0, 100, 2, 80, "newer"),
+        ];
+        let (rows, parent_ids, _, stash_rows) =
+            insert_stash_rows(test_commits(&[100, 10]), &stashes).unwrap();
+        assert_eq!(stash_rows.len(), 2);
+        assert_eq!(stash_rows[1].0, stash_rows[0].0 + 1);
+        assert_eq!(rows[stash_rows[0].0].summary, "newer");
+        assert_eq!(rows[stash_rows[1].0].summary, "older");
+        assert_eq!(parent_ids[stash_rows[0].0], [test_oid(2)]);
+        assert_eq!(parent_ids[stash_rows[1].0], [test_oid(2)]);
+    }
+
+    #[test]
+    fn graph_page_serializes_stash_identity_and_counts_commits_separately() {
+        let stash = test_stash(0, 100, 2, 20, "virtual stash");
+        let (rows, parent_ids, ids, stash_rows) =
+            insert_stash_rows(test_commits(&[10, 0]), &[stash]).unwrap();
+        let commit_count = rows.len() - stash_rows.len();
+        let (parents, layout) = test_stash_layout(&rows, &parent_ids, &stash_rows);
+        let page = Snapshot {
+            rows,
+            parents,
+            ids,
+            stash_rows,
+            commit_count,
+            layout,
+        }
+        .graph_page(0, 3, 1);
+        let serialized = serde_json::to_value(&page.rows[0]).unwrap();
+        assert_eq!(page.total, 3);
+        assert_eq!(page.commit_count, 2);
+        assert_eq!(serialized["kind"], "stash");
+        assert_eq!(serialized["stash_oid"], test_oid(100).to_string());
+        assert_eq!(serialized["index"], 0);
+        assert!(serialized.get("commit_id").is_none());
+    }
+
     #[derive(Clone)]
     struct LegacyEdge {
         from_lane: usize,
@@ -1926,11 +2513,14 @@ mod tests {
             });
         }
         let ids = rows.iter().map(|row| row.id).collect();
-        let layout = assign_lanes(&parents);
+        let layout = assign_lanes_with_stashes(&parents, &[]);
+        let commit_count = rows.len();
         Snapshot {
             rows,
             parents,
             ids,
+            stash_rows: Vec::new(),
+            commit_count,
             layout,
         }
     }
@@ -2059,6 +2649,7 @@ mod tests {
                 ref_fingerprint: RefFingerprint(Vec::new()),
                 operation: None,
                 conflicted_files: 0,
+                stash_conflict: None,
                 worktree_status: WorktreeStatus::default(),
                 snapshot: Some(Arc::new(snapshot)),
                 generation: 0,
@@ -2249,6 +2840,7 @@ mod tests {
                 ref_fingerprint,
                 operation: operation.0,
                 conflicted_files: operation.1,
+                stash_conflict: None,
                 worktree_status: WorktreeStatus::default(),
                 stashes: Vec::new(),
                 stash_signature: None,
@@ -2417,6 +3009,7 @@ mod tests {
                 ref_fingerprint,
                 operation: operation.0,
                 conflicted_files: operation.1,
+                stash_conflict: None,
                 worktree_status: WorktreeStatus::default(),
                 stashes: Vec::new(),
                 stash_signature: None,

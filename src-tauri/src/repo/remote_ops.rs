@@ -1,6 +1,6 @@
 use crate::{
     model::{BackendError, RefInfo, Result},
-    repo::jobs::JobSpec,
+    repo::jobs::{JobPrecondition, JobSpec},
 };
 use gix::config::AsBStr;
 use std::path::PathBuf;
@@ -45,13 +45,17 @@ pub fn pull(path: PathBuf) -> Result<JobSpec> {
         ));
     }
     let _target = upstream.unwrap();
-    Ok(JobSpec::new(
+    let mut spec = JobSpec::new(
         "pull",
         format!("Pull {branch}"),
         path,
-        vec!["pull".into(), "--ff-only".into()],
+        vec!["pull".into(), "--ff-only".into(), "--no-autostash".into()],
         format!("Pulled {branch}"),
-    ))
+    );
+    // `--ff-only` never conflicts: git carries non-overlapping local changes
+    // along and refuses cleanly when they overlap, so a dirty tree is fine.
+    spec.preconditions.push(JobPrecondition::NoOperation);
+    Ok(spec)
 }
 
 pub fn push(path: PathBuf, branch: &str, refs: &[RefInfo]) -> Result<JobSpec> {

@@ -102,6 +102,7 @@ export interface StashInfo {
   index: number;
   oid: string;
   message: string;
+  branch: string | null;
   base_oid: string;
   timestamp: number;
 }
@@ -111,6 +112,7 @@ export interface RefsResponse {
   stashes: StashInfo[];
   operation: OperationInfo | null;
   conflicted_files: number;
+  stash_conflict: boolean;
   generation: number;
 }
 export interface FileChange {
@@ -123,15 +125,15 @@ export interface WorktreeStatus {
   unstaged: FileChange[];
   untracked: FileChange[];
   conflicted: FileChange[];
+  conflicted_markers: boolean;
   truncated: boolean;
   generation: number;
 }
 export interface RepoChangedEvent { repo_id: string; generation: number }
 export interface WorktreeChangedEvent { repo_id: string; generation: number }
 export interface RepoErrorEvent { repo_id: string; message: string }
-export interface GraphEdge { from_lane: number; to_lane: number; parent_id: string }
-export interface GraphRow {
-  commit_id: string;
+export interface GraphEdge { from_lane: number; to_lane: number; parent_id: string; dotted: boolean }
+interface GraphRowBase {
   lane: number;
   parent_edges: GraphEdge[];
   ref_labels: string[];
@@ -140,7 +142,17 @@ export interface GraphRow {
   date: number;
   parents: string[];
 }
-export interface GraphPage { rows: GraphRow[]; total: number; max_lane: number; generation: number }
+export type GraphRow = GraphRowBase & (
+  | { kind: "commit"; commit_id: string }
+  | { kind: "stash"; stash_oid: string; index: number }
+);
+export interface GraphPage {
+  rows: GraphRow[];
+  total: number;
+  commit_count: number;
+  max_lane: number;
+  generation: number;
+}
 export interface ChangedPath {
   path: string;
   status: "added" | "modified" | "deleted" | "renamed";
@@ -262,6 +274,8 @@ export const api = {
     }),
   page: (repoId: string, offset: number, limit: number) =>
     call<GraphPage>("get_graph_page", { repoId, offset, limit }),
+  rowOf: (repoId: string, commitId: string) =>
+    call<number | null>("row_of", { repoId, commitId }),
   detail: (repoId: string, commitId: string) =>
     call<CommitDetail>("get_commit_detail", { repoId, commitId }),
   fileDiff: (repoId: string, source: FileDiffSource, path: string, oldPath?: string | null, force = false) =>
@@ -286,6 +300,8 @@ export const api = {
     call<string>("checkout_remote", { repoId, remoteBranch }),
   resetLocalToRemote: (repoId: string, branch: string, remoteBranch: string, expectedLocalOid: string) =>
     call<string>("reset_local_to_remote", { repoId, branch, remoteBranch, expectedLocalOid }),
+  resetAndCheckout: (repoId: string, branch: string, remoteBranch: string, expectedLocalOid: string) =>
+    call<string>("reset_and_checkout", { repoId, branch, remoteBranch, expectedLocalOid }),
   checkoutCommit: (repoId: string, oid: string) =>
     call<string>("checkout_commit", { repoId, oid }),
   createBranch: (repoId: string, name: string, atOid: string, checkout: boolean) =>
@@ -300,21 +316,30 @@ export const api = {
     call<string>("delete_local_and_remote", { repoId, branch, remote, remoteBranch }),
   stashPush: (repoId: string, includeUntracked: boolean, message?: string) =>
     call<string>("stash_push", { repoId, includeUntracked, message }),
-  stashPop: (repoId: string) => call<string>("stash_pop", { repoId }),
-  stashApply: (repoId: string, index: number) =>
-    call<string>("stash_apply", { repoId, index }),
-  stashPopAt: (repoId: string, index: number) =>
-    call<string>("stash_pop_at", { repoId, index }),
-  stashDrop: (repoId: string, index: number, expectedOid: string) =>
-    call<string>("stash_drop", { repoId, index, expectedOid }),
+  stashPop: (repoId: string, oid: string) =>
+    call<string>("stash_pop", { repoId, oid }),
+  stashApply: (repoId: string, oid: string) =>
+    call<string>("stash_apply", { repoId, oid }),
+  stashDrop: (repoId: string, oid: string) =>
+    call<string>("stash_drop", { repoId, oid }),
+  stashWithTarget: (repoId: string, oid: string, pop: boolean, message: string) =>
+    call<string>("stash_with_target", { repoId, oid, pop, message }),
+  stashAndContinue: (repoId: string, kind: string, target: string, message: string) =>
+    call<string>("stash_and_continue", { repoId, kind, target, message }),
+  resolveConflicts: (repoId: string) => call<string>("resolve_conflicts", { repoId }),
+  undoConflicts: (repoId: string) => call<string>("undo_conflicts", { repoId }),
   mergeIntoCurrent: (repoId: string, source: string) =>
     call<string>("merge_into_current", { repoId, source }),
   rebaseCurrentOnto: (repoId: string, target: string) =>
     call<string>("rebase_current_onto", { repoId, target }),
   cherryPick: (repoId: string, oid: string) =>
     call<string>("cherry_pick", { repoId, oid }),
+  cherryPickNoCommit: (repoId: string, oid: string) =>
+    call<string>("cherry_pick_no_commit", { repoId, oid }),
   revert: (repoId: string, oid: string) =>
     call<string>("revert", { repoId, oid }),
+  revertNoCommit: (repoId: string, oid: string) =>
+    call<string>("revert_no_commit", { repoId, oid }),
   resetCurrent: (repoId: string, oid: string, mode: "soft" | "mixed" | "hard", expectedHead: string) =>
     call<string>("reset_current", { repoId, oid, mode, expectedHead }),
   continueOperation: (repoId: string, kind: OperationInfo["kind"]) =>

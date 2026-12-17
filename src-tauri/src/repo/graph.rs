@@ -18,9 +18,30 @@ pub(crate) struct LaneLayout {
     pub max_lane: usize,
 }
 
+const STYLE_DOTTED: u8 = 1;
+const STYLE_DASHED: u8 = 2;
+
+/// Edge style for the first-parent lane opened by `row`: the WIP row (always row 0
+/// when present) is dashed, stash rows are dotted, commits are solid.
+fn row_style(row: usize, stash_rows: &[(usize, usize)], has_wip: bool) -> u8 {
+    if has_wip && row == 0 {
+        STYLE_DASHED
+    } else if stash_rows
+        .binary_search_by_key(&row, |(row, _)| *row)
+        .is_ok()
+    {
+        STYLE_DOTTED
+    } else {
+        0
+    }
+}
+
+/// `wip_lane` is `Some` when row 0 is the WIP row; it names the lane the WIP row sits in,
+/// which the caller picks as HEAD's lane so the dashed line ends on HEAD's own dot.
 pub(crate) fn assign_lanes_with_stashes(
     parents: &[Vec<u32>],
     stash_rows: &[(usize, usize)],
+    wip_lane: Option<u32>,
 ) -> LaneLayout {
     let mut lanes: Vec<Option<u32>> = Vec::new();
     let mut dotted_lanes: Vec<u8> = Vec::new();
@@ -38,10 +59,19 @@ pub(crate) fn assign_lanes_with_stashes(
         }
 
         let row_index = row_index as u32;
-        let lane = lanes
-            .iter()
-            .position(|id| *id == Some(row_index))
-            .unwrap_or_else(|| vacant_lane(&mut lanes));
+        let lane = match wip_lane {
+            Some(wip_lane) if row_index == 0 => {
+                let wip_lane = wip_lane as usize;
+                if lanes.len() <= wip_lane {
+                    lanes.resize(wip_lane + 1, None);
+                }
+                wip_lane
+            }
+            _ => lanes
+                .iter()
+                .position(|id| *id == Some(row_index))
+                .unwrap_or_else(|| vacant_lane(&mut lanes)),
+        };
         dotted_lanes.resize(lanes.len(), 0);
         assigned.push(lane as u32);
         max_lane = max_lane.max(lane);
@@ -72,11 +102,11 @@ pub(crate) fn assign_lanes_with_stashes(
             };
             max_lane = max_lane.max(target);
             dotted_lanes.resize(lanes.len(), 0);
-            if stash_rows
-                .binary_search_by_key(&(row_index as usize), |(row, _)| *row)
-                .is_ok()
-            {
-                dotted_lanes[target] = 1;
+            // Joining a lane that already exists keeps that lane's style, so a stash
+            // based on HEAD does not turn HEAD's dashed WIP line dotted.
+            let style = row_style(row_index as usize, stash_rows, wip_lane.is_some());
+            if existing.is_none() && style != 0 {
+                dotted_lanes[target] = style;
             }
         }
 
@@ -99,6 +129,7 @@ pub(crate) fn page_edges(
     start: usize,
     end: usize,
     stash_rows: &[(usize, usize)],
+    has_wip: bool,
     id_for_row: impl Fn(u32) -> Arc<str>,
 ) -> Vec<Vec<GraphEdge>> {
     if start >= end {
@@ -122,9 +153,17 @@ pub(crate) fn page_edges(
 
     for row_index in checkpoint.row..end {
         let row_index = row_index as u32;
-        let lane = lane_by_row
-            .remove(&row_index)
-            .unwrap_or_else(|| vacant_lane(&mut lanes));
+        let lane = if has_wip && row_index == 0 {
+            let wip_lane = layout.lanes[0] as usize;
+            if lanes.len() <= wip_lane {
+                lanes.resize(wip_lane + 1, None);
+            }
+            wip_lane
+        } else {
+            lane_by_row
+                .remove(&row_index)
+                .unwrap_or_else(|| vacant_lane(&mut lanes))
+        };
         debug_assert_eq!(layout.lanes[row_index as usize], lane as u32);
         dotted_lanes.resize(lanes.len(), 0);
         if lane_ids.len() < lanes.len() {
@@ -148,7 +187,8 @@ pub(crate) fn page_edges(
                     from_lane: index,
                     to_lane: index,
                     parent_id: lane_ids[index].as_ref().unwrap().clone(),
-                    dotted: dotted_lanes[index] != 0,
+                    dotted: dotted_lanes[index] == STYLE_DOTTED,
+                    dashed: dotted_lanes[index] == STYLE_DASHED,
                 })
             }));
         }
@@ -183,18 +223,17 @@ pub(crate) fn page_edges(
                 }
             };
             dotted_lanes.resize(lanes.len(), 0);
-            let dotted = stash_rows
-                .binary_search_by_key(&(row_index as usize), |(row, _)| *row)
-                .is_ok();
-            if dotted {
-                dotted_lanes[target] = 1;
+            let style = row_style(row_index as usize, stash_rows, has_wip);
+            if existing.is_none() && style != 0 {
+                dotted_lanes[target] = style;
             }
             if include_edges {
                 edges.push(GraphEdge {
                     from_lane: lane,
                     to_lane: target,
                     parent_id: lane_ids[target].as_ref().unwrap().clone(),
-                    dotted,
+                    dotted: style == STYLE_DOTTED,
+                    dashed: style == STYLE_DASHED,
                 });
             }
         }
@@ -241,8 +280,8 @@ mod tests {
         let ids: Vec<_> = (0..history.len())
             .map(|index| ObjectId::from_hex(format!("{:040x}", index + 1).as_bytes()).unwrap())
             .collect();
-        let layout = assign_lanes_with_stashes(&parents, &[]);
-        let edges = page_edges(&parents, &layout, 0, history.len(), &[], |index| {
+        let layout = assign_lanes_with_stashes(&parents, &[], None);
+        let edges = page_edges(&parents, &layout, 0, history.len(), &[], false, |index| {
             Arc::from(ids[index as usize].to_string())
         });
         let rows: Vec<_> = history
@@ -378,8 +417,8 @@ mod tests {
         let ids: Vec<_> = (0..row_count)
             .map(|index| ObjectId::from_hex(format!("{:040x}", index + 1).as_bytes()).unwrap())
             .collect();
-        let layout = assign_lanes_with_stashes(&parents, &[]);
-        let all = page_edges(&parents, &layout, 0, row_count, &[], |index| {
+        let layout = assign_lanes_with_stashes(&parents, &[], None);
+        let all = page_edges(&parents, &layout, 0, row_count, &[], false, |index| {
             Arc::from(ids[index as usize].to_string())
         });
         for size in 1..=row_count {
@@ -392,6 +431,7 @@ mod tests {
                         start,
                         (start + size).min(row_count),
                         &[],
+                        false,
                         |index| Arc::from(ids[index as usize].to_string()),
                     )
                 })
@@ -417,8 +457,8 @@ mod tests {
         let ids: Vec<_> = (0..row_count)
             .map(|index| ObjectId::from_hex(format!("{:040x}", index + 1).as_bytes()).unwrap())
             .collect();
-        let layout = assign_lanes_with_stashes(&parents, &[(0, 0)]);
-        let all = page_edges(&parents, &layout, 0, row_count, &[(0, 0)], |index| {
+        let layout = assign_lanes_with_stashes(&parents, &[(0, 0)], None);
+        let all = page_edges(&parents, &layout, 0, row_count, &[(0, 0)], false, |index| {
             Arc::from(ids[index as usize].to_string())
         });
         let base_id = ids[row_count - 1].to_string();
@@ -441,6 +481,7 @@ mod tests {
                         start,
                         (start + size).min(row_count),
                         &[(0, 0)],
+                        false,
                         |index| Arc::from(ids[index as usize].to_string()),
                     )
                 })
@@ -460,7 +501,7 @@ mod tests {
                 }
             })
             .collect();
-        let layout = assign_lanes_with_stashes(&parents, &[]);
+        let layout = assign_lanes_with_stashes(&parents, &[], None);
         assert_eq!(layout.lanes.len(), 50_000);
         assert!(layout.lanes.iter().all(|lane| *lane == 0));
     }

@@ -22,6 +22,8 @@ export interface RepoTab {
   detail: CommitDetail | null;
   total: number;
   commitCount: number;
+  /** Whether the cached pages start with the virtual WIP row. */
+  hasWip: boolean;
   initialLoaded: boolean;
   maxLane: number;
   /** Repository generation the tab's cached pages and refs belong to. */
@@ -57,6 +59,7 @@ export function createTab(path: string, name = repositoryName(path)): RepoTab {
     detail: null,
     total: 0,
     commitCount: 0,
+    hasWip: false,
     initialLoaded: false,
     maxLane: 0,
     generation: 0,

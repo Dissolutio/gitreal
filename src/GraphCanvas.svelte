@@ -9,13 +9,14 @@
     scrollTop,
     height,
     selected,
+    wipSelected = false,
     width = 168,
     laneWidth = 168,
     laneViewportWidth = width,
     visible = true,
   }: {
     rows: (GraphRow | undefined)[]; start: number; scrollTop: number;
-    height: number; selected: string | null; width?: number; laneWidth?: number;
+    height: number; selected: string | null; wipSelected?: boolean; width?: number; laneWidth?: number;
     laneViewportWidth?: number; visible?: boolean;
   } = $props();
   let canvas: HTMLCanvasElement;
@@ -67,7 +68,7 @@
       if (y < -ROW_HEIGHT || y > height + ROW_HEIGHT) continue;
       for (const edge of row.parent_edges) {
         context.strokeStyle = colors[edge.to_lane % colors.length];
-        context.setLineDash(edge.dotted ? [3, 3] : []);
+        context.setLineDash(edge.dashed ? [5, 4] : edge.dotted ? [3, 3] : []);
         context.beginPath();
         context.moveTo(x(edge.from_lane), y);
         context.bezierCurveTo(x(edge.from_lane), y + 18, x(edge.to_lane), y + 18, x(edge.to_lane), y + ROW_HEIGHT);
@@ -80,6 +81,19 @@
       if (!row) continue;
       const y = (start + i) * ROW_HEIGHT - scrollTop + ROW_HEIGHT / 2;
       if (y < -8 || y > height + 8) continue;
+      if (row.kind === "wip") {
+        context.beginPath();
+        context.arc(x(row.lane), y, 4.5, 0, Math.PI * 2);
+        context.fillStyle = "#1a1e28";
+        context.fill();
+        context.setLineDash([2.5, 2]);
+        context.lineWidth = 1.5;
+        context.strokeStyle = wipSelected ? "#f5f8ff" : colors[row.lane % colors.length];
+        context.stroke();
+        context.setLineDash([]);
+        context.lineWidth = 2;
+        continue;
+      }
       if (row.kind === "stash") {
         context.fillStyle = row.stash_oid === selected ? "#d6c6ff" : "#b69df0";
         context.font = "13px sans-serif";

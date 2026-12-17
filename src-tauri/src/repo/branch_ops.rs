@@ -116,6 +116,37 @@ pub fn reset_local_to_remote(
     Ok(spec)
 }
 
+/// Reset a local branch to its remote counterpart and check it out in one step.
+/// `git switch -C` keeps uncommitted changes that don't touch the files it
+/// updates and refuses (changing nothing) when they would be overwritten.
+pub fn reset_and_checkout(
+    path: PathBuf,
+    branch: &str,
+    remote_branch: &str,
+    expected_local_oid: &str,
+) -> Result<JobSpec> {
+    validate_branch(branch)?;
+    split_remote_branch(remote_branch)?;
+    validate_oid(expected_local_oid)?;
+    let mut spec = JobSpec::new(
+        "reset-and-checkout",
+        format!("Reset {branch} to {remote_branch} and check it out"),
+        path,
+        vec![
+            "switch".into(),
+            "-C".into(),
+            branch.into(),
+            remote_branch.into(),
+        ],
+        format!("Checked out {branch} at {remote_branch}"),
+    );
+    spec.preconditions.push(JobPrecondition::BranchOid {
+        branch: branch.into(),
+        expected: expected_local_oid.into(),
+    });
+    Ok(spec)
+}
+
 pub fn checkout_commit(path: PathBuf, oid: &str) -> Result<JobSpec> {
     validate_oid(oid)?;
     let mut spec = JobSpec::new(

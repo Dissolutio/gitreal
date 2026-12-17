@@ -378,6 +378,41 @@ fn reset_updates_a_checked_out_branch_only_when_clean() {
 }
 
 #[test]
+fn reset_and_checkout_moves_and_checks_out_the_local_branch() {
+    let fixture = Fixture::new();
+    let external = fixture.external();
+    git(&external, &["checkout", "-b", "topic"]);
+    let remote_oid = commit(&external, "remote topic", "topic.txt");
+    git(&external, &["push", "-u", "origin", "topic"]);
+    git(&fixture.local, &["branch", "topic", "main"]);
+    git(&fixture.local, &["fetch", "origin"]);
+    let old_oid = git(&fixture.local, &["rev-parse", "topic"]);
+    let (backend, repo_id, events) = fixture.backend();
+    // An uncommitted change to a file the reset doesn't touch comes along.
+    fs::write(fixture.local.join("initial.txt"), "kept\n").unwrap();
+
+    let id = backend
+        .reset_and_checkout(&repo_id, "topic", "origin/topic", &old_oid)
+        .unwrap();
+    assert!(finished(&events, &id).ok);
+    assert_eq!(
+        git(&fixture.local, &["symbolic-ref", "--short", "HEAD"]),
+        "topic"
+    );
+    assert_eq!(git(&fixture.local, &["rev-parse", "HEAD"]), remote_oid);
+    assert_eq!(
+        fs::read_to_string(fixture.local.join("initial.txt")).unwrap(),
+        "kept\n"
+    );
+
+    let stale_id = backend
+        .reset_and_checkout(&repo_id, "topic", "origin/main", &old_oid)
+        .unwrap();
+    assert!(!finished(&events, &stale_id).ok);
+    assert_eq!(git(&fixture.local, &["rev-parse", "HEAD"]), remote_oid);
+}
+
+#[test]
 fn reset_refuses_dirty_worktrees_and_stale_local_oids() {
     let fixture = Fixture::new();
     git(&fixture.local, &["branch", "topic", "main"]);

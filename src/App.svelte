@@ -3201,7 +3201,7 @@
       <p>Local {safeRefLabel(remoteCheckoutPrompt.local.name)} is at {remoteCheckoutPrompt.local.target?.slice(0, 7)}, {safeRefLabel(remoteCheckoutPrompt.remote.name)} is at {remoteCheckoutPrompt.remote.target?.slice(0, 7)}.</p>
       <div>
         <button disabled={activeRepoMutationsDisabled} onclick={() => { const local = remoteCheckoutPrompt!.local; remoteCheckoutPrompt = null; void enqueueCustom("checkout", `Checkout ${safeRefLabel(local.name)}`, repoId => api.checkoutLocal(repoId, local.name), false, { kind: "head" }); }}>Checkout local</button>
-        <button disabled={activeRepoMutationsDisabled} onclick={() => { const prompt = remoteCheckoutPrompt!; remoteCheckoutPrompt = null; void enqueueCustom("reset-local-to-remote", `Reset ${safeRefLabel(prompt.local.name)} to ${safeRefLabel(prompt.remote.name)}`, repoId => api.resetLocalToRemote(repoId, prompt.local.name, prompt.remote.name, prompt.local.target!)); }}>Reset local to {safeRefLabel(remoteCheckoutPrompt.remote.name)}</button>
+        <button disabled={activeRepoMutationsDisabled} onclick={() => { const prompt = remoteCheckoutPrompt!; remoteCheckoutPrompt = null; void enqueueCustom("reset-and-checkout", `Reset ${safeRefLabel(prompt.local.name)} to ${safeRefLabel(prompt.remote.name)} and check it out`, repoId => api.resetAndCheckout(repoId, prompt.local.name, prompt.remote.name, prompt.local.target!), false, { kind: "head" }); }}>Reset local to {safeRefLabel(remoteCheckoutPrompt.remote.name)} and check out</button>
         <button onclick={() => { remoteCheckoutPrompt = null; }}>Cancel</button>
       </div>
     </div>

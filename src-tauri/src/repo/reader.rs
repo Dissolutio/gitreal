@@ -489,6 +489,23 @@ impl Backend {
         self.enqueue_job(repo_id, repository, spec)
     }
 
+    pub fn reset_and_checkout(
+        &self,
+        repo_id: &str,
+        branch: &str,
+        remote_branch: &str,
+        expected_local_oid: &str,
+    ) -> Result<JobId> {
+        let repository = self.repository(repo_id)?;
+        let spec = branch_ops::reset_and_checkout(
+            repository.path.clone(),
+            branch,
+            remote_branch,
+            expected_local_oid,
+        )?;
+        self.enqueue_job(repo_id, repository, spec)
+    }
+
     pub fn checkout_commit(&self, repo_id: &str, oid: &str) -> Result<JobId> {
         let repository = self.repository(repo_id)?;
         let spec = branch_ops::checkout_commit(repository.path.clone(), oid)?;
@@ -1700,6 +1717,7 @@ fn blocked_by_unmerged_entries(kind: &str) -> bool {
             | "checkout-commit"
             | "create-branch"
             | "stash-and-checkout"
+            | "reset-and-checkout"
             | "merge"
             | "rebase"
             | "cherry-pick"

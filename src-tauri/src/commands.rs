@@ -426,6 +426,21 @@ async fn reset_local_to_remote(
 }
 
 #[tauri::command]
+async fn reset_and_checkout(
+    backend: State<'_, Arc<Backend>>,
+    repo_id: String,
+    branch: String,
+    remote_branch: String,
+    expected_local_oid: String,
+) -> Result<JobId> {
+    let backend = Arc::clone(&backend);
+    blocking(move || {
+        backend.reset_and_checkout(&repo_id, &branch, &remote_branch, &expected_local_oid)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn checkout_commit(
     backend: State<'_, Arc<Backend>>,
     repo_id: String,
@@ -1951,6 +1966,7 @@ pub fn run() {
             checkout_local,
             checkout_remote,
             reset_local_to_remote,
+            reset_and_checkout,
             checkout_commit,
             create_branch,
             rename_branch,

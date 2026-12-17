@@ -59,6 +59,7 @@ pub struct GraphEdge {
     pub to_lane: usize,
     pub parent_id: Arc<str>,
     pub dotted: bool,
+    pub dashed: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -66,6 +67,7 @@ pub struct GraphEdge {
 pub enum GraphRowKind {
     Commit { commit_id: String },
     Stash { stash_oid: String, index: usize },
+    Wip,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -85,7 +87,7 @@ impl GraphRow {
     pub fn commit_id(&self) -> Option<&str> {
         match &self.identity {
             GraphRowKind::Commit { commit_id } => Some(commit_id),
-            GraphRowKind::Stash { .. } => None,
+            GraphRowKind::Stash { .. } | GraphRowKind::Wip => None,
         }
     }
 }
@@ -95,6 +97,7 @@ pub struct GraphPage {
     pub rows: Vec<GraphRow>,
     pub total: usize,
     pub commit_count: usize,
+    pub has_wip: bool,
     pub max_lane: usize,
     pub generation: u64,
 }

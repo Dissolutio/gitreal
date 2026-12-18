@@ -4,7 +4,6 @@
   import Tabs from "./Tabs.svelte";
   import GraphCanvas from "./GraphCanvas.svelte";
   import VirtualList from "./VirtualList.svelte";
-  import FileDiffView from "./FileDiffView.svelte";
   import Snackbar from "./Snackbar.svelte";
   import GithubDialog from "./GithubDialog.svelte";
   import ContextMenu from "./ContextMenu.svelte";
@@ -90,6 +89,8 @@
   let externalTerminal = $state<string | null>(null);
   let externalTerminalEmoji = $state<string | null>(null);
   let confirmDiscardSingle = $state(true);
+  let diffHighlighting = $state(true);
+  let diffHighlightingRequest = 0;
   let externalTerminalChoices = $state<string[]>([]);
   let externalTerminalSettingsOpen = $state(false);
   let customTerminalOpen = $state(false);
@@ -123,6 +124,8 @@
   let fileDiffOldPath = $state<string | null>(null);
   let fileDiffLoading = $state(false);
   let fileDiffError = $state<string | null>(null);
+  let FileDiffViewComponent: typeof import("./FileDiffView.svelte").default | null = $state(null);
+  let fileDiffViewPromise: Promise<void> | null = null;
   let fileDiffRequest = 0;
   let total = $state(0);
   let maxLane = $state(0);
@@ -188,6 +191,11 @@
     if (fileDiffSource.kind === "commit") return `Commit ${fileDiffSource.oid.slice(0, 7)}`;
     return fileDiffSource.kind === "worktree_staged" ? "Staged changes" : "Unstaged changes";
   });
+  const fileDiffSourceKey = $derived(
+    fileDiffSource?.kind === "commit"
+      ? `commit:${fileDiffSource.oid}`
+      : fileDiffSource?.kind ?? "",
+  );
   const contextItems = $derived.by(() => {
     if (!contextMenu) return [];
     if (contextMenu.target.kind === "stash") return stashMenuItems(activeRepoRunning, operation !== null);
@@ -789,6 +797,7 @@
   function applyConfig(config: AppConfig) {
     knownRepos = config.repos;
     projectsDir = config.projects_dir;
+    diffHighlighting = config.diff_highlighting;
     launchCommands = config.launch_commands ?? {};
     launchModes = config.launch_modes ?? {};
     externalTerminal = config.external_terminal ?? null;
@@ -803,6 +812,16 @@
     // The config is re-read when tabs open; don't overwrite a drag or unsaved change.
     if (!columnsInitialized) refsWidth = clampRefsWidth(config.refs_width ?? DEFAULT_REFS_WIDTH);
     columnsInitialized = true;
+  }
+
+  function setDiffHighlighting(enabled: boolean) {
+    const previous = diffHighlighting;
+    const request = ++diffHighlightingRequest;
+    diffHighlighting = enabled;
+    void api.setDiffHighlighting(enabled).catch(failure => {
+      if (request === diffHighlightingRequest) diffHighlighting = previous;
+      error = nativeError(failure);
+    });
   }
 
   async function loadTerminalPanel() {
@@ -1043,6 +1062,14 @@
     fileDiffError = null;
   }
 
+  function loadFileDiffView() {
+    if (FileDiffViewComponent || fileDiffViewPromise) return;
+    fileDiffViewPromise = import("./FileDiffView.svelte")
+      .then(module => { FileDiffViewComponent = module.default; })
+      .catch(failure => { fileDiffError = nativeError(failure).message; })
+      .finally(() => { fileDiffViewPromise = null; });
+  }
+
   async function openFileDiff(
     path: string,
     source: FileDiffSource,
@@ -1058,6 +1085,7 @@
     fileDiffOldPath = oldPath;
     fileDiffLoading = true;
     fileDiffError = null;
+    loadFileDiffView();
     try {
       const result = await api.fileDiff(repoId, source, path, oldPath, force);
       if (request === fileDiffRequest && repository?.repo_id === repoId) fileDiff = result;
@@ -2211,20 +2239,29 @@
 
   <div class="file-diff-main">
     {#if fileDiffSource}
-      <FileDiffView
-        diff={fileDiff}
-        path={fileDiffPath ?? "File diff"}
-        oldPath={fileDiffOldPath}
-        sourceLabel={fileDiffSourceLabel}
-        loading={fileDiffLoading}
-        error={fileDiffError}
-        onClose={closeFileDiff}
-        onShowAnyway={() => {
-          if (fileDiff && fileDiffSource) {
-            void openFileDiff(fileDiff.path, fileDiffSource, fileDiff.old_path, true);
-          }
-        }}
-      />
+      {#if FileDiffViewComponent}
+        <FileDiffViewComponent
+          diff={fileDiff}
+          path={fileDiffPath ?? "File diff"}
+          oldPath={fileDiffOldPath}
+          sourceLabel={fileDiffSourceLabel}
+          sourceKey={fileDiffSourceKey}
+          highlightingEnabled={diffHighlighting}
+          loading={fileDiffLoading}
+          error={fileDiffError}
+          onClose={closeFileDiff}
+          onHighlightingChange={setDiffHighlighting}
+          onShowAnyway={() => {
+            if (fileDiff && fileDiffSource) {
+              void openFileDiff(fileDiff.path, fileDiffSource, fileDiff.old_path, true);
+            }
+          }}
+        />
+      {:else if fileDiffError}
+        <div class="file-diff-view"><div class="file-diff-message" role="alert">{safeRefLabel(fileDiffError)}</div></div>
+      {:else}
+        <div class="file-diff-view"><div class="file-diff-message" role="status">Loading file diff…</div></div>
+      {/if}
     {/if}
   </div>
 

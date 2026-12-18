@@ -1,29 +1,37 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import type { FileDiff } from "./lib/api";
   import { safeRefLabel } from "./lib/display";
   import { buildDiffRows, nextChangeIndex, type DiffDisplayRow, type DiffMode } from "./lib/filediff";
+  import type { DiffHighlightInput, DiffHighlightSegment } from "./lib/diffHighlightCore";
 
   const OVERSCAN = 8;
+  const MAX_HIGHLIGHT_LINES = 20_000;
 
   let {
     diff,
     path,
     oldPath,
     sourceLabel,
+    sourceKey,
+    highlightingEnabled,
     loading,
     error,
     onClose,
     onShowAnyway,
+    onHighlightingChange,
   }: {
     diff: FileDiff | null;
     path: string;
     oldPath: string | null;
     sourceLabel: string;
+    sourceKey: string;
+    highlightingEnabled: boolean;
     loading: boolean;
     error: string | null;
     onClose: () => void;
     onShowAnyway: () => void;
+    onHighlightingChange: (enabled: boolean) => void;
   } = $props();
 
   let root: HTMLElement;
@@ -35,6 +43,10 @@
   let expandAll = $state(false);
   let wrap = $state(false);
   let currentChange = $state(-1);
+  let highlightedSegments = $state.raw<DiffHighlightSegment[][] | null>(null);
+  let highlightingError = $state<string | null>(null);
+  let highlightGeneration = 0;
+  let diffHighlightClient: Promise<typeof import("./lib/diffHighlightClient")> | null = null;
   const ROW_HEIGHT = $derived(wrap ? 44 : 24);
   const rows = $derived(diff ? buildDiffRows(diff.lines, mode, expandedRegions, expandAll) : []);
   const start = $derived(Math.min(rows.length, Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN)));
@@ -42,6 +54,85 @@
   const visibleRows = $derived(rows.slice(start, end));
 
   onMount(() => onScroll());
+
+  function loadDiffHighlightClient() {
+    diffHighlightClient ??= import("./lib/diffHighlightClient");
+    return diffHighlightClient;
+  }
+
+  function toggleHighlighting() {
+    const enabled = !highlightingEnabled;
+    onHighlightingChange(enabled);
+    if (!enabled) {
+      void loadDiffHighlightClient().then(client => client.disableDiffHighlightWorker()).catch(() => {
+        highlightingError = "Could not stop the highlighter worker";
+      });
+    }
+  }
+
+  $effect(() => {
+    const generation = ++highlightGeneration;
+    const currentDiff = diff;
+    const currentPath = path;
+    const currentSourceKey = sourceKey;
+    if (highlightingEnabled && currentDiff) {
+      void loadDiffHighlightClient().then(client => client.retainDiffHighlightWorker()).catch(() => {
+        highlightingError = "Could not retain the highlighter worker";
+      });
+    }
+    if (
+      !highlightingEnabled ||
+      !currentDiff ||
+      currentDiff.too_large ||
+      currentDiff.lines.length > MAX_HIGHLIGHT_LINES
+    ) {
+      highlightedSegments = null;
+      highlightingError = null;
+      return;
+    }
+
+    highlightedSegments = null;
+    highlightingError = null;
+    let cancelled = false;
+    let requestId: number | null = null;
+    const input: DiffHighlightInput = {
+      path: currentPath,
+      sourceKey: currentSourceKey,
+      tooLarge: currentDiff.too_large,
+      lines: currentDiff.lines.map(line => ({
+        kind: line.kind,
+        old_no: line.old_no,
+        new_no: line.new_no,
+        text: line.text,
+      })),
+    };
+
+    void loadDiffHighlightClient().then(client => {
+      if (cancelled) return;
+      const request = client.requestDiffHighlight(input);
+      requestId = request.requestId;
+      return request.result.then(result => {
+        if (!cancelled && generation === highlightGeneration) {
+          highlightedSegments = result.segments;
+        }
+      });
+    }).catch((failure: unknown) => {
+      if (!cancelled && generation === highlightGeneration) {
+        highlightingError = failure instanceof Error ? failure.message : String(failure);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      if (requestId !== null) {
+        void loadDiffHighlightClient().then(client => client.cancelDiffHighlight(requestId!)).catch(() => {});
+      }
+    };
+  });
+
+  onDestroy(() => {
+    void loadDiffHighlightClient().then(client => client.releaseDiffHighlightWorker()).catch(() => {});
+  });
 
   function onScroll() {
     if (!viewport) return;
@@ -72,6 +163,10 @@
       jumpToChange(event.key.toLowerCase() === "n" ? 1 : -1);
     }
   }
+
+  function segmentClasses(segment: DiffHighlightSegment): string {
+    return [segment.syntaxClass, segment.changed ? "diff-word-changed" : ""].filter(Boolean).join(" ");
+  }
 </script>
 
 <svelte:window onkeydown={onKeydown} />
@@ -96,6 +191,8 @@
           {expandAll ? "Collapse all" : "Expand all"}
         </button>
         <button class:active={wrap} aria-pressed={wrap} onclick={() => { wrap = !wrap; }}>Wrap</button>
+        <button class:active={highlightingEnabled} aria-pressed={highlightingEnabled} onclick={toggleHighlighting}>Highlighting</button>
+        {#if highlightingError}<span class="file-diff-highlighting-error" role="status" title={highlightingError}>Unavailable</span>{/if}
         <button aria-label="Previous change" title="Previous change (p)" onclick={() => jumpToChange(-1)}>↑</button>
         <button aria-label="Next change" title="Next change (n)" onclick={() => jumpToChange(1)}>↓</button>
       </div>
@@ -131,7 +228,15 @@
               <span class="file-diff-number">{row.line.old_no ?? ""}</span>
               <span class="file-diff-number">{row.line.new_no ?? ""}</span>
               <span class="file-diff-marker">{row.line.kind === "added" ? "+" : row.line.kind === "removed" ? "−" : " "}</span>
-              <span class="file-diff-code">{safeRefLabel(row.line.text)}</span>
+              <span class="file-diff-code">
+                {#if highlightingEnabled && highlightedSegments?.[row.index]?.length}
+                  {#each highlightedSegments[row.index] as segment}
+                    <span class={segmentClasses(segment)}>{safeRefLabel(segment.text)}</span>
+                  {/each}
+                {:else}
+                  {safeRefLabel(row.line.text)}
+                {/if}
+              </span>
             </div>
           {/if}
         {/each}

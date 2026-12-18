@@ -1023,6 +1023,12 @@ async fn set_pulls_open_repos_only(
 }
 
 #[tauri::command]
+async fn set_diff_highlighting(config: State<'_, Arc<ConfigManager>>, enabled: bool) -> Result<()> {
+    let config = Arc::clone(&config);
+    blocking(move || config.set_diff_highlighting(enabled)).await
+}
+
+#[tauri::command]
 async fn set_column_widths(
     config: State<'_, Arc<ConfigManager>>,
     sidebar_width: u32,
@@ -2014,6 +2020,7 @@ pub fn run() {
             known_github_repos,
             open_github_url,
             set_pulls_open_repos_only,
+            set_diff_highlighting,
             set_column_widths,
             set_refs_width,
             get_launch_suggestion,

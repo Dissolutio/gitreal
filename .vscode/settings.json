@@ -1,3 +1,20 @@
 {
-  "svelte.enable-ts-plugin": true
+  "svelte.enable-ts-plugin": true,
+  "workbench.colorCustomizations": {
+    "activityBar.activeBackground": "#4d9ead",
+    "activityBar.activeBorder": "#ebd3e8",
+    "activityBar.background": "#4d9ead",
+    "activityBar.foreground": "#15202b",
+    "activityBar.inactiveForeground": "#15202b99",
+    "activityBarBadge.background": "#ebd3e8",
+    "activityBarBadge.foreground": "#15202b",
+    "statusBar.background": "#3d7e8a",
+    "statusBar.foreground": "#e7e7e7",
+    "statusBarItem.hoverBackground": "#4d9ead",
+    "titleBar.activeBackground": "#3d7e8a",
+    "titleBar.activeForeground": "#e7e7e7",
+    "titleBar.inactiveBackground": "#3d7e8a99",
+    "titleBar.inactiveForeground": "#e7e7e799"
+  },
+  "peacock.color": "#3d7e8a"
 }

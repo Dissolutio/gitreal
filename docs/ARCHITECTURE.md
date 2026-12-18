@@ -150,6 +150,11 @@ the repository in VSCode, and update checks/install. The built-in terminal
 streams output over a Tauri channel; its output events contain byte data, an
 optional exit status and an optional error.
 
+The `diff_highlighting` configuration option defaults to true. Diff syntax and
+word highlighting are loaded on demand in a same-origin module worker; the
+worker is terminated after 60 seconds with no diff open, which also clears its
+bounded result cache.
+
 GitHub operations use the installed `gh` executable only. The frontend checks
 `github_status` and requests repository/owner/template lists only when the
 GitHub dialog opens; repository results are filtered locally and cached in
@@ -273,6 +278,10 @@ Native commands validate paths and Git identifiers, and Git operations pass
 arguments separately instead of interpolating them into a shell string. The
 Launch feature is intentionally different: a suggested command is shown for
 review and only runs after the user confirms it in the chosen terminal.
+
+Diff content is untrusted and remains rendered as Svelte text nodes. Syntax
+scopes are mapped through a fixed allow-list; highlighting uses a same-origin
+module worker, so it requires no CSP relaxation.
 
 Destructive actions require confirmation in the interface. Force pushes use
 the observed remote-tracking object ID as a lease, rather than an unconditional

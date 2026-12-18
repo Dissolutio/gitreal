@@ -80,6 +80,10 @@ fn default_confirm_discard_single() -> bool {
     true
 }
 
+fn default_diff_highlighting() -> bool {
+    true
+}
+
 fn default_pulls_risk_red() -> Vec<String> {
     [
         ".github/workflows/**",
@@ -155,6 +159,8 @@ pub struct AppConfig {
     pub auto_fetch: bool,
     #[serde(default = "default_confirm_discard_single")]
     pub confirm_discard_single: bool,
+    #[serde(default = "default_diff_highlighting")]
+    pub diff_highlighting: bool,
     #[serde(default)]
     pub pulls_open_repos_only: bool,
     /// Globs for files that change what CI runs or trusts.
@@ -198,6 +204,7 @@ impl Default for AppConfig {
             check_for_updates: true,
             auto_fetch: true,
             confirm_discard_single: true,
+            diff_highlighting: true,
             pulls_open_repos_only: false,
             pulls_risk_red: default_pulls_risk_red(),
             pulls_risk_amber: default_pulls_risk_amber(),
@@ -413,6 +420,14 @@ impl ConfigManager {
         let path = config_path()?;
         let mut config = load_config(&path)?;
         config.pulls_open_repos_only = enabled;
+        save_config(&path, &config)
+    }
+
+    pub fn set_diff_highlighting(&self, enabled: bool) -> Result<()> {
+        let _guard = self.lock()?;
+        let path = config_path()?;
+        let mut config = load_config(&path)?;
+        config.diff_highlighting = enabled;
         save_config(&path, &config)
     }
 
@@ -812,6 +827,7 @@ mod tests {
             check_for_updates: true,
             auto_fetch: false,
             confirm_discard_single: true,
+            diff_highlighting: false,
             pulls_open_repos_only: true,
             pulls_risk_red: vec!["ci/**".into()],
             pulls_risk_amber: Vec::new(),
@@ -860,6 +876,7 @@ mod tests {
         assert!(config.check_for_updates);
         assert!(config.auto_fetch);
         assert!(config.confirm_discard_single);
+        assert!(config.diff_highlighting);
         assert!(!config.pulls_open_repos_only);
         assert_eq!(config.pulls_risk_red, default_pulls_risk_red());
         assert_eq!(config.pulls_risk_amber, default_pulls_risk_amber());

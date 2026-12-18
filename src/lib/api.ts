@@ -14,6 +14,7 @@ export interface AppConfig {
   check_for_updates: boolean;
   auto_fetch: boolean;
   confirm_discard_single: boolean;
+  diff_highlighting: boolean;
   pulls_open_repos_only: boolean;
   pulls_risk_red: string[];
   pulls_risk_amber: string[];
@@ -394,6 +395,7 @@ export const api = {
   knownGithubRepos: () => call<LocalGithubRepo[]>("known_github_repos", {}),
   openGithubUrl: (url: string) => call<void>("open_github_url", { url }),
   setPullsOpenReposOnly: (enabled: boolean) => call<void>("set_pulls_open_repos_only", { enabled }),
+  setDiffHighlighting: (enabled: boolean) => call<void>("set_diff_highlighting", { enabled }),
   setColumnWidths: (sidebarWidth: number, detailsWidth: number) =>
     call<void>("set_column_widths", { sidebarWidth, detailsWidth }),
   setRefsWidth: (refsWidth: number) => call<void>("set_refs_width", { refsWidth }),

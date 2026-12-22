@@ -21,6 +21,10 @@
     maxLane?: number; refs?: RefInfo[]; visible?: boolean;
   } = $props();
   let canvas: HTMLCanvasElement;
+  // Built when the refs change, not on every scroll frame.
+  const branchRefs = $derived(new Set(
+    refs.filter(ref => ref.kind === "local" || ref.kind === "remote").map(ref => ref.name),
+  ));
   let dpr = $state(1);
   let containerWidth = $state(0);
 
@@ -60,9 +64,6 @@
     if (!context) return;
     context.scale(dpr, dpr);
     const x = (lane: number) => GRAPH_GUTTER + lane * lanePitchForWidth(width, maxLane);
-    const branchRefs = new Set(
-      refs.filter(ref => ref.kind === "local" || ref.kind === "remote").map(ref => ref.name),
-    );
 
     context.lineWidth = 1;
     context.globalAlpha = 0.4;

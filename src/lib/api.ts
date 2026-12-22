@@ -27,6 +27,7 @@ export interface AppConfig {
   sidebar_width?: number | null;
   details_width?: number | null;
   refs_width?: number | null;
+  graph_width?: number | null;
   repos: KnownRepo[];
   tabs: PersistedTab[];
 }
@@ -399,6 +400,7 @@ export const api = {
   setColumnWidths: (sidebarWidth: number, detailsWidth: number) =>
     call<void>("set_column_widths", { sidebarWidth, detailsWidth }),
   setRefsWidth: (refsWidth: number) => call<void>("set_refs_width", { refsWidth }),
+  setGraphWidth: (graphWidth: number) => call<void>("set_graph_width", { graphWidth }),
   launchSuggestion: (repoId: string) =>
     call<LaunchSuggestion | null>("get_launch_suggestion", { repoId }),
   setLaunchCommand: (repoId: string, command: string) =>

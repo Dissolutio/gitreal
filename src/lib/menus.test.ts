@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { branchMenuItems, commitMenuItems, hiddenLabelItems, labelIcons, mergeCommitRefLabels, splitRowLabels, stashMenuItems, worktreeMenuItems } from "./menus";
+import { branchMenuItems, commitMenuItems, hiddenLabelItems, labelIcons, mergeCommitRefLabels, refGroupMenuItems, splitRowLabels, stashMenuItems, worktreeMenuItems } from "./menus";
 import type { RefInfo } from "./api";
 
 const ref = (
@@ -168,6 +168,30 @@ describe("mergeCommitRefLabels", () => {
     expect(labels[0].fullNames).toEqual(["refs/heads/topic", "refs/remotes/origin/topic"]);
   });
 
+  it("combines same-name branches from multiple remotes and keeps each ref available", () => {
+    const local = ref("topic", "local", "abc");
+    const origin = ref("origin/topic", "remote", "abc");
+    const fork = ref("fork/topic", "remote", "abc");
+    const labels = mergeCommitRefLabels(
+      [fork.name, local.name, origin.name],
+      [local, origin, fork],
+    );
+
+    expect(labels).toHaveLength(1);
+    expect(labels[0]).toMatchObject({
+      name: "topic",
+      fullNames: ["refs/heads/topic", "refs/remotes/origin/topic", "refs/remotes/fork/topic"],
+      kinds: ["local", "remote", "remote"],
+      remoteCount: 2,
+    });
+    expect(labelIcons(labels[0])).toEqual(["⑂", "☁"]);
+    expect(refGroupMenuItems(labels[0].refs).map(item => [item.label, item.title])).toEqual([
+      ["Local: topic ›", "refs/heads/topic"],
+      ["origin: topic ›", "refs/remotes/origin/topic"],
+      ["fork: topic ›", "refs/remotes/fork/topic"],
+    ]);
+  });
+
   it("keeps local and remote labels separate when their commits differ", () => {
     const labels = mergeCommitRefLabels(
       ["topic", "origin/topic"],
@@ -219,6 +243,7 @@ describe("mergeCommitRefLabels", () => {
       ["alpha", false, ["⑂"]],
     ]);
     expect(labels[0].kinds).toEqual(["local", "remote"]);
+    expect(labels[0].remoteCount).toBe(1);
   });
 
   it("keeps a HEAD label first when detached", () => {

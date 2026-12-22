@@ -13,10 +13,11 @@
   import { PageCache, PAGE_SIZE, ROW_HEIGHT, pageOffsets, visibleRange } from "./lib/virtual";
   import { formatAheadBehind, formatOperationBanner, operationBannerActions } from "./lib/status";
   import { snackbarStore, type JobAction, type JobFinishedEvent, type JobProgressEvent, type JobStartedEvent, type SnackbarEntry } from "./lib/snackbar";
-  import { branchMenuItems, commitMenuItems, hiddenLabelItems, labelIcons, mergeCommitRefLabels, refIcon, splitRowLabels, stashMenuItems, worktreeMenuItems, type CommitRefLabel, type MenuItem } from "./lib/menus";
+  import { branchMenuItems, commitMenuItems, hiddenLabelItems, labelIcons, mergeCommitRefLabels, refGroupMenuItems, refIcon, splitRowLabels, stashMenuItems, worktreeMenuItems, type CommitRefLabel, type MenuItem } from "./lib/menus";
   import { safeRefLabel } from "./lib/display";
   import { validateBranchName } from "./lib/refnames";
   import { formatRelativeDate } from "./lib/stashes";
+  import { laneColorProperty } from "./lib/graph";
   import { updateStore, type UpdateSnackbarEntry } from "./lib/update";
   import { createAutoFetchDebouncer, type AutoFetchReason } from "./lib/autoFetch";
   import { beginBackgroundFetch, finishFetch } from "./lib/autoFetchStatus";
@@ -36,10 +37,15 @@
   import {
     clampColumnWidths,
     clampDetailsWidth,
+    clampGraphWidth,
     clampRefsWidth,
     clampSidebarWidth,
+    DEFAULT_GRAPH_WIDTH,
     DEFAULT_REFS_WIDTH,
     keyboardColumnStep,
+    graphWidthForKey,
+    MAX_GRAPH_COLUMN_WIDTH,
+    MIN_GRAPH_COLUMN_WIDTH,
     MAX_REFS_WIDTH,
     MIN_REFS_WIDTH,
     refsWidthForKey,
@@ -49,7 +55,7 @@
     type ColumnWidths,
   } from "./lib/columns";
 
-  type MenuTarget = { kind: "ref"; ref: RefInfo } | { kind: "commit"; oid: string; isMergeCommit: boolean } | { kind: "stash"; stash: StashInfo } | { kind: "worktree"; file: FileChange; staged: boolean; paths: string[] };
+  type MenuTarget = { kind: "ref"; ref: RefInfo } | { kind: "ref-group"; refs: RefInfo[] } | { kind: "commit"; oid: string; isMergeCommit: boolean } | { kind: "stash"; stash: StashInfo } | { kind: "worktree"; file: FileChange; staged: boolean; paths: string[] };
   type DiscardConfirmation = { repoId: string; files: FileChange[]; all: boolean; truncated: boolean; dontAskAgain: boolean };
   type PromptState = { kind: "create" | "rename"; x: number; y: number; ref?: RefInfo; oid: string; name: string; checkout: boolean; message: string };
   type StashTargetPrompt = { repoId: string; stash: StashInfo; action: "apply" | "pop"; name: string };
@@ -168,6 +174,10 @@
   let refsDrag: { pointerId: number; startX: number; startWidth: number; pendingX: number } | null = null;
   let refsDragFrame = 0;
   let refsSaveTimer: ReturnType<typeof setTimeout>;
+  let graphWidth = $state(DEFAULT_GRAPH_WIDTH);
+  let graphDrag: { pointerId: number; startX: number; startWidth: number; pendingX: number } | null = null;
+  let graphDragFrame = 0;
+  let graphSaveTimer: ReturnType<typeof setTimeout>;
   let revision = $state(0);
   let generation = 0;
   let eventGeneration = 0;
@@ -253,6 +263,7 @@
         isMergeCommit: contextMenu.target.isMergeCommit,
       });
     }
+    if (contextMenu.target.kind === "ref-group") return refGroupMenuItems(contextMenu.target.refs);
     const ref = contextMenu.target.ref;
     const counterpart = ref.kind === "local"
       ? refs.some(candidate => candidate.kind === "remote" && candidate.name.endsWith(`/${ref.name}`))
@@ -278,9 +289,6 @@
     void revision;
     return Array.from({ length: range.end - range.start }, (_, i) => cache.row(range.start + i));
   });
-  const maxLaneWidth = $derived(Math.max(168, 32 + maxLane * 15));
-  const graphLaneWidth = $derived(Math.min(360, maxLaneWidth));
-  const graphWidth = $derived(graphLaneWidth);
   $effect(() => {
     if (!columnsInitialized || columnWidthsPersisted) return;
     applyColumnWidths(responsiveColumnDefaults(windowWidth));
@@ -541,6 +549,7 @@
 
   function startRefsDrag(event: PointerEvent) {
     if (!columnsInitialized || refsDrag || event.button !== 0) return;
+    (event.currentTarget as HTMLElement).focus();
     event.preventDefault();
     refsDrag = {
       pointerId: event.pointerId,
@@ -580,6 +589,67 @@
     event.stopPropagation();
     // Holding a key repeats it; save once it settles.
     commitRefsWidth(width, 300);
+  }
+
+  function showGraphWidth(width: number) {
+    historyElement.style.setProperty("--graph-width", `${width}px`);
+  }
+
+  function commitGraphWidth(width: number, saveDelay = 0) {
+    showGraphWidth(width);
+    if (width === graphWidth) return;
+    graphWidth = width;
+    if (!desktop) return;
+    clearTimeout(graphSaveTimer);
+    graphSaveTimer = setTimeout(() => {
+      void api.setGraphWidth(graphWidth).catch(failure => { error = nativeError(failure); });
+    }, saveDelay);
+  }
+
+  function graphDragWidth(drag: { startX: number; startWidth: number; pendingX: number }) {
+    return clampGraphWidth(drag.startWidth + drag.pendingX - drag.startX);
+  }
+
+  function startGraphDrag(event: PointerEvent) {
+    if (!columnsInitialized || graphDrag || event.button !== 0) return;
+    (event.currentTarget as HTMLElement).focus();
+    event.preventDefault();
+    graphDrag = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startWidth: graphWidth,
+      pendingX: event.clientX,
+    };
+    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+  }
+
+  function moveGraphDrag(event: PointerEvent) {
+    if (!graphDrag || event.pointerId !== graphDrag.pointerId) return;
+    graphDrag.pendingX = event.clientX;
+    if (graphDragFrame) return;
+    graphDragFrame = requestAnimationFrame(() => {
+      graphDragFrame = 0;
+      if (graphDrag) showGraphWidth(graphDragWidth(graphDrag));
+    });
+  }
+
+  function finishGraphDrag(event: PointerEvent) {
+    if (!graphDrag || event.pointerId !== graphDrag.pointerId) return;
+    if (event.type === "pointerup") graphDrag.pendingX = event.clientX;
+    cancelAnimationFrame(graphDragFrame);
+    graphDragFrame = 0;
+    const width = graphDragWidth(graphDrag);
+    graphDrag = null;
+    commitGraphWidth(width);
+  }
+
+  function handleGraphKeydown(event: KeyboardEvent) {
+    if (!columnsInitialized || graphDrag) return;
+    const width = graphWidthForKey(event.key, event.shiftKey, graphWidth);
+    if (width === null) return;
+    event.preventDefault();
+    event.stopPropagation();
+    commitGraphWidth(width, 300);
   }
 
   function focusTab(path: string) {
@@ -842,7 +912,10 @@
       details: config.details_width ?? defaults.details,
     }, windowWidth));
     // The config is re-read when tabs open; don't overwrite a drag or unsaved change.
-    if (!columnsInitialized) refsWidth = clampRefsWidth(config.refs_width ?? DEFAULT_REFS_WIDTH);
+    if (!columnsInitialized) {
+      refsWidth = clampRefsWidth(config.refs_width ?? DEFAULT_REFS_WIDTH);
+      graphWidth = clampGraphWidth(config.graph_width ?? DEFAULT_GRAPH_WIDTH);
+    }
     columnsInitialized = true;
   }
 
@@ -1955,8 +2028,12 @@
 
   function showHiddenLabelMenu(id: string, event: MouseEvent) {
     event.preventDefault();
-    const ref = labelPopup?.labels[Number(id)]?.refs[0];
-    if (ref) showContextMenu(event, { kind: "ref", ref });
+    const refs = labelPopup?.labels[Number(id)]?.refs;
+    if (refs?.length) {
+      showContextMenu(event, refs.length > 1
+        ? { kind: "ref-group", refs }
+        : { kind: "ref", ref: refs[0] });
+    }
   }
 
   function showWorktreeContextMenu(event: MouseEvent, file: FileChange, staged: boolean) {
@@ -2056,7 +2133,14 @@
   }
 
   async function selectContextMenuItem(id: string) {
-    const target = contextMenu?.target;
+    const menu = contextMenu;
+    const target = menu?.target;
+    if (target?.kind === "ref-group") {
+      const index = Number(id.slice("ref:".length));
+      const ref = id.startsWith("ref:") ? target.refs[index] : undefined;
+      if (ref && menu) contextMenu = { ...menu, target: { kind: "ref", ref } };
+      return;
+    }
     contextMenu = null;
     if (!target || !repository) return;
     if (target.kind === "worktree") {
@@ -2580,6 +2664,8 @@
       clearTimeout(persistTimer);
       clearTimeout(columnSaveTimer);
       clearTimeout(refsSaveTimer);
+      clearTimeout(graphSaveTimer);
+      cancelAnimationFrame(graphDragFrame);
       unlistenChanged?.();
       unlistenError?.();
       unlistenOpenPath?.();
@@ -2763,7 +2849,7 @@
     <div class="sidebar-bottom"><span class="status-dot"></span> Git on disk is source of truth.<small>Watching Git metadata · No polling</small></div>
   </aside>
 
-  <main class="history" bind:this={historyElement} style:--refs-width="{refsWidth}px">
+  <main class="history" bind:this={historyElement} style:--refs-width="{refsWidth}px" style:--graph-width="{graphWidth}px">
     <div class="history-toolbar">
       <div><span class="eyebrow">REPOSITORY HISTORY</span><h2>{repository ? safeRefLabel(head) : "Commit graph"}<span class="snapshot">LIVE</span></h2></div>
       <div class="history-actions">
@@ -2939,7 +3025,7 @@
     {#if error}
       <div class="error-banner" role="alert"><div><strong>{error.code}</strong> {safeRefLabel(error.message)}</div><button onclick={retry}>Retry pages</button>{#if repository}<button onclick={reopenActiveTab}>Reopen</button>{/if}<button aria-label="Dismiss error" onclick={() => { error = null; }}>×</button></div>
     {/if}
-    <div class="column-clip"><div class="column-head" style:--graph-width="{graphWidth}px" style:transform="translateX(-{scrollLeft}px)"><span>REFERENCES
+    <div class="column-clip"><div class="column-head" style:transform="translateX(-{scrollLeft}px)"><span>REFERENCES
       <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (The focusable separator supports pointer and keyboard resizing.) -->
       <span
         class="column-splitter refs-splitter"
@@ -2958,7 +3044,27 @@
         onlostpointercapture={finishRefsDrag}
         ondblclick={() => { if (columnsInitialized) commitRefsWidth(DEFAULT_REFS_WIDTH); }}
         onkeydown={handleRefsKeydown}
-      ></span></span><span>GRAPH</span><span>COMMIT MESSAGE</span><span>AUTHOR</span><span>DATE</span></div></div>
+      ></span></span><span class="graph-column-heading">GRAPH
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (The focusable separator supports pointer and keyboard resizing.) -->
+        <span
+          class="column-splitter graph-splitter"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize graph column"
+          aria-valuenow={graphWidth}
+          aria-valuemin={MIN_GRAPH_COLUMN_WIDTH}
+          aria-valuemax={MAX_GRAPH_COLUMN_WIDTH}
+          aria-disabled={!columnsInitialized}
+          tabindex={columnsInitialized ? 0 : -1}
+          onpointerdown={startGraphDrag}
+          onpointermove={moveGraphDrag}
+          onpointerup={finishGraphDrag}
+          onpointercancel={finishGraphDrag}
+          onlostpointercapture={finishGraphDrag}
+          ondblclick={() => { if (columnsInitialized) commitGraphWidth(DEFAULT_GRAPH_WIDTH); }}
+          onkeydown={handleGraphKeydown}
+        ></span>
+      </span><span>COMMIT MESSAGE</span><span>AUTHOR</span><span>DATE</span></div></div>
     <div class="history-scroll" bind:this={viewport} onscroll={onScroll} aria-label="Commit history" aria-busy={opening || (!!repository && !initialLoaded)}>
       {#if !repository}
         <div class="empty-state">
@@ -2976,6 +3082,7 @@
         <div class="history-spacer" style:height="{total * ROW_HEIGHT}px" style:--graph-width="{graphWidth}px">
           {#each visibleRows as row, i (range.start + i)}
             <button class="commit-row" class:stash-row={row?.kind === "stash"} class:wip-row={row?.kind === "wip"} class:selected={row && rowSelectionId(row) === selected} class:placeholder={!row}
+              style:--lane-color={row ? laneColorProperty(row.lane) : undefined}
               style:top="{(range.start + i) * ROW_HEIGHT}px" disabled={!row}
               aria-label={row ? (row.kind === "wip" ? `Working tree, ${changedFilesLabel(changedFileCount)}` : `${row.kind === "stash" ? `Stash ${row.index + 1}, ` : ""}${safeRefLabel(row.summary)}, ${safeRefLabel(row.author)}, ${rowSelectionId(row).slice(0, 7)}`) : "Loading history row"}
               aria-pressed={!!row && rowSelectionId(row) === selected}
@@ -3001,7 +3108,7 @@
                 if (stash) void runStashTarget(stash, "apply");
               }}>
               <span class="row-refs">{#if row?.kind === "wip"}<span class="wip-label">// WIP</span>{:else if row}{@const labels = splitRowLabels(mergeCommitRefLabels(row.ref_labels, refs))}{#each labels.shown as label}
-                <span class="ref-badge" class:current={label.refs.some(ref => ref.is_head)} role="button" tabindex="0" aria-label={label.currentBranch ? `${label.name}, current branch` : `Checkout ${label.name}`} title={`${label.fullNames.join(", ")}${label.currentBranch ? " (current branch)" : ""}`}
+                <span class="ref-badge" class:branch-ref={label.kinds.some(kind => kind === "local" || kind === "remote")} class:tag={label.kinds.every(kind => kind === "tag")} class:current={label.currentBranch} style:--lane-color={label.kinds.some(kind => kind === "local" || kind === "remote") ? laneColorProperty(row.lane) : undefined} role="button" tabindex="0" aria-label={label.currentBranch ? `${label.name}, current branch` : `Checkout ${label.name}`} title={`${label.fullNames.join(", ")}${label.currentBranch ? " (current branch)" : ""}`}
                   onkeydown={(event) => {
                     if (event.key === "Enter" || event.key === " ") {
                       event.preventDefault();
@@ -3011,9 +3118,13 @@
                     }
                   }}
                   ondblclick={(event) => { event.stopPropagation(); const ref = label.refs[0]; if (ref) doubleClickRef(event, ref); }}
-                  oncontextmenu={(event) => { const ref = label.refs[0]; if (ref) showContextMenu(event, { kind: "ref", ref }); }}>
+                  oncontextmenu={(event) => {
+                    if (label.refs.length > 1) showContextMenu(event, { kind: "ref-group", refs: label.refs });
+                    else if (label.refs[0]) showContextMenu(event, { kind: "ref", ref: label.refs[0] });
+                  }}>
                   {#each labelIcons(label) as icon}<span class="ref-icon" aria-hidden="true">{icon}</span>{/each}
                   <span>{label.name}</span>
+                  {#if label.remoteCount > 1}<small class="ref-count">×{label.remoteCount}</small>{/if}
                 </span>
               {/each}{#if labels.hidden.length}
                 <span class="ref-badge ref-more" role="button" tabindex="0" aria-haspopup="menu"
@@ -3027,8 +3138,8 @@
             </button>
           {/each}
         </div>
-        <div class="canvas-position" style:width="{graphWidth}px" style:top="{scrollTop}px">
-          <GraphCanvas rows={visibleRows} start={range.start} {scrollTop} height={viewportHeight} {selected} {wipSelected} width={graphWidth} laneWidth={maxLaneWidth} laneViewportWidth={graphLaneWidth} visible={windowVisible} />
+        <div class="canvas-position" style:width="var(--graph-width)" style:top="{scrollTop}px">
+          <GraphCanvas rows={visibleRows} start={range.start} {scrollTop} height={viewportHeight} {selected} {wipSelected} width={graphWidth} {maxLane} {refs} visible={windowVisible} />
         </div>
         {#if !initialLoaded}<div class="loading-history">Loading repository history…</div>{/if}
       {/if}

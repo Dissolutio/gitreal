@@ -22,6 +22,8 @@ const MAX_SIDEBAR_WIDTH: u32 = 480;
 const MIN_DETAILS_WIDTH: u32 = 250;
 const MIN_REFS_WIDTH: u32 = 110;
 const MAX_REFS_WIDTH: u32 = 420;
+const MIN_GRAPH_COLUMN_WIDTH: u32 = 168;
+const MAX_GRAPH_COLUMN_WIDTH: u32 = 480;
 static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,6 +192,8 @@ pub struct AppConfig {
     pub details_width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refs_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_width: Option<u32>,
     pub repos: Vec<KnownRepo>,
     pub tabs: Vec<OpenTab>,
 }
@@ -217,6 +221,7 @@ impl Default for AppConfig {
             sidebar_width: None,
             details_width: None,
             refs_width: None,
+            graph_width: None,
             repos: Vec::new(),
             tabs: Vec::new(),
         }
@@ -368,6 +373,14 @@ impl ConfigManager {
         let path = config_path()?;
         let mut config = load_config(&path)?;
         config.refs_width = Some(clamp_refs_width(refs_width));
+        save_config(&path, &config)
+    }
+
+    pub fn set_graph_width(&self, graph_width: u32) -> Result<()> {
+        let _guard = self.lock()?;
+        let path = config_path()?;
+        let mut config = load_config(&path)?;
+        config.graph_width = Some(clamp_graph_column_width(graph_width));
         save_config(&path, &config)
     }
 
@@ -669,10 +682,15 @@ fn clamp_loaded_column_widths(config: &mut AppConfig) {
         .details_width
         .map(|width| width.max(MIN_DETAILS_WIDTH));
     config.refs_width = config.refs_width.map(clamp_refs_width);
+    config.graph_width = config.graph_width.map(clamp_graph_column_width);
 }
 
 fn clamp_refs_width(width: u32) -> u32 {
     width.clamp(MIN_REFS_WIDTH, MAX_REFS_WIDTH)
+}
+
+fn clamp_graph_column_width(width: u32) -> u32 {
+    width.clamp(MIN_GRAPH_COLUMN_WIDTH, MAX_GRAPH_COLUMN_WIDTH)
 }
 
 fn save_config(path: &Path, config: &AppConfig) -> Result<()> {
@@ -840,6 +858,7 @@ mod tests {
             sidebar_width: Some(300),
             details_width: Some(390),
             refs_width: Some(240),
+            graph_width: Some(176),
             repos: vec![KnownRepo {
                 path: "/repo/one".into(),
                 name: "one".into(),
@@ -889,6 +908,7 @@ mod tests {
         assert_eq!(config.sidebar_width, None);
         assert_eq!(config.details_width, None);
         assert_eq!(config.refs_width, None);
+        assert_eq!(config.graph_width, None);
     }
 
     #[test]
@@ -934,6 +954,25 @@ mod tests {
             .unwrap();
             assert_eq!(load_config(&path).unwrap().refs_width, Some(expected));
             assert_eq!(clamp_refs_width(stored), expected);
+        }
+    }
+
+    #[test]
+    fn graph_width_is_clamped() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        for (stored, expected) in [
+            (20, MIN_GRAPH_COLUMN_WIDTH),
+            (240, 240),
+            (900, MAX_GRAPH_COLUMN_WIDTH),
+        ] {
+            fs::write(
+                &path,
+                format!("version = 1\nrepos = []\ntabs = []\ngraph_width = {stored}"),
+            )
+            .unwrap();
+            assert_eq!(load_config(&path).unwrap().graph_width, Some(expected));
+            assert_eq!(clamp_graph_column_width(stored), expected);
         }
     }
 

@@ -140,3 +140,20 @@
 .worktree-panel{padding:16px 18px;overflow:auto;min-height:0}.worktree-panel section{margin-bottom:20px}.worktree-panel .paths-heading .eyebrow{font-size:8px}.worktree-panel .paths-heading button{font-size:8px;color:#98d9c2;text-decoration:underline}
 .worktree-file{display:flex;align-items:center;gap:8px;width:100%;height:36px;padding:0 6px;text-align:left;border-radius:3px;color:#aab6c9;font-size:10px}.worktree-file:hover,.worktree-file.selected{background:#252e3a}.worktree-file .file-status{width:16px;height:16px}.worktree-file .truncate{flex:1;min-width:0}.file-action{opacity:0;color:#98d9c2;font-size:8px;text-decoration:underline}.worktree-file:hover .file-action,.worktree-file:focus-within .file-action{opacity:1}.worktree-file .discard-action{color:#e6a9b0}.file-action:disabled{opacity:.45}.paths-actions{display:flex;gap:5px}.paths-actions .discard-all{color:#e6a9b0}.worktree-truncated{font-size:9px;color:#d9b66f;margin:6px 0 16px}
 .commit-form{display:grid;gap:9px;padding-top:16px;border-top:1px solid var(--border)}.commit-form .eyebrow{font-size:8px}.commit-form input:not([type=checkbox]),.commit-form textarea{width:100%;padding:8px;background:#141820;border:1px solid #394353;border-radius:3px;color:#e0e7f2;font:10px "DM Sans",sans-serif}.commit-form textarea{min-height:82px;resize:vertical;line-height:1.6}.commit-form input.warning,.commit-form small.warning{color:#e9c16d;border-color:#967738}.commit-form input.error,.commit-form small.error{color:#ee929d;border-color:#9c4a58}.commit-form small{text-align:right;font:8px "JetBrains Mono",monospace;color:#75839a}.amend-option{display:flex;align-items:center;gap:7px;color:#a7b3c7;font-size:9px}.commit-button{padding:9px;background:#315b4e;border:1px solid #4b8e73;border-radius:4px;color:#d0f0e2;font-size:10px}.commit-button:disabled{opacity:.45}
+
+:root{--lane-0:#54D6C1;--lane-1:#C792EA;--lane-2:#F2B84B;--lane-3:#6CB6FF;--lane-4:#FF8A65;--lane-5:#B8D66D;--lane-6:#E98DBA;--lane-7:#88DCE7;--lane-8:#C29A6B;--lane-9:#9FA8FF}
+.commit-row{background-color:color-mix(in srgb,var(--lane-color,#1a1e28) 9%,#1a1e28)}
+.commit-row::after{position:absolute;top:0;bottom:0;left:calc(var(--refs-width) + var(--graph-width));width:4px;background:var(--lane-color,transparent);content:"";pointer-events:none}
+.commit-row:hover:not(:disabled){background-color:color-mix(in srgb,var(--lane-color,#1a1e28) 13%,#1a1e28)}
+.commit-row.selected{background:#2b3d42}
+.commit-row.selected:hover{background:#30464b}
+.commit-row.wip-row,.commit-row.wip-row:hover:not(:disabled),.commit-row.wip-row.selected{background-color:color-mix(in srgb,var(--lane-color,#1a1e28) 9%,#1a1e28)}
+.commit-row.wip-row:hover:not(:disabled){background-color:color-mix(in srgb,var(--lane-color,#1a1e28) 13%,#1a1e28)}
+.commit-row.wip-row.selected,.commit-row.wip-row.selected:hover{background:#293a3d}
+.commit-author,.commit-date{color:#9ba7ba}
+.ref-badge{background:#242b36;color:#d6deea;border-color:#414a59}
+.ref-badge.branch-ref{background:color-mix(in srgb,var(--lane-color) 12%,#1a1e28);border-color:color-mix(in srgb,var(--lane-color) 68%,#343a48);color:#e0e7f2}
+.ref-badge.branch-ref .ref-icon,.ref-badge.branch-ref .ref-count{color:var(--lane-color)}
+.ref-badge.branch-ref.current{background:color-mix(in srgb,var(--lane-color) 26%,#1a1e28);border-color:color-mix(in srgb,var(--lane-color) 82%,#343a48);color:#f5f8ff}
+.ref-badge.tag{background:#242b36;color:#d6deea;border-color:#414a59}
+.ref-count{flex-shrink:0;font-size:8px;line-height:1}

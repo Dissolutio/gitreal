@@ -1045,6 +1045,12 @@ async fn set_refs_width(config: State<'_, Arc<ConfigManager>>, refs_width: u32) 
 }
 
 #[tauri::command]
+async fn set_graph_width(config: State<'_, Arc<ConfigManager>>, graph_width: u32) -> Result<()> {
+    let config = Arc::clone(&config);
+    blocking(move || config.set_graph_width(graph_width)).await
+}
+
+#[tauri::command]
 async fn get_launch_suggestion(
     backend: State<'_, Arc<Backend>>,
     repo_id: String,
@@ -2023,6 +2029,7 @@ pub fn run() {
             set_diff_highlighting,
             set_column_widths,
             set_refs_width,
+            set_graph_width,
             get_launch_suggestion,
             set_launch_command,
             reset_launch_command,

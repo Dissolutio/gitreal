@@ -25,6 +25,14 @@ export function laneColorProperty(lane: number): string {
   return `var(--lane-${index})`;
 }
 
+// History rows are coloured by class. Do not give a row its own --lane-color:
+// in WebKitGTK, a custom property that differs between rows made memory grow
+// with every scroll pass, whether set inline or by a class.
+export function laneClass(lane: number): string {
+  const index = ((lane % LANE_COLORS.length) + LANE_COLORS.length) % LANE_COLORS.length;
+  return `lane-${index}`;
+}
+
 export function lanePitchForWidth(width: number, maxLane: number): number {
   if (maxLane <= 0) return FULL_LANE_PITCH;
   const availablePitch = (width - GRAPH_GUTTER * 2) / maxLane;

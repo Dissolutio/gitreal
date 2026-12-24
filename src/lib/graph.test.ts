@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { FULL_LANE_PITCH, LANE_COLORS, laneColor, laneColorProperty, lanePitchForWidth, MIN_LANE_PITCH } from "./graph";
+import { FULL_LANE_PITCH, LANE_COLORS, laneClass, laneColor, laneColorProperty, lanePitchForWidth, MIN_LANE_PITCH } from "./graph";
 
 function rgbDistance(first: string, second: string): number {
   const channels = (color: string) => color.match(/[0-9A-F]{2}/gi)!.map(value => Number.parseInt(value, 16));
@@ -23,6 +23,12 @@ describe("graph palette and lane geometry", () => {
     expect(laneColor(10)).toBe(LANE_COLORS[0]);
     expect(laneColor(-1)).toBe(LANE_COLORS[9]);
     expect(laneColorProperty(10)).toBe("var(--lane-0)");
+  });
+
+  it("gives rows a repeating lane class", () => {
+    expect(laneClass(0)).toBe("lane-0");
+    expect(laneClass(10)).toBe("lane-0");
+    expect(laneClass(-1)).toBe("lane-9");
   });
 
   it("keeps full lane pitch when eight lanes fit", () => {

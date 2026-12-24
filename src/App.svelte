@@ -17,7 +17,7 @@
   import { safeRefLabel } from "./lib/display";
   import { validateBranchName } from "./lib/refnames";
   import { formatRelativeDate } from "./lib/stashes";
-  import { laneColorProperty } from "./lib/graph";
+  import { laneClass, laneColorProperty } from "./lib/graph";
   import { updateStore, type UpdateSnackbarEntry } from "./lib/update";
   import { createAutoFetchDebouncer, type AutoFetchReason } from "./lib/autoFetch";
   import { beginBackgroundFetch, finishFetch } from "./lib/autoFetchStatus";
@@ -3081,8 +3081,7 @@
       {:else}
         <div class="history-spacer" style:height="{total * ROW_HEIGHT}px" style:--graph-width="{graphWidth}px">
           {#each visibleRows as row, i (range.start + i)}
-            <button class="commit-row" class:stash-row={row?.kind === "stash"} class:wip-row={row?.kind === "wip"} class:selected={row && rowSelectionId(row) === selected} class:placeholder={!row}
-              style:--lane-color={row ? laneColorProperty(row.lane) : undefined}
+            <button class="commit-row {row ? laneClass(row.lane) : ''}" class:stash-row={row?.kind === "stash"} class:wip-row={row?.kind === "wip"} class:selected={row && rowSelectionId(row) === selected} class:placeholder={!row}
               style:top="{(range.start + i) * ROW_HEIGHT}px" disabled={!row}
               aria-label={row ? (row.kind === "wip" ? `Working tree, ${changedFilesLabel(changedFileCount)}` : `${row.kind === "stash" ? `Stash ${row.index + 1}, ` : ""}${safeRefLabel(row.summary)}, ${safeRefLabel(row.author)}, ${rowSelectionId(row).slice(0, 7)}`) : "Loading history row"}
               aria-pressed={!!row && rowSelectionId(row) === selected}

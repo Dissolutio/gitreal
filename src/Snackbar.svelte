@@ -26,6 +26,11 @@
     return `${value.toFixed(1)} ${units[unit]}`;
   }
 
+  function onKeydown(event: KeyboardEvent) {
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    snackbarStore.dismissOldestCompleted();
+  }
+
   async function copy(entry: SnackbarEntry) {
     try {
       await navigator.clipboard.writeText(entry.stderr_tail);
@@ -36,6 +41,8 @@
     }
   }
 </script>
+
+<svelte:window onkeydown={onKeydown} />
 
 <section class="snackbars" aria-label="Git operation notifications" aria-live="polite">
   {#if $updateStore}

@@ -118,6 +118,10 @@ export function createSnackbarStore() {
       publish();
     },
     dismiss,
+    dismissOldestCompleted() {
+      const oldest = [...entries].reverse().find(entry => entry.ok !== null);
+      if (oldest) dismiss(oldest.job_id);
+    },
     toggleDetails(jobId: string) {
       entries = entries.map(entry => entry.job_id === jobId
         ? { ...entry, details_open: !entry.details_open }

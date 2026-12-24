@@ -51,6 +51,25 @@ describe("snackbar state", () => {
     expect(snapshot(store)).toHaveLength(0);
   });
 
+  it("dismisses completed notifications oldest-first without dismissing running jobs", () => {
+    const store = createSnackbarStore();
+    const first = events("first");
+    const second = events("second");
+    const running = events("running");
+    store.jobStarted(first.started, "repo");
+    store.jobFinished(first.finished, "repo");
+    store.jobStarted(second.started, "repo");
+    store.jobFinished(second.finished, "repo");
+    store.jobStarted(running.started, "repo");
+
+    store.dismissOldestCompleted();
+    expect(snapshot(store).map(entry => entry.job_id)).toEqual(["running", "second"]);
+    store.dismissOldestCompleted();
+    expect(snapshot(store).map(entry => entry.job_id)).toEqual(["running"]);
+    store.dismissOldestCompleted();
+    expect(snapshot(store).map(entry => entry.job_id)).toEqual(["running"]);
+  });
+
   it("updates the running toast by job id when its result arrives", () => {
     const store = createSnackbarStore();
     const { started, finished } = events("same-job");

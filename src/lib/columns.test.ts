@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   clampColumnWidths,
   clampDetailsWidth,
+  clampGraphWidth,
   clampRefsWidth,
   clampSidebarWidth,
+  graphWidthForKey,
   keyboardColumnStep,
   refsWidthForKey,
   resetColumnWidth,
@@ -47,6 +49,16 @@ describe("resizable columns", () => {
     expect(refsWidthForKey("ArrowRight", true, 400)).toBe(420);
     expect(refsWidthForKey("Home", false, 300)).toBe(156);
     expect(refsWidthForKey("Enter", false, 300)).toBeNull();
+  });
+
+  it("clamps and maps keys to graph column widths", () => {
+    expect(clampGraphWidth(20)).toBe(168);
+    expect(clampGraphWidth(900)).toBe(480);
+    expect(clampGraphWidth(200.6)).toBe(201);
+    expect(graphWidthForKey("ArrowRight", false, 176)).toBe(192);
+    expect(graphWidthForKey("ArrowLeft", true, 240)).toBe(176);
+    expect(graphWidthForKey("Home", false, 300)).toBe(176);
+    expect(graphWidthForKey("Enter", false, 300)).toBeNull();
   });
 
   it("resets to the responsive default for the current window width", () => {

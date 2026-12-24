@@ -249,6 +249,9 @@ metadata is stored separately so commit rows do not carry stash fields.
 Lane-occupancy checkpoints are stored every 256 rows; graph edges are
 reconstructed only for the requested page. Page sizes are bounded at 500, and
 the frontend keeps a bounded page cache.
+The graph uses a stable ten-colour lane palette with a 20 px nominal pitch and
+compresses to no less than 15 px when needed. Its resizable column width is
+persisted with the other layout settings.
 
 When refs move, Gitreal rebuilds the graph snapshot. A status-only refresh
 updates status and operation state without rebuilding unchanged graph lanes.

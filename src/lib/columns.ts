@@ -5,6 +5,9 @@ export const MIN_SIDEBAR_WIDTH = 160;
 export const MAX_SIDEBAR_WIDTH = 480;
 export const MIN_DETAILS_WIDTH = 250;
 export const MIN_GRAPH_WIDTH = 340;
+export const MIN_GRAPH_COLUMN_WIDTH = 168;
+export const MAX_GRAPH_COLUMN_WIDTH = 480;
+export const DEFAULT_GRAPH_WIDTH = 176;
 export const MIN_REFS_WIDTH = 110;
 export const MAX_REFS_WIDTH = 420;
 export const DEFAULT_REFS_WIDTH = 156;
@@ -47,10 +50,21 @@ export function clampRefsWidth(width: number): number {
   return Math.round(clamp(width, MIN_REFS_WIDTH, MAX_REFS_WIDTH));
 }
 
+export function clampGraphWidth(width: number): number {
+  return Math.round(clamp(width, MIN_GRAPH_COLUMN_WIDTH, MAX_GRAPH_COLUMN_WIDTH));
+}
+
 export function refsWidthForKey(key: string, shiftKey: boolean, width: number): number | null {
   if (key === "Home") return DEFAULT_REFS_WIDTH;
   if (key === "ArrowLeft") return clampRefsWidth(width - keyboardColumnStep(shiftKey));
   if (key === "ArrowRight") return clampRefsWidth(width + keyboardColumnStep(shiftKey));
+  return null;
+}
+
+export function graphWidthForKey(key: string, shiftKey: boolean, width: number): number | null {
+  if (key === "Home") return DEFAULT_GRAPH_WIDTH;
+  if (key === "ArrowLeft") return clampGraphWidth(width - keyboardColumnStep(shiftKey));
+  if (key === "ArrowRight") return clampGraphWidth(width + keyboardColumnStep(shiftKey));
   return null;
 }
 

@@ -31,6 +31,7 @@ export interface CommitRefLabel {
   fullNames: string[];
   kinds: Array<"local" | "remote" | "tag" | "head">;
   refs: RefInfo[];
+  remoteCount: number;
   /** The checked-out branch; false for a detached `HEAD` label. */
   currentBranch: boolean;
 }
@@ -150,7 +151,39 @@ export function splitRowLabels(labels: CommitRefLabel[]): { shown: CommitRefLabe
 }
 
 export function labelIcons(label: CommitRefLabel): string[] {
-  return label.kinds.map(kind => kind === "local" && label.currentBranch ? "✓" : refIcon(kind));
+  if (label.kinds.includes("local")) {
+    return [label.currentBranch ? "✓" : refIcon("local"), ...(label.remoteCount ? [refIcon("remote")] : [])];
+  }
+  if (label.kinds.includes("remote")) return [refIcon("remote")];
+  return label.kinds.map(kind => refIcon(kind));
+}
+
+/** Returns the choices shown before opening actions for a grouped branch label. */
+export function refGroupMenuItems(refs: RefInfo[]): MenuItem[] {
+  return refs.map((ref, index) => {
+    if (ref.kind === "remote") {
+      const { remote, branch } = remoteBranchParts(ref.name);
+      return {
+        id: `ref:${index}`,
+        label: `${safeRefLabel(remote)}: ${safeRefLabel(branch)} ›`,
+        icon: refIcon("remote"),
+        title: safeRefLabel(ref.full_name),
+      };
+    }
+    return {
+      id: `ref:${index}`,
+      label: `Local: ${safeRefLabel(ref.name)} ›`,
+      icon: ref.kind === "local" && ref.is_head ? "✓" : refIcon(ref.kind),
+      title: safeRefLabel(ref.full_name),
+    };
+  });
+}
+
+function remoteBranchParts(name: string): { remote: string; branch: string } {
+  const separator = name.indexOf("/");
+  return separator < 0
+    ? { remote: name, branch: name }
+    : { remote: name.slice(0, separator), branch: name.slice(separator + 1) };
 }
 
 /** One popup entry per hidden label; `id` is the index into `labels`. */
@@ -158,24 +191,28 @@ export function hiddenLabelItems(labels: CommitRefLabel[]): MenuItem[] {
   return labels.map((label, index) => ({
     id: String(index),
     label: label.name,
-    icon: labelIcons(label).join(" "),
+    icon: `${labelIcons(label).join(" ")}${label.remoteCount > 1 ? ` ×${label.remoteCount}` : ""}`,
     title: label.fullNames.join(", "),
   }));
 }
 
 /**
- * Combines matching local and remote branches, ordered HEAD/current branch,
- * other local branches, remote-only branches, then tags. `HEAD` gets its own
- * label only when detached; otherwise the current branch is marked instead.
+ * Combines branches with the same short name and target, ordered HEAD/current
+ * branch, other local branches, remote-only branches, then tags. `HEAD` gets
+ * its own label only when detached; otherwise the current branch is marked.
  */
 export function mergeCommitRefLabels(
   labels: string[],
   refs: RefInfo[],
 ): CommitRefLabel[] {
-  const resolved = labels.map(name => ({
+  const refOrder = new Map(refs.map((ref, index) => [ref.name, index]));
+  const resolved = [...new Set(labels)].map(name => ({
     name,
     ref: refs.find(reference => reference.name === name),
-  })).sort((a, b) => labelRank(a.ref) - labelRank(b.ref));
+  })).sort((a, b) =>
+    labelRank(a.ref) - labelRank(b.ref)
+    || (refOrder.get(a.name) ?? Number.MAX_SAFE_INTEGER) - (refOrder.get(b.name) ?? Number.MAX_SAFE_INTEGER),
+  );
   const consumed = new Set<string>();
   const merged: CommitRefLabel[] = [];
 
@@ -183,26 +220,34 @@ export function mergeCommitRefLabels(
     if (consumed.has(label.name)) continue;
     const ref = label.ref;
     if (ref?.kind === "head" && resolved.some(other => other.ref?.kind === "local" && other.ref.is_head)) continue;
-    const match = ref?.kind === "local"
-      ? resolved.find(candidate =>
-        candidate.ref?.kind === "remote" &&
-        candidate.ref.target === ref.target &&
-        candidate.name.endsWith(`/${ref.name}`),
-      )
-      : undefined;
-    if (match) consumed.add(match.name);
     consumed.add(label.name);
-    const refsForLabel = [ref, match?.ref].filter((value): value is RefInfo => !!value);
-    merged.push({
-      name: safeRefLabel(ref?.kind === "local"
+    const shortName = ref?.kind === "remote"
+      ? remoteBranchParts(ref.name).branch
+      : ref?.kind === "local"
         ? ref.name
-        : ref?.kind === "remote"
-          ? label.name.replace(/^[^/]+\//, "")
-          : label.name.replace(/^refs\/(heads|remotes|tags)\//, "")),
+        : label.name.replace(/^refs\/(heads|remotes|tags)\//, "");
+    const refsForLabel = ref?.kind === "local" || ref?.kind === "remote"
+      ? resolved
+        .filter(candidate => {
+          if (!candidate.ref || (candidate.ref.kind !== "local" && candidate.ref.kind !== "remote")) return false;
+          const candidateName = candidate.ref.kind === "remote"
+            ? remoteBranchParts(candidate.ref.name).branch
+            : candidate.ref.name;
+          return candidate.ref.target === ref.target && candidateName === shortName;
+        })
+        .map(candidate => {
+          consumed.add(candidate.name);
+          return candidate.ref!;
+        })
+        .sort((a, b) => labelRank(a) - labelRank(b))
+      : ref ? [ref] : [];
+    merged.push({
+      name: safeRefLabel(shortName),
       fullNames: refsForLabel.map(value => safeRefLabel(value.full_name)),
       kinds: refsForLabel.map(value => value.kind),
       refs: refsForLabel,
-      currentBranch: ref?.kind === "local" && ref.is_head,
+      remoteCount: refsForLabel.filter(value => value.kind === "remote").length,
+      currentBranch: refsForLabel.some(value => value.kind === "local" && value.is_head),
     });
   }
   return merged;

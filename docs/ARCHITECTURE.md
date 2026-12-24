@@ -116,7 +116,9 @@ Commands include:
 
 - Remote operations: `fetch`, `pull`, `push`, `force_push` and `get_push_remote`.
   Pull is fast-forward-only. Force push requires a previously observed remote
-  tracking ref and uses `--force-with-lease` against its object ID.
+  tracking ref and uses `--force-with-lease` against its object ID. A push
+  rejected because the remote has new commits offers a pull-and-fast-forward
+  action; pull still refuses divergent branches.
 - Worktree changes: `stage_paths`, `stage_all`, `unstage_paths`, `unstage_all`,
   `discard_paths`, `discard_all_unstaged`, `undo_discard` and `commit_changes`.
   Discard requests re-check the confirmed paths inside the repository job queue.

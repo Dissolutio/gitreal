@@ -2296,7 +2296,19 @@
   }
 
   async function followUpAction(action: JobAction, entry: SnackbarEntry) {
-    if (action.kind === "focus_conflict_banner") {
+    if (action.kind === "pull_after_push_rejection") {
+      const target = tabs.find(tab => tab.repository?.repo_id === entry.repo_id)?.repository;
+      if (!target || runningRepoIds.includes(target.repo_id) || requestingRepoIds.includes(target.repo_id)) return;
+      snackbarStore.dismiss(entry.job_id);
+      requestingRepoIds = [...new Set([...requestingRepoIds, target.repo_id])];
+      try {
+        await api.pull(target.repo_id);
+      } catch (failure) {
+        showOperationError(target, "pull", "Pull", failure);
+      } finally {
+        requestingRepoIds = requestingRepoIds.filter(repoId => repoId !== target.repo_id);
+      }
+    } else if (action.kind === "focus_conflict_banner") {
       conflictBannerElement?.focus();
       conflictBannerElement?.scrollIntoView({ block: "center", behavior: "smooth" });
     } else if (action.kind === "pop_stash") {

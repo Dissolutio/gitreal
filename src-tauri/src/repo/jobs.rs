@@ -376,6 +376,14 @@ impl JobQueue {
                                                     .to_ascii_lowercase()
                                                     .contains("not fully merged"))
                                     })
+                                }).or_else(|| {
+                                    (spec.kind == "push"
+                                        && message == "Push rejected: remote has new commits")
+                                        .then(|| JobAction {
+                                            kind: "pull_after_push_rejection".into(),
+                                            label: "Pull and fast-forward".into(),
+                                            payload: serde_json::json!({}),
+                                        })
                                 });
                                 (false, message, stderr_tail, action)
                             }
@@ -1887,6 +1895,24 @@ mod tests {
         assert_eq!(
             friendly_failure(&spec, "fatal: Authentication failed", false),
             "Authentication failed; check your Git credentials"
+        );
+    }
+
+    #[test]
+    fn rejected_push_offers_pull_only_for_new_remote_commits() {
+        let push = JobSpec::new("push", "Push main", PathBuf::new(), vec![], "Pushed main");
+        let pull = JobSpec::new("pull", "Pull main", PathBuf::new(), vec![], "Pulled main");
+        for stderr in [
+            " ! [rejected] main -> main (non-fast-forward)",
+            "error: failed to push some refs; fetch first",
+        ] {
+            let message = friendly_failure(&push, stderr, false);
+            assert_eq!(message, "Push rejected: remote has new commits");
+            assert_eq!(friendly_failure(&pull, stderr, false), message);
+        }
+        assert_eq!(
+            friendly_failure(&push, "remote: permission denied", false),
+            "remote: permission denied"
         );
     }
 

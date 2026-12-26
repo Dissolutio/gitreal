@@ -1213,6 +1213,30 @@ impl Backend {
         Ok(snapshot.graph_page(start, end, generation))
     }
 
+    /// Search complete messages in graph order, including rows not paged into the UI.
+    pub fn search_commits(&self, repo_id: &str, query: &str) -> Result<Vec<String>> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let repository = self.repository(repo_id)?;
+        let (snapshot, _) = repository.snapshot()?;
+        let repo = gix::open(&repository.path).map_err(BackendError::git)?;
+        let mut matches = Vec::new();
+        for row in &snapshot.rows {
+            // Stashes and the virtual working tree are not commits in history.
+            if row.id.is_null() || !snapshot.ids.contains(&row.id) {
+                continue;
+            }
+            let commit = repo.find_commit(row.id).map_err(BackendError::git)?;
+            let message = commit.message_raw().map_err(BackendError::git)?.to_string();
+            if message.to_lowercase().contains(&needle) {
+                matches.push(row.id.to_string());
+            }
+        }
+        Ok(matches)
+    }
+
     pub fn row_of(&self, repo_id: &str, commit_id: &str) -> Result<Option<usize>> {
         if !matches!(commit_id.len(), 40 | 64)
             || !commit_id.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -2363,6 +2387,54 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn search_commits_matches_full_messages_in_history_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        git(path, &["init", "-b", "main"]);
+        git(path, &["config", "user.name", "Test"]);
+        git(path, &["config", "user.email", "test@example.com"]);
+        git(
+            path,
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "First title",
+                "-m",
+                "Description with NEEDLE and literal [abc].",
+            ],
+        );
+        let first = git(path, &["rev-parse", "HEAD"]);
+        git(path, &["commit", "--allow-empty", "-m", "Needle in title"]);
+        let second = git(path, &["rev-parse", "HEAD"]);
+        let backend = Backend::default();
+        let opened = backend.open_repo(path.to_string_lossy().into()).unwrap();
+        // Only load the first row; search must still find the older commit.
+        backend.get_graph_page(&opened.repo_id, 0, 1).unwrap();
+        assert_eq!(
+            backend.search_commits(&opened.repo_id, "needle").unwrap(),
+            vec![second, first.clone()]
+        );
+        assert_eq!(
+            backend.search_commits(&opened.repo_id, "[abc]").unwrap(),
+            vec![first]
+        );
+        assert!(
+            backend
+                .search_commits(&opened.repo_id, "missing")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            backend
+                .search_commits(&opened.repo_id, "  ")
+                .unwrap()
+                .is_empty()
+        );
+        backend.close_repo(&opened.repo_id).unwrap();
     }
 
     #[test]

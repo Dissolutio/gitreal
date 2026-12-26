@@ -279,6 +279,8 @@ export const api = {
     }),
   page: (repoId: string, offset: number, limit: number) =>
     call<GraphPage>("get_graph_page", { repoId, offset, limit }),
+  searchCommits: (repoId: string, query: string) =>
+    call<string[]>("search_commits", { repoId, query }),
   rowOf: (repoId: string, commitId: string) =>
     call<number | null>("row_of", { repoId, commitId }),
   detail: (repoId: string, commitId: string) =>

@@ -958,6 +958,62 @@
     };
   }
 
+  let searchOpen = $state(false);
+  let searchQuery = $state("");
+  let searchMatches = $state<string[]>([]);
+  let searchIndex = $state(-1);
+  let searchBusy = $state(false);
+  let searchError = $state("");
+  let searchInput = $state<HTMLInputElement>();
+  let searchRequest = 0;
+
+  async function openSearch() {
+    searchOpen = true;
+    await tick();
+    searchInput?.focus();
+    searchInput?.select();
+  }
+
+  function closeSearch() {
+    searchOpen = false;
+    searchQuery = "";
+  }
+
+  async function moveSearch(direction: number) {
+    if (!repository || !activePath || searchBusy || !searchMatches.length) return;
+    searchIndex = (searchIndex + direction + searchMatches.length) % searchMatches.length;
+    await applyResolvedSelection(repository.repo_id, activePath,
+      { kind: "commit", oid: searchMatches[searchIndex] }, selectionEpoch);
+  }
+
+  $effect(() => {
+    const repo = repository;
+    const query = searchQuery;
+    const open = searchOpen;
+    // Refresh matches when the repository's graph changes.
+    void generation;
+    const request = ++searchRequest;
+    searchMatches = [];
+    searchIndex = -1;
+    searchError = "";
+    searchBusy = Boolean(open && repo && query.trim());
+    if (!open || !repo || !query.trim()) return;
+    const timer = setTimeout(async () => {
+      try {
+        const matches = await api.searchCommits(repo.repo_id, query);
+        if (request !== searchRequest) return;
+        searchMatches = matches;
+        searchBusy = false;
+        if (matches.length) await moveSearch(1);
+      } catch (failure) {
+        if (request !== searchRequest) return;
+        searchBusy = false;
+        searchError = nativeError(failure).message;
+      }
+    }, 250);
+    return () => { clearTimeout(timer); ++searchRequest; };
+  });
+
   async function loadPage(repoId: string, offset: number, token: number) {
     pending.add(offset);
     try {
@@ -1479,6 +1535,11 @@
     }
     // The rest acts on the repository view, which the page covers.
     if (pullsActive) return;
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f" && repository) {
+      event.preventDefault();
+      void openSearch();
+      return;
+    }
     if (event.key === "Escape" && fileDiffSource) {
       event.preventDefault();
       closeFileDiff();
@@ -2865,6 +2926,7 @@
     <div class="history-toolbar">
       <div><span class="eyebrow">REPOSITORY HISTORY</span><h2>{repository ? safeRefLabel(head) : "Commit graph"}<span class="snapshot">LIVE</span></h2></div>
       <div class="history-actions">
+        <button disabled={!repository} title="Search commit messages (Ctrl/Cmd+F)" onclick={() => { void openSearch(); }}>Search</button>
         <span class="commit-count">{initialLoaded ? commitCount.toLocaleString() : "—"} <span>commits</span></span>
         <div class="operation-toolbar">
           <div class="stash-menu">
@@ -3037,6 +3099,19 @@
     {#if error}
       <div class="error-banner" role="alert"><div><strong>{error.code}</strong> {safeRefLabel(error.message)}</div><button onclick={retry}>Retry pages</button>{#if repository}<button onclick={reopenActiveTab}>Reopen</button>{/if}<button aria-label="Dismiss error" onclick={() => { error = null; }}>×</button></div>
     {/if}
+    {#if searchOpen && repository}
+      <div class="commit-search" role="search" aria-label="Search commit messages">
+        <input bind:this={searchInput} bind:value={searchQuery} aria-label="Search commit titles and descriptions"
+          placeholder="Search commit messages…" onkeydown={(event) => {
+            if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeSearch(); }
+            if (event.key === "Enter") { event.preventDefault(); void moveSearch(event.shiftKey ? -1 : 1); }
+          }} />
+        <span role="status">{searchError || (searchBusy ? "Searching…" : searchQuery.trim() ? searchMatches.length ? `${searchIndex + 1} of ${searchMatches.length}` : "No matches" : "Titles and descriptions")}</span>
+        <button disabled={searchBusy || !searchMatches.length} aria-label="Previous match" title="Previous match (Shift+Enter)" onclick={() => { void moveSearch(-1); }}>↑</button>
+        <button disabled={searchBusy || !searchMatches.length} aria-label="Next match" title="Next match (Enter)" onclick={() => { void moveSearch(1); }}>↓</button>
+        <button aria-label="Close search" title="Close search (Escape)" onclick={closeSearch}>×</button>
+      </div>
+    {/if}
     <div class="column-clip"><div class="column-head" style:transform="translateX(-{scrollLeft}px)"><span>REFERENCES
       <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (The focusable separator supports pointer and keyboard resizing.) -->
       <span
@@ -3093,7 +3168,7 @@
       {:else}
         <div class="history-spacer" style:height="{total * ROW_HEIGHT}px" style:--graph-width="{graphWidth}px">
           {#each visibleRows as row, i (range.start + i)}
-            <button class="commit-row {row ? laneClass(row.lane) : ''}" class:stash-row={row?.kind === "stash"} class:wip-row={row?.kind === "wip"} class:selected={row && rowSelectionId(row) === selected} class:placeholder={!row}
+            <button class="commit-row {row ? laneClass(row.lane) : ''}" class:search-match={searchOpen && !!row && row.kind === "commit" && searchMatches.includes(row.commit_id)} class:stash-row={row?.kind === "stash"} class:wip-row={row?.kind === "wip"} class:selected={row && rowSelectionId(row) === selected} class:placeholder={!row}
               style:top="{(range.start + i) * ROW_HEIGHT}px" disabled={!row}
               aria-label={row ? (row.kind === "wip" ? `Working tree, ${changedFilesLabel(changedFileCount)}` : `${row.kind === "stash" ? `Stash ${row.index + 1}, ` : ""}${safeRefLabel(row.summary)}, ${safeRefLabel(row.author)}, ${rowSelectionId(row).slice(0, 7)}`) : "Loading history row"}
               aria-pressed={!!row && rowSelectionId(row) === selected}

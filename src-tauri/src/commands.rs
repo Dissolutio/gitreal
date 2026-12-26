@@ -288,6 +288,16 @@ async fn get_graph_page(
 }
 
 #[tauri::command]
+async fn search_commits(
+    backend: State<'_, Arc<Backend>>,
+    repo_id: String,
+    query: String,
+) -> Result<Vec<String>> {
+    let backend = Arc::clone(&backend);
+    blocking(move || backend.search_commits(&repo_id, &query)).await
+}
+
+#[tauri::command]
 async fn row_of(
     backend: State<'_, Arc<Backend>>,
     repo_id: String,
@@ -1967,6 +1977,7 @@ pub fn run() {
             commit_changes,
             get_graph_page,
             row_of,
+            search_commits,
             get_commit_detail,
             get_file_diff,
             fetch,

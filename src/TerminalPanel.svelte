@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { Channel } from "@tauri-apps/api/core";
   import { Terminal } from "@xterm/xterm";
   import { FitAddon } from "@xterm/addon-fit";
@@ -58,6 +58,7 @@
   let contextKey = $state<string | null>(null);
   let resizeOrigin: { y: number; height: number } | null = null;
   let handledLaunchRequest = 0;
+  let wasOpen = false;
   let shellCount = 0;
   const views = new Map<string, TerminalView>();
   let closing: ReadonlyMap<string, ClosingTerminalTab> = new Map();
@@ -290,10 +291,19 @@
     if (handledLaunchRequest === requestId) return;
     handledLaunchRequest = requestId;
     message = null;
-    const existing = tabs.find(tab => tab.kind === "launch" && tab.repoId === repoId && tab.running);
+    const existing = tabs.find(tab => tab.kind === "launch" && tab.repoId === repoId);
     if (existing) {
       activeKey = focusTerminalTab(tabs, existing.key);
-      return;
+      // A launch terminal's shell can still be alive after the app exits.
+      // Run the command again instead of merely focusing that shell.
+      if (existing.terminalId) {
+        void restart(existing);
+        return;
+      }
+      if (existing.running) return; // The initial terminal is still starting.
+      // A failed start has no native terminal to restart; retry with a fresh tab.
+      tabs = tabs.filter(tab => tab.key !== existing.key);
+      disposeView(existing.key);
     }
     const repo = repositories.find(item => item.repo_id === repoId);
     if (!repo) {
@@ -424,7 +434,18 @@
   }
 
   $effect(() => {
-    if (launchRequest) launch(launchRequest.repoId, launchRequest.repoName, launchRequest.requestId);
+    const request = launchRequest;
+    if (request) untrack(() => launch(request.repoId, request.repoName, request.requestId));
+  });
+
+  $effect(() => {
+    const visible = open;
+    const repo = activeRepository;
+    untrack(() => {
+      if (visible && repo && !wasOpen && tabs.length === 0) newShellTab();
+      // Wait for a repository if the panel was opened before one was available.
+      wasOpen = visible && repo !== null;
+    });
   });
 
   $effect(() => {
